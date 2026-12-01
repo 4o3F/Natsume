@@ -13,10 +13,10 @@
     "binary_sha256": "b7105518e3ed1c0761f232e44fc09345535533c9cb0abf0e12809416c7ac64d9"
   },
   "skia": {
-    "version": "0.153.3",
-    "url": "https://github.com/rust-skia/skia-binaries/releases/download/0.153.3/skia-binaries-b7f043e0b1e2a850e702-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf-vulkan.tar.gz",
-    "filename": "skia-binaries-b7f043e0b1e2a850e702-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf-vulkan.tar.gz",
-    "sha256": "9ebe4c448cc9f789bad241cbd11739cdf759e27db5719c23a7635e096d5807b3"
+    "version": "0.157.0",
+    "url": "https://github.com/rust-skia/skia-binaries/releases/download/0.157.0/skia-binaries-30669978c3f39a73e8a7-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf-vulkan.tar.gz",
+    "filename": "skia-binaries-30669978c3f39a73e8a7-x86_64-unknown-linux-gnu-ganesh-gl-jpegd-jpege-pdf-vulkan.tar.gz",
+    "sha256": "6e3dbc01dd725d31598513f24a3eb4cdd161eaf7530d355839f4447f01f94fbc"
   },
   "typst": {
     "version": "0.14.2",
