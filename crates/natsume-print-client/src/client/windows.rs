@@ -45,7 +45,10 @@ impl Credentials for VaultCredentials {
             .Retrieve(&resource(origin), &client_id.into())
             .context(CredentialSnafu)?;
         credential.RetrievePassword().context(CredentialSnafu)?;
-        Ok(credential.Password().context(CredentialSnafu)?.to_string())
+        Ok(credential
+            .Password()
+            .context(CredentialSnafu)?
+            .to_string_lossy())
     }
 
     fn save(&self, origin: &str, client_id: &str, token: &str) -> Result<()> {
@@ -63,7 +66,7 @@ impl Credentials for VaultCredentials {
         let vault = PasswordVault::new().context(CredentialSnafu)?;
         match vault.Retrieve(&resource(origin), &client_id.into()) {
             Ok(credential) => vault.Remove(&credential).context(CredentialSnafu),
-            Err(error) if error.code() == ::windows::core::HRESULT::from_win32(1168) => Ok(()),
+            Err(error) if error.code() == ::windows::core::WIN32_ERROR(1168).to_hresult() => Ok(()),
             Err(source) => Err(source).context(CredentialSnafu),
         }
     }
