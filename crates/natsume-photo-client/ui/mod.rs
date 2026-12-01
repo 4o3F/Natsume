@@ -6,6 +6,7 @@ mod images;
 use snafu::Snafu;
 
 slint::slint! {
+    #[edition = "1.19"]
     import { PhotoWindow, ContestantWindow } from "window.slint";
     export { PhotoWindow, ContestantWindow }
 }

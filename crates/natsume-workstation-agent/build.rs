@@ -10,7 +10,8 @@ fn main() {
         return;
     }
 
-    if let Err(error) = slint_build::compile("ui/session_agent.slint") {
+    let config = slint_build::CompilerConfiguration::new().with_edition((1, 19));
+    if let Err(error) = slint_build::compile_with_config("ui/session_agent.slint", config) {
         panic!("failed to compile Session Agent Slint UI: {error}");
     }
 }

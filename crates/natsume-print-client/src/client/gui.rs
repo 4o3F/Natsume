@@ -1,4 +1,5 @@
 slint::slint! {
+    #[edition = "1.19"]
     import { PrintWindow, Screen } from "gui/window.slint";
     export { PrintWindow, Screen }
 }
