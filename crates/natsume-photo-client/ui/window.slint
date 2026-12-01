@@ -552,6 +552,7 @@ export component ContestantWindow inherits Window {
     property <float> stage-scale: min(root.width / 1920px, root.height / 1080px);
     property <length> header-column-width: (1920px - 224px) * root.stage-scale / 3;
     if root.has-team: Rectangle {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
         width: 1920px * root.stage-scale; height: 1080px * root.stage-scale;
       VerticalLayout {
         spacing: 0px;

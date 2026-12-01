@@ -13,7 +13,7 @@ component CodeBox inherits Rectangle {
     preferred-width: root.index == 4 ? 60px : 44px;
     min-width: root.index == 4 ? 40px : 24px;
     height: 48px;
-    if root.index == 4: Text { width: 16px; text: "–"; vertical-alignment: center; horizontal-alignment: center; }
+    if root.index == 4: Text { x: (parent.width - self.width) / 2; width: 16px; text: "–"; vertical-alignment: center; horizontal-alignment: center; }
     input := LineEdit {
         x: root.index == 4 ? 16px : 0px;
         width: parent.width - self.x;
