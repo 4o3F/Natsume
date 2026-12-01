@@ -34,7 +34,7 @@ async fn blocking_thread_round_trip_uses_and_removes_an_isolated_vault_entry()
             &slot.storage_key().as_str().into(),
         ) {
             Ok(credential) => vault.Remove(&credential).context(WindowsSnafu)?,
-            Err(error) if error.code() == ::windows::core::HRESULT::from_win32(1168) => {}
+            Err(error) if error.code() == ::windows::core::WIN32_ERROR(1168).to_hresult() => {}
             Err(source) => return Err(source).context(WindowsSnafu),
         }
         ensure!(

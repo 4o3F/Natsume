@@ -41,7 +41,7 @@ impl Printer {
         // SAFETY: this size query writes only to needed; the handle remains owned here.
         let result = unsafe { GetPrinterW(self.0, 2, None, &raw mut needed) };
         if let Err(source) = result
-            && source.code() != windows::core::HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+            && source.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
         {
             return Err(crate::PrintError::Native {
                 operation: "query printer size",
@@ -86,7 +86,7 @@ impl Printer {
             return Ok(0);
         }
         if let Err(source) = result
-            && source.code() != windows::core::HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+            && source.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
         {
             return Err(crate::PrintError::Native {
                 operation: "query printer jobs size",
@@ -149,7 +149,7 @@ pub fn list_queues() -> Result<Vec<String>> {
         )
     };
     if let Err(source) = result
-        && source.code() != windows::core::HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+        && source.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
     {
         return Err(crate::PrintError::Native {
             operation: "enumerate printer size",
@@ -220,9 +220,7 @@ pub fn observe_job(queue: &str, job_id: u32, document_label: &str) -> Result<Job
         if code != ERROR_INSUFFICIENT_BUFFER {
             return Err(crate::PrintError::Native {
                 operation: "query print job size",
-                source: windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
-                    code.0,
-                )),
+                source: windows::core::Error::from_hresult(code.to_hresult()),
             });
         }
     }
@@ -243,7 +241,7 @@ pub fn observe_job(queue: &str, job_id: u32, document_label: &str) -> Result<Job
         }
         return Err(crate::PrintError::Native {
             operation: "query print job",
-            source: windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code.0)),
+            source: windows::core::Error::from_hresult(code.to_hresult()),
         });
     }
     // SAFETY: the successful level-1 query initialized JOB_INFO_1W.

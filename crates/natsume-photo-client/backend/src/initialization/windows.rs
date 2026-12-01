@@ -22,14 +22,17 @@ impl Secrets for VaultSecrets {
             &slot.as_str().into(),
         ) {
             Ok(credential) => credential,
-            Err(error) if error.code() == ::windows::core::HRESULT::from_win32(1168) => {
+            Err(error) if error.code() == ::windows::core::WIN32_ERROR(1168).to_hresult() => {
                 return Ok(None);
             }
             Err(source) => return Err(source).context(WindowsSnafu),
         };
         credential.RetrievePassword().context(WindowsSnafu)?;
         Ok(Some(Zeroizing::new(
-            credential.Password().context(WindowsSnafu)?.to_string(),
+            credential
+                .Password()
+                .context(WindowsSnafu)?
+                .to_string_lossy(),
         )))
     }
     fn save(
