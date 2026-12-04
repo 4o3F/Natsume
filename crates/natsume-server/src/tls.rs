@@ -189,7 +189,7 @@ pub(crate) fn server_config_from_der(
     certificate: CertificateDer<'static>,
     mut private_key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>, TlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|source| TlsError::Identity { source })?
@@ -209,7 +209,7 @@ pub(crate) fn server_config_from_der(
 fn load_signing_key(
     private_key: &mut PrivateKeyDer<'static>,
 ) -> Result<Arc<dyn SigningKey>, TlsError> {
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(private_key);
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(private_key);
     private_key.zeroize();
     signing_key.map_err(|source| TlsError::Identity { source })
 }
@@ -1535,12 +1535,13 @@ pub(crate) mod tests {
         roots
             .add(trust_root.clone())
             .map_err(|source| TestFailure::from(crate::test_error::TestError::from(source)))?;
-        let mut config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(versions)
-                .map_err(|source| TestFailure::from(crate::test_error::TestError::from(source)))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .map_err(|source| TestFailure::from(crate::test_error::TestError::from(source)))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         config.alpn_protocols = alpn_protocols;
         let connector = TlsConnector::from(Arc::new(config));
         let tcp_stream = TcpStream::connect(address)

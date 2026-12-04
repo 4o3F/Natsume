@@ -2,7 +2,7 @@
 
 use crate::pki::Certificate;
 use reqwest::{Client, StatusCode, redirect::Policy};
-use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::CertificateDer};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::CertificateDer};
 use serde::Deserialize;
 use snafu::{OptionExt as _, ResultExt as _, Snafu, ensure};
 use std::{net::SocketAddr, time::Duration};
@@ -23,7 +23,7 @@ fn client(control_ca: &Certificate) -> Result<Client, HealthError> {
     roots
         .add(CertificateDer::from(control_ca.der()))
         .context(TlsSnafu)?;
-    let mut tls = ClientConfig::builder_with_provider(ring::default_provider().into())
+    let mut tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context(TlsSnafu)?
         .with_root_certificates(roots)
@@ -190,7 +190,7 @@ mod tests {
             now + time::Duration::days(1),
             now,
         )?;
-        let mut config = ServerConfig::builder_with_provider(ring::default_provider().into())
+        let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(

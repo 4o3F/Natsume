@@ -110,7 +110,7 @@ impl Https {
     async fn start(replies: Vec<Reply>) -> Result<Self> {
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()

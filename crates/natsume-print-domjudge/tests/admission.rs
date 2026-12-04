@@ -70,7 +70,7 @@ async fn server(
 ) -> Result<Server, Box<dyn StdError>> {
     let cert = rcgen::generate_simple_self_signed(vec![dns.to_owned()])?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()

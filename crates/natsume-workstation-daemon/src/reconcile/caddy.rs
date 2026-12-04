@@ -500,12 +500,13 @@ async fn sample_leaf(hostname: &str, root_path: &Path, port: u16) -> Option<Vec<
         };
         let mut root_store = RootCertStore::empty();
         root_store.add(root.clone()).ok()?;
-        let configuration =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .ok()?
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+        let configuration = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(configuration));
         let stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
         let server_name = ServerName::try_from(hostname.to_owned()).ok()?;
@@ -590,7 +591,7 @@ pub(super) mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         caddy.gateway_port = listener.local_addr()?.port();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -833,7 +834,7 @@ pub(super) mod tests {
             ),
         )?;
         let upstream_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()

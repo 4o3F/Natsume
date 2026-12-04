@@ -64,12 +64,13 @@ impl Settings {
         if count != 1 {
             return Err(Error::Invalid { code: "TRUST_ROOT" });
         }
-        let mut tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .context(error::TlsSnafu)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let mut tls = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context(error::TlsSnafu)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let url = url::Url::parse(origin).context(error::UrlSnafu)?;
         let host = url
@@ -573,12 +574,13 @@ mod tests {
         roots
             .add(certificate.der().clone())
             .context(error::TlsSnafu)?;
-        let tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .context(error::TlsSnafu)?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let tls = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context(error::TlsSnafu)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let settings = Arc::new(Settings {
             tls: Arc::new(tls),
             host: "127.0.0.1".to_owned(),
