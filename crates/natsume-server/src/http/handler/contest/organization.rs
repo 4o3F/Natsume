@@ -107,7 +107,7 @@ impl From<LogoObservation> for OrganizationLogoResponse {
 pub(crate) async fn list_organizations(State(state): State<Arc<ContestComponent>>) -> Response {
     let schools = match state.list_organizations().await {
         Ok(schools) => schools,
-        Err(error) => return ApiError::from_contest(error).into_response(),
+        Err(error) => return super::map_error(error).into_response(),
     };
     observations(&state, schools).await
 }
@@ -136,7 +136,7 @@ async fn observations(state: &ContestComponent, schools: Vec<OrganizationDetails
             )
             .into_response()
         }
-        Err(error) => ApiError::from_export(&error).into_response(),
+        Err(error) => super::map_export_error(&error).into_response(),
     };
     no_store(response)
 }
@@ -156,7 +156,7 @@ pub(crate) async fn organization_logo(
     match state.find_organization(number).await {
         Ok(Some(school)) => logo(&state, school, &headers, false).await,
         Ok(None) => no_store(ApiError::not_found("organization_not_found").into_response()),
-        Err(error) => ApiError::from_contest(error).into_response(),
+        Err(error) => super::map_error(error).into_response(),
     }
 }
 
@@ -185,7 +185,7 @@ async fn candidate_schools(
     let candidate = state
         .read_pending()
         .await
-        .map_err(ApiError::from_import)?
+        .map_err(crate::http::handler::import::map_error)?
         .filter(|candidate| candidate.candidate_id().to_string() == id)
         .ok_or_else(|| ApiError::not_found("import_candidate_unavailable"))?;
     Ok(candidate.diff().organizations.clone())
@@ -228,7 +228,7 @@ async fn logo(
             );
             response
         }
-        Err(error) => no_store(ApiError::from_export(&error).into_response()),
+        Err(error) => no_store(super::map_export_error(&error).into_response()),
     }
 }
 
@@ -245,7 +245,7 @@ pub(crate) async fn export_domjudge(State(state): State<Arc<ContestComponent>>) 
             bytes,
         )
             .into_response(),
-        Err(error) => ApiError::from_export(&error).into_response(),
+        Err(error) => super::map_export_error(&error).into_response(),
     })
 }
 fn no_store(mut response: Response) -> Response {

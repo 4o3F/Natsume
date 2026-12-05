@@ -15,8 +15,6 @@ use crate::component::{
     operator::OperatorIdentity,
 };
 
-use super::super::super::error::ApiError;
-
 pub(super) fn operator_routes() -> Routes<Arc<ContestComponent>> {
     vec![("/accounts", get(list_accounts))]
 }
@@ -86,6 +84,6 @@ pub(crate) async fn list_accounts(
                 .collect::<Vec<_>>();
             Json(response).into_response()
         }
-        Err(error) => ApiError::from_contest(error).into_response(),
+        Err(error) => super::map_error(error).into_response(),
     }
 }

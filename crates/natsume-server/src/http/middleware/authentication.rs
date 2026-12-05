@@ -23,7 +23,7 @@ pub(in crate::http) async fn authenticate_operator(
     };
     let identity = match state.authenticate_session(wire_credential).await {
         Ok(identity) => identity,
-        Err(error) => return ApiError::from_operator(error).into_response(),
+        Err(error) => return crate::http::handler::operator::map_error(error).into_response(),
     };
     if let Some(audit) = request.extensions().get::<RequestAudit>() {
         audit.record_actor(identity);
@@ -48,15 +48,17 @@ pub(in crate::http) async fn authenticate_source(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     let Some(token) = token.filter(|_| auth.next().is_none()) else {
-        return ApiError::from_print(crate::component::print::PrintError::Authentication)
-            .into_response();
+        return crate::http::handler::print::map_error(
+            crate::component::print::PrintError::Authentication,
+        )
+        .into_response();
     };
     match state.authenticate(token).await {
         Ok(identity) => {
             request.extensions_mut().insert(identity);
             next.run(request).await
         }
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => crate::http::handler::print::map_error(error).into_response(),
     }
 }
 
@@ -71,14 +73,16 @@ pub(in crate::http) async fn authenticate_client(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
     let Some(token) = token.filter(|_| values.next().is_none()) else {
-        return ApiError::from_print(crate::component::print::PrintError::Authentication)
-            .into_response();
+        return crate::http::handler::print::map_error(
+            crate::component::print::PrintError::Authentication,
+        )
+        .into_response();
     };
     match state.authenticate_client(token).await {
         Ok(client) => {
             request.extensions_mut().insert(client);
             next.run(request).await
         }
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => crate::http::handler::print::map_error(error).into_response(),
     }
 }

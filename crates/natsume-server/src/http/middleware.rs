@@ -44,7 +44,7 @@ async fn require_admin_role(
     next: Next,
 ) -> Response {
     if let Err(error) = identity.require_admin() {
-        return ApiError::from_operator(error).into_response();
+        return crate::http::handler::operator::map_error(error).into_response();
     }
     next.run(request).await
 }

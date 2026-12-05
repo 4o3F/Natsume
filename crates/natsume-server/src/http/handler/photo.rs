@@ -3,7 +3,9 @@ use crate::component::photo::PhotoComponent;
 use std::sync::Arc;
 pub(crate) mod acceptance;
 pub(crate) mod delivery;
+mod error;
 pub(crate) mod imports;
+
 use axum::{
     Extension, Json,
     body::{Body, Bytes},
@@ -15,6 +17,7 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::{get, post},
 };
+pub(in crate::http) use error::map_error;
 use serde::Deserialize;
 
 use crate::http::middleware::audit::{RequestAudit, canonical_uuid};
@@ -104,13 +107,13 @@ async fn create_source(
             }
             (StatusCode::CREATED, Json(source)).into_response()
         }
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn list_sources(State(state): State<Arc<PhotoComponent>>) -> Response {
     match state.list_sources().await {
         Ok(sources) => Json(sources).into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn issue_code(
@@ -126,7 +129,7 @@ async fn issue_code(
     };
     match state.issue_code(id, PendingEnrollment::Preserve).await {
         Ok(code) => Json(code).into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn reset_enrollment(
@@ -138,7 +141,7 @@ async fn reset_enrollment(
     };
     match state.issue_code(id, PendingEnrollment::Replace).await {
         Ok(code) => Json(code).into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn update_state(
@@ -154,7 +157,7 @@ async fn update_state(
     };
     match state.set_state(id, body.state).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn pair(State(state): State<Arc<PhotoComponent>>, request: Request) -> Response {
@@ -164,14 +167,14 @@ async fn pair(State(state): State<Arc<PhotoComponent>>, request: Request) -> Res
         return ApiError::unavailable("photo_pairing_peer_unavailable").into_response();
     };
     if let Err(error) = state.admit_pairing(*peer) {
-        return ApiError::from_photo(error).into_response();
+        return map_error(error).into_response();
     }
     let Ok(Json(body)) = Json::<PhotoPairRequest>::from_request(request, &state).await else {
         return ApiError::invalid_request("photo_pairing_json").into_response();
     };
     match state.pair(body).await {
         Ok(issued) => (StatusCode::CREATED, Json(issued)).into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn mutation_token(
@@ -183,7 +186,7 @@ async fn mutation_token(
     state
         .check_token(&token, purpose)
         .await
-        .map_err(ApiError::from_photo)?;
+        .map_err(map_error)?;
     Ok(token)
 }
 async fn confirm(State(state): State<Arc<PhotoComponent>>, request: Request) -> Response {
@@ -197,7 +200,7 @@ async fn confirm(State(state): State<Arc<PhotoComponent>>, request: Request) -> 
     };
     match state.confirm(&token, body).await {
         Ok(source) => Json(source).into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn initialization(State(state): State<Arc<PhotoComponent>>, headers: HeaderMap) -> Response {
@@ -214,7 +217,7 @@ async fn initialization(State(state): State<Arc<PhotoComponent>>, headers: Heade
             download.json,
         )
             .into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn resource(
@@ -244,7 +247,7 @@ async fn resource(
             )
                 .into_response()
         }
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 async fn complete(State(state): State<Arc<PhotoComponent>>, request: Request) -> Response {
@@ -258,6 +261,6 @@ async fn complete(State(state): State<Arc<PhotoComponent>>, request: Request) ->
     };
     match state.complete(&token, body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }

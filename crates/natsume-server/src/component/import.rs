@@ -13,9 +13,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     db::{Database, Transaction, TransactionError},
-    device_control::TargetChange,
     vault::VaultSession,
 };
+
+use super::TargetChange;
 
 pub(crate) use self::candidate::{CreatedImportCandidate, ImportError, PendingImportCandidate};
 pub(crate) use self::diff::RedactedImportPreview;

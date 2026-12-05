@@ -24,3 +24,20 @@ fn parse_device_id(path: &DevicePath) -> Option<DeviceId> {
 fn invalid_device_id() -> Response {
     ApiError::invalid_request("device_id_not_canonical_uuid_v7").into_response()
 }
+
+pub(in crate::http) fn map_error(
+    error: impl std::borrow::Borrow<crate::component::device::DeviceError>,
+) -> ApiError {
+    use crate::component::device::DeviceError;
+    let error = error.borrow();
+    match error {
+        DeviceError::ServerStopping => ApiError::unavailable("server_stopping"),
+        DeviceError::DeviceNotFound => ApiError::not_found("device_not_found"),
+        DeviceError::InvalidPersistedFacts { .. } => {
+            ApiError::internal_error_from(error, "device_invalid_persisted_facts")
+        }
+        DeviceError::PersistenceFailed { .. } => {
+            ApiError::internal_error_from(error, "device_persistence_failed")
+        }
+    }
+}

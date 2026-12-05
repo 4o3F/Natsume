@@ -13,6 +13,9 @@ pub(crate) mod print;
 pub(crate) mod provisioning;
 pub(crate) mod runtime;
 pub(crate) mod session;
+mod target_change;
 pub(crate) mod target_submission;
+
+pub(crate) use target_change::{TargetChange, TargetScope};
 
 mod pairing;

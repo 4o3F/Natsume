@@ -19,11 +19,8 @@ mod actor;
 pub(crate) use actor::LiveLeaseView;
 mod admission;
 mod application;
-mod change;
 mod convergence;
 mod state;
-
-pub(crate) use change::TargetChange;
 
 pub(crate) use convergence::{
     BindingActual, BindingArtifactState, BindingContext, BindingConvergence, BindingEvaluation,

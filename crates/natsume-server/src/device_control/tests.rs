@@ -839,7 +839,7 @@ async fn failure_transient_limit_is_shared_by_refresh_and_client_state() {
     fixture
         .runtime
         .device_control()
-        .publish(super::TargetChange::device(device_id))
+        .publish(crate::component::TargetChange::device(device_id))
         .await;
     await_query_failure(&failures).await;
     assert!(matches!(
@@ -1059,7 +1059,7 @@ async fn failure_transient_refresh_retries_without_a_pending_client_snapshot() {
     fixture
         .runtime
         .device_control()
-        .publish(super::TargetChange::device(device_id))
+        .publish(crate::component::TargetChange::device(device_id))
         .await;
     await_query_failure(&failures).await;
     assert!(matches!(
@@ -1364,7 +1364,7 @@ async fn dirty_refreshes_the_complete_target_after_commit() {
     fixture
         .runtime
         .device_control()
-        .publish(super::TargetChange::device(device_id))
+        .publish(crate::component::TargetChange::device(device_id))
         .await;
 
     let refreshed = timeout(Duration::from_secs(5), outgoing.recv())
@@ -1617,12 +1617,12 @@ async fn missing_lifecycle_mutations_do_not_create_an_actor() {
     fixture
         .runtime
         .device_control()
-        .publish(super::TargetChange::device(missing))
+        .publish(crate::component::TargetChange::device(missing))
         .await;
     fixture
         .runtime
         .device_control()
-        .publish(super::TargetChange::all_connected())
+        .publish(crate::component::TargetChange::all_connected())
         .await;
     assert!(matches!(
         fixture

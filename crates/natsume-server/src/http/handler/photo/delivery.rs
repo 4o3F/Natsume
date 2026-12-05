@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Routes<Arc<PhotoComponent>> {
 async fn list(State(deliver): State<Arc<PhotoComponent>>) -> Response {
     match deliver.list().await {
         Ok(value) => Json(value).into_response(),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => super::map_error(error).into_response(),
     }
 }
 async fn image(
@@ -47,7 +47,7 @@ async fn image(
     };
     match deliver.image(id).await {
         Ok((ready, admission)) => response(ready, admission, None),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => super::map_error(error).into_response(),
     }
 }
 async fn export(State(deliver): State<Arc<PhotoComponent>>) -> Response {
@@ -57,7 +57,7 @@ async fn export(State(deliver): State<Arc<PhotoComponent>>) -> Response {
             admission,
             Some("attachment; filename=\"team-photos.zip\""),
         ),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => super::map_error(error).into_response(),
     }
 }
 
@@ -68,7 +68,7 @@ async fn export_pyrite(State(deliver): State<Arc<PhotoComponent>>) -> Response {
             admission,
             Some("attachment; filename=\"pyrite-assets.zip\""),
         ),
-        Err(error) => ApiError::from_photo(error).into_response(),
+        Err(error) => super::map_error(error).into_response(),
     }
 }
 

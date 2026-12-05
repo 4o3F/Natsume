@@ -89,10 +89,10 @@ async fn require_logged_out(
                 if let Some(audit) = request.extensions().get::<RequestAudit>() {
                     audit.record_actor(identity);
                 }
-                return ApiError::operator_logout_required().into_response();
+                return logout_required().into_response();
             }
             Err(OperatorError::SessionAuthenticationFailed) => {}
-            Err(error) => return ApiError::from_operator(error).into_response(),
+            Err(error) => return map_error(error).into_response(),
         }
     }
     next.run(request).await
@@ -130,7 +130,7 @@ pub(crate) async fn list_accounts(State(state): State<Arc<OperatorComponent>>) -
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -148,7 +148,7 @@ pub(crate) async fn update_account(
     };
     match state.change_role(target, request.role.into()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -166,14 +166,14 @@ pub(crate) async fn delete_account(
             clear_session(StatusCode::NO_CONTENT.into_response())
         }
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
 pub(crate) async fn list_invitations(State(state): State<Arc<OperatorComponent>>) -> Response {
     let invitations = match state.list_invitations().await {
         Ok(invitations) => invitations,
-        Err(error) => return ApiError::from_operator(error).into_response(),
+        Err(error) => return map_error(error).into_response(),
     };
     let now = match now_ms() {
         Ok(now) => now,
@@ -216,7 +216,7 @@ pub(in crate::http) async fn create_invitation(
             )
                 .into_response()
         }
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -230,7 +230,7 @@ pub(crate) async fn revoke_invitation(
     };
     match state.revoke_invitation(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -260,7 +260,7 @@ pub(in crate::http) async fn regenerate_invitation(
             )
                 .into_response()
         }
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -292,7 +292,7 @@ pub(in crate::http) async fn create_password_reset(
             )
                 .into_response()
         }
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -308,7 +308,7 @@ pub(crate) async fn inspect_registration(
             role: invitation.role.into(),
         })
         .into_response(),
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -344,7 +344,7 @@ pub(in crate::http) async fn register_operator(
             )
                 .into_response()
         }
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -363,7 +363,7 @@ pub(crate) async fn inspect_password_reset(
             username: reset.username,
         })
         .into_response(),
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -390,7 +390,7 @@ pub(in crate::http) async fn reset_password(
             )));
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => ApiError::from_operator(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -414,8 +414,123 @@ pub(in crate::http) async fn change_password(
         .await
     {
         Ok(()) => clear_session(StatusCode::NO_CONTENT.into_response()),
-        Err(error) => ApiError::from_operator_password_change(error).into_response(),
+        Err(error) => map_password_change_error(error).into_response(),
     }
+}
+
+/// Each arm names its own static discriminant, so the exhaustive match keeps
+/// every typed failure mode distinguishable in logs without widening the
+/// published `code`.
+pub(in crate::http) fn map_error(error: crate::component::operator::OperatorError) -> ApiError {
+    use crate::component::operator::OperatorError;
+    use crate::http::error::ApiErrorCode;
+    match error {
+        OperatorError::SignInBusy => ApiError::unavailable("operator_sign_in_busy"),
+        OperatorError::CredentialsTooLong => {
+            ApiError::invalid_request("operator_credentials_too_long")
+        }
+        OperatorError::AuthenticationFailed => {
+            ApiError::authentication_failed("operator_authentication_failed")
+        }
+        OperatorError::SessionAuthenticationFailed => {
+            ApiError::authentication_failed("operator_session_authentication_failed")
+        }
+        OperatorError::SessionCleanup { .. } => {
+            ApiError::authentication_failed("operator_store_transaction_failed").report_from(error)
+        }
+        OperatorError::InvalidSessionCredential => {
+            ApiError::authentication_failed("operator_invalid_session_credential")
+        }
+        OperatorError::AuthorizationDenied => {
+            ApiError::authorization_denied("operator_authorization_denied")
+        }
+        OperatorError::PersistenceFailed { .. } => {
+            ApiError::internal_error_from(error, "operator_persistence_failed")
+        }
+        OperatorError::PasswordTaskFailed { .. } => {
+            ApiError::internal_error_from(error, "operator_password_task_failed")
+        }
+        OperatorError::PasswordVerificationFailed | OperatorError::PasswordVerification { .. } => {
+            ApiError::internal_error_from(error, "operator_password_verification_failed")
+        }
+        OperatorError::InvalidPersistedIdentity { .. } => {
+            ApiError::internal_error_from(error, "operator_invalid_persisted_identity")
+        }
+        OperatorError::InvalidPersistedRole => {
+            ApiError::internal_error_from(error, "operator_invalid_persisted_role")
+        }
+        OperatorError::EntropyUnavailable { .. } => {
+            ApiError::internal_error_from(error, "operator_entropy_unavailable")
+        }
+        OperatorError::InvalidHashingParameters { .. } => {
+            ApiError::internal_error_from(error, "operator_invalid_hashing_parameters")
+        }
+        OperatorError::SaltEncodingFailed { .. } => {
+            ApiError::internal_error_from(error, "operator_salt_encoding_failed")
+        }
+        OperatorError::PasswordHashingFailed { .. } => {
+            ApiError::internal_error_from(error, "operator_password_hashing_failed")
+        }
+        OperatorError::EmptyLoginName => ApiError::invalid_request("operator_empty_login_name"),
+        OperatorError::InvalidNewLoginName => {
+            ApiError::invalid_request("operator_invalid_new_login_name")
+        }
+        OperatorError::InvalidNewPassword => {
+            ApiError::invalid_request("operator_invalid_new_password")
+        }
+        OperatorError::PasswordMismatch => ApiError::invalid_request("operator_password_mismatch"),
+        OperatorError::OperatorNotFound => ApiError::not_found("operator_not_found"),
+        OperatorError::LoginNameConflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "Conflict",
+            ApiErrorCode::OperatorLoginNameConflict,
+            "operator_login_name_conflict",
+        ),
+        OperatorError::LastAdmin => ApiError::new(
+            StatusCode::CONFLICT,
+            "Conflict",
+            ApiErrorCode::OperatorLastAdmin,
+            "operator_last_admin",
+        ),
+        OperatorError::LinkUnavailable => ApiError::new(
+            StatusCode::GONE,
+            "Gone",
+            ApiErrorCode::OperatorLinkUnavailable,
+            "operator_link_unavailable",
+        ),
+        OperatorError::CredentialChanged => ApiError::new(
+            StatusCode::CONFLICT,
+            "Conflict",
+            ApiErrorCode::OperatorCredentialChanged,
+            "operator_credential_changed",
+        ),
+    }
+}
+
+pub(in crate::http) fn map_password_change_error(
+    error: crate::component::operator::OperatorError,
+) -> ApiError {
+    use crate::component::operator::OperatorError;
+    use crate::http::error::ApiErrorCode;
+    match error {
+        OperatorError::AuthenticationFailed => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            ApiErrorCode::OperatorCurrentPasswordInvalid,
+            "operator_current_password_invalid",
+        ),
+        other => map_error(other),
+    }
+}
+
+pub(in crate::http) fn logout_required() -> ApiError {
+    use crate::http::error::ApiErrorCode;
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "Conflict",
+        ApiErrorCode::OperatorLogoutRequired,
+        "operator_logout_required",
+    )
 }
 
 #[cfg(test)]

@@ -4,21 +4,24 @@ use tracing::instrument::WithSubscriber as _;
 
 use crate::{
     component::{
+        contest::ContestError,
         device::DeviceError,
         import::{ImportError, InputError, InputErrorKind},
+        operator::OperatorError,
     },
     config::LogLevel,
+    http::handler::{contest, device, import, operator},
     logging::tests::{CapturedLogs, SubscriberTestGuard},
 };
 
-use super::{ApiError, ContestError, IntoResponse as _, OperatorError, StatusCode};
+use super::{ApiError, IntoResponse as _, StatusCode};
 
 const CAUSE_CANARY: &str = "internal_cause_canary";
 const RESPONSE_BODY_LIMIT_BYTES: usize = 4 * 1024;
 
 #[tokio::test]
 async fn invalid_username_response_identifies_the_excel_cell_and_supported_contract() {
-    let response = ApiError::from_import(ImportError::InvalidWorkbook {
+    let response = import::map_error(ImportError::InvalidWorkbook {
         source: InputError {
             row: Some(3),
             column: Some(4),
@@ -50,22 +53,22 @@ async fn the_internal_cause_is_logged_and_never_reaches_the_response() -> Result
     let causes = async {
         let mut causes = Vec::new();
         for (error, cause, status) in operator_causes() {
-            let rendered = ApiError::from_operator(error);
+            let rendered = operator::map_error(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
         for (error, cause, status) in contest_causes() {
-            let rendered = ApiError::from_contest(error);
+            let rendered = contest::map_error(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
         for (error, cause, status) in device_causes() {
-            let rendered = ApiError::from_device(error);
+            let rendered = device::map_error(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
         for (error, cause, status) in import_causes() {
-            let rendered = ApiError::from_import(error);
+            let rendered = import::map_error(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
@@ -383,32 +386,32 @@ enum TestFailure {
 async fn operator_form_errors_have_distinct_codes_without_session_unauthorized() {
     for (error, status, code) in [
         (
-            ApiError::from_operator(OperatorError::LoginNameConflict),
+            operator::map_error(OperatorError::LoginNameConflict),
             StatusCode::CONFLICT,
             "OPERATOR_LOGIN_NAME_CONFLICT",
         ),
         (
-            ApiError::from_operator(OperatorError::LastAdmin),
+            operator::map_error(OperatorError::LastAdmin),
             StatusCode::CONFLICT,
             "OPERATOR_LAST_ADMIN",
         ),
         (
-            ApiError::from_operator(OperatorError::CredentialChanged),
+            operator::map_error(OperatorError::CredentialChanged),
             StatusCode::CONFLICT,
             "OPERATOR_CREDENTIAL_CHANGED",
         ),
         (
-            ApiError::from_operator(OperatorError::LinkUnavailable),
+            operator::map_error(OperatorError::LinkUnavailable),
             StatusCode::GONE,
             "OPERATOR_LINK_UNAVAILABLE",
         ),
         (
-            ApiError::from_operator_password_change(OperatorError::AuthenticationFailed),
+            operator::map_password_change_error(OperatorError::AuthenticationFailed),
             StatusCode::BAD_REQUEST,
             "OPERATOR_CURRENT_PASSWORD_INVALID",
         ),
         (
-            ApiError::operator_logout_required(),
+            operator::logout_required(),
             StatusCode::CONFLICT,
             "OPERATOR_LOGOUT_REQUIRED",
         ),
@@ -481,7 +484,7 @@ async fn persistence_reports_preserve_the_chain_once_without_bound_values() {
         let Err(error) = result.map_err(TransactionError::into_error) else {
             panic!("duplicate fixture insert must fail");
         };
-        ApiError::from_contest(ContestError::PersistenceFailed { source: error }).into_response()
+        contest::map_error(ContestError::PersistenceFailed { source: error }).into_response()
     }
     .with_subscriber(subscriber)
     .await;

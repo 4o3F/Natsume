@@ -7,7 +7,7 @@ pub(crate) struct TargetChange {
 }
 
 #[derive(Debug)]
-pub(super) enum TargetScope {
+pub(crate) enum TargetScope {
     Device(DeviceId),
     Devices(Vec<DeviceId>),
     AllConnected,
@@ -32,7 +32,7 @@ impl TargetChange {
         }
     }
 
-    pub(super) fn into_scope(self) -> TargetScope {
+    pub(crate) fn into_scope(self) -> TargetScope {
         self.scope
     }
 }

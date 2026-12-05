@@ -6,11 +6,11 @@ use uuid::Uuid;
 
 use crate::{
     db::{Database, PersistenceError, Transaction, TransactionError},
-    device_control::TargetChange,
     journal::{Journal, JournalContext, event::Event},
 };
 
 use super::{
+    TargetChange,
     device::{DeviceComponent, DeviceId, DeviceState},
     home::{HomeComponent, HomeError},
     power::{PowerControlComponent, PowerError},

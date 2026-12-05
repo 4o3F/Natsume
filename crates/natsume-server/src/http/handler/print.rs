@@ -85,7 +85,7 @@ impl<S: Send + Sync> FromRequestParts<S> for PrintPathId {
             .await
             // Malformed request input is a domain rejection; parser detail is irrelevant.
             .map_err(|_| ApiError::invalid_request("print_path").into_response())?;
-        canonical_id(&id).map_err(|error| ApiError::from_print(error).into_response())?;
+        canonical_id(&id).map_err(|error| map_error(error).into_response())?;
         Ok(Self(id))
     }
 }
@@ -93,7 +93,7 @@ impl<S: Send + Sync> FromRequestParts<S> for PrintPathId {
 pub(crate) async fn list_queue(State(state): State<Arc<PrintComponent>>) -> Response {
     match state.list_queue().await {
         Ok(queue) => Json(queue).into_response(),
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -112,7 +112,7 @@ pub(in crate::http) async fn create_source(
             }
             Json(PrintSourceIssued::from(source)).into_response()
         }
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -125,7 +125,7 @@ pub(crate) async fn list_sources(State(state): State<Arc<PrintComponent>>) -> Re
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -135,7 +135,7 @@ pub(crate) async fn revoke_source(
 ) -> Response {
     match state.revoke_source(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => ApiError::from_print(e).into_response(),
+        Err(e) => map_error(e).into_response(),
     }
 }
 
@@ -149,7 +149,7 @@ pub(in crate::http) async fn register(
     };
     match state.register(source, body.into()).await {
         Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -160,7 +160,7 @@ pub(crate) async fn get_request(
 ) -> Response {
     match state.get(source, id).await {
         Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -175,7 +175,7 @@ pub(crate) async fn generation_failure(
     };
     match state.generation_failure(source, id, body.into()).await {
         Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
     }
 }
 
@@ -196,12 +196,42 @@ pub(crate) async fn upload(
     let bytes = match body {
         Ok(bytes) => bytes,
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return ApiError::from_print(PrintError::TooLarge).into_response();
+            return map_error(PrintError::TooLarge).into_response();
         }
         Err(_) => return ApiError::invalid_request("print_pdf_body").into_response(),
     };
     match state.upload(source, id, bytes.to_vec()).await {
         Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from_print(error).into_response(),
+        Err(error) => map_error(error).into_response(),
+    }
+}
+
+pub(in crate::http) fn map_error(error: PrintError) -> ApiError {
+    use crate::http::error::ApiErrorCode;
+    match error {
+        PrintError::Invalid => ApiError::invalid_request("print_invalid"),
+        PrintError::Authentication => ApiError::authentication_failed("print_authentication"),
+        PrintError::NotFound => ApiError::not_found("print_not_found"),
+        PrintError::Conflict => ApiError::conflict("print_conflict"),
+        PrintError::TooLarge => ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Payload Too Large",
+            ApiErrorCode::PayloadTooLarge,
+            "print_document_too_large",
+        ),
+        PrintError::Persistence { .. }
+        | PrintError::Storage { .. }
+        | PrintError::Executor { .. }
+        | PrintError::Entropy { .. }
+        | PrintError::Expiry { .. }
+        | PrintError::StatePoisoned { .. } => {
+            ApiError::internal_error_from(error, "print_persistence")
+        }
+        PrintError::RateLimited => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too Many Requests",
+            ApiErrorCode::RateLimited,
+            "print_pairing_rate_limit",
+        ),
     }
 }

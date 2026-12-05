@@ -385,15 +385,15 @@ impl DeviceControl {
         Ok(authority)
     }
 
-    pub(crate) async fn publish(&self, change: super::TargetChange) {
+    pub(crate) async fn publish(&self, change: crate::component::TargetChange) {
         match change.into_scope() {
-            super::change::TargetScope::Device(device_id) => {
+            crate::component::TargetScope::Device(device_id) => {
                 self.registry.dirty_one(device_id).await;
             }
-            super::change::TargetScope::Devices(devices) => {
+            crate::component::TargetScope::Devices(devices) => {
                 self.registry.dirty_many(&devices).await;
             }
-            super::change::TargetScope::AllConnected => self.registry.dirty_all().await,
+            crate::component::TargetScope::AllConnected => self.registry.dirty_all().await,
         }
     }
 

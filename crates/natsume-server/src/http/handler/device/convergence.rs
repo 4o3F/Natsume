@@ -128,7 +128,7 @@ async fn get_device_convergence(
 
 pub(super) fn convergence_error(error: DeviceConvergenceError) -> ApiError {
     match error {
-        DeviceConvergenceError::Device { source: error } => ApiError::from_device(error),
+        DeviceConvergenceError::Device { source: error } => super::map_error(error),
         DeviceConvergenceError::Gateway { source: error } => gateway_error(error),
         DeviceConvergenceError::Binding { source: error } => binding_error(error),
         DeviceConvergenceError::Runtime { source: error } => runtime_error(error),
