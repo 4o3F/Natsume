@@ -53,7 +53,7 @@ async fn claim(
     };
     match state.claim(client, input).await {
         Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -63,7 +63,7 @@ async fn current(
 ) -> Response {
     match state.current_attempt(client).await {
         Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -74,7 +74,7 @@ async fn attempt(
 ) -> Response {
     match state.get_attempt(client, id).await {
         Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -89,7 +89,7 @@ async fn register_job(
     };
     match state.register_job(client, id, job).await {
         Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -104,7 +104,7 @@ async fn report(
     };
     match state.report_attempt(client, id, report).await {
         Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -115,7 +115,7 @@ async fn document(
 ) -> Response {
     match state.attempt_document(client, id).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -132,13 +132,13 @@ async fn requeue(
     };
     match state.requeue(sequence, input).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
 async fn executions(State(state): State<Arc<PrintComponent>>) -> Response {
     match state.list_executions().await {
         Ok(executions) => Json(executions).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }

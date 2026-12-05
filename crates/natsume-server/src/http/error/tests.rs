@@ -10,7 +10,7 @@ use crate::{
         operator::OperatorError,
     },
     config::LogLevel,
-    http::handler::{contest, device, import, operator},
+    http::handler::operator,
     logging::tests::{CapturedLogs, SubscriberTestGuard},
 };
 
@@ -21,7 +21,7 @@ const RESPONSE_BODY_LIMIT_BYTES: usize = 4 * 1024;
 
 #[tokio::test]
 async fn invalid_username_response_identifies_the_excel_cell_and_supported_contract() {
-    let response = import::map_error(ImportError::InvalidWorkbook {
+    let response = ApiError::from(ImportError::InvalidWorkbook {
         source: InputError {
             row: Some(3),
             column: Some(4),
@@ -53,22 +53,22 @@ async fn the_internal_cause_is_logged_and_never_reaches_the_response() -> Result
     let causes = async {
         let mut causes = Vec::new();
         for (error, cause, status) in operator_causes() {
-            let rendered = operator::map_error(error);
+            let rendered = ApiError::from(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
         for (error, cause, status) in contest_causes() {
-            let rendered = contest::map_error(error);
+            let rendered = ApiError::from(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
         for (error, cause, status) in device_causes() {
-            let rendered = device::map_error(error);
+            let rendered = ApiError::from(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
         for (error, cause, status) in import_causes() {
-            let rendered = import::map_error(error);
+            let rendered = ApiError::from(error);
             assert_cause_stays_internal(rendered, cause, status).await?;
             causes.push(cause);
         }
@@ -386,22 +386,22 @@ enum TestFailure {
 async fn operator_form_errors_have_distinct_codes_without_session_unauthorized() {
     for (error, status, code) in [
         (
-            operator::map_error(OperatorError::LoginNameConflict),
+            ApiError::from(OperatorError::LoginNameConflict),
             StatusCode::CONFLICT,
             "OPERATOR_LOGIN_NAME_CONFLICT",
         ),
         (
-            operator::map_error(OperatorError::LastAdmin),
+            ApiError::from(OperatorError::LastAdmin),
             StatusCode::CONFLICT,
             "OPERATOR_LAST_ADMIN",
         ),
         (
-            operator::map_error(OperatorError::CredentialChanged),
+            ApiError::from(OperatorError::CredentialChanged),
             StatusCode::CONFLICT,
             "OPERATOR_CREDENTIAL_CHANGED",
         ),
         (
-            operator::map_error(OperatorError::LinkUnavailable),
+            ApiError::from(OperatorError::LinkUnavailable),
             StatusCode::GONE,
             "OPERATOR_LINK_UNAVAILABLE",
         ),
@@ -484,7 +484,7 @@ async fn persistence_reports_preserve_the_chain_once_without_bound_values() {
         let Err(error) = result.map_err(TransactionError::into_error) else {
             panic!("duplicate fixture insert must fail");
         };
-        contest::map_error(ContestError::PersistenceFailed { source: error }).into_response()
+        ApiError::from(ContestError::PersistenceFailed { source: error }).into_response()
     }
     .with_subscriber(subscriber)
     .await;

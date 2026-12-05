@@ -45,6 +45,6 @@ pub(crate) async fn list_seats(
                 .collect::<Vec<_>>();
             Json(response).into_response()
         }
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => crate::http::error::ApiError::from(error).into_response(),
     }
 }

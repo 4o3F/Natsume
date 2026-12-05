@@ -137,7 +137,7 @@ fn enrollment_approval_error(error: EnrollmentApprovalError) -> ApiError {
         EnrollmentApprovalError::ReviewNotFound => {
             ApiError::not_found("enrollment_review_not_found")
         }
-        EnrollmentApprovalError::Authority { source: error } => super::device::map_error(error),
+        EnrollmentApprovalError::Authority { source: error } => ApiError::from(error.as_ref()),
         EnrollmentApprovalError::Activation { ref source } => match source.as_ref() {
             ActivationError::CandidateKeyRejected => {
                 ApiError::conflict("enrollment_candidate_key_rejected")

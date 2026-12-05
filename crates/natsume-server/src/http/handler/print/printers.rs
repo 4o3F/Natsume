@@ -69,7 +69,7 @@ async fn pairing_limit(
     };
     match state.admit_pairing(*peer) {
         Ok(()) => next.run(request).await,
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -88,14 +88,14 @@ async fn create(
             }
             Json(printer).into_response()
         }
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
 async fn list(State(state): State<Arc<PrintComponent>>) -> Response {
     match state.list_printers().await {
         Ok(printers) => Json(printers).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -105,7 +105,7 @@ async fn issue_code(
 ) -> Response {
     match state.issue_pairing_code(id).await {
         Ok(code) => Json(code).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -115,7 +115,7 @@ async fn clear_binding(
 ) -> Response {
     match state.clear_printer_binding(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -128,7 +128,7 @@ async fn pair(
     };
     match state.pair_client(&body.code).await {
         Ok(client) => Json(client).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -142,10 +142,10 @@ async fn confirm(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     let Some(token) = token.filter(|_| authorization.next().is_none()) else {
-        return super::map_error(PrintError::Authentication).into_response();
+        return ApiError::from(PrintError::Authentication).into_response();
     };
     match state.confirm_client(token).await {
         Ok(printer) => Json(printer).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }

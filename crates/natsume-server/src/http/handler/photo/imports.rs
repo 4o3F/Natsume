@@ -49,7 +49,7 @@ async fn upload(State(photo): State<Arc<PhotoComponent>>, request: Request) -> R
             return ApiError::invalid_request("photo_upload_length").into_response();
         };
         if length > natsume_photo_protocol::results::PACKAGE_LIMIT {
-            return super::map_error(ResultImportError::Limit).into_response();
+            return ApiError::from(ResultImportError::Limit).into_response();
         }
     }
     let audit = request.extensions().get::<RequestAudit>().cloned();
@@ -85,7 +85,7 @@ async fn upload(State(photo): State<Arc<PhotoComponent>>, request: Request) -> R
             }
             (StatusCode::ACCEPTED, Json(job)).into_response()
         }
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -101,6 +101,6 @@ async fn read(
     };
     match photo.read_import(id).await {
         Ok(job) => Json(job).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }

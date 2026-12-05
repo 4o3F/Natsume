@@ -244,7 +244,7 @@ pub(in crate::http) async fn update_device(
         Ok(LifecycleOutcome::RejectedTerminal) => {
             ApiError::conflict("device_lifecycle_is_terminal").into_response()
         }
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 

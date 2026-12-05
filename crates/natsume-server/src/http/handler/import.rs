@@ -45,7 +45,7 @@ impl FromRequest<ImportState> for RosterUpload {
         let operation = state
             .import
             .try_begin()
-            .map_err(|error| map_error(error).into_response())?;
+            .map_err(|error| ApiError::from(error).into_response())?;
         let bytes = Bytes::from_request(request, state)
             .await
             .map_err(IntoResponse::into_response)?;
@@ -231,7 +231,7 @@ pub(in crate::http) async fn create_import(
             )
                 .into_response()
         }
-        Err(error) => map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -241,7 +241,7 @@ pub(crate) async fn get_import(State(state): State<ImportState>) -> Response {
             pending: pending.as_ref().map(ImportPendingSummary::from),
         })
         .into_response(),
-        Err(error) => map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -270,7 +270,7 @@ pub(crate) async fn commit_import(
             state.device_control.publish(change).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -283,7 +283,7 @@ pub(crate) async fn delete_import(
     };
     match state.import.discard(import_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -400,65 +400,67 @@ fn decode_preview_token(value: &str) -> Option<[u8; PREVIEW_TOKEN_BYTES]> {
         .ok()
 }
 
-pub(in crate::http) fn map_error(error: crate::component::import::ImportError) -> ApiError {
-    use crate::component::import::ImportError;
-    use crate::http::error::ApiErrorCode;
-    match error {
-        ImportError::Busy => ApiError::unavailable("import_busy"),
-        ImportError::InvalidWorkbook { source: diagnostic } => ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            ApiErrorCode::ImportCandidateInvalid,
-            "import_workbook_invalid",
-        )
-        .with_title(diagnostic.to_string()),
-        ImportError::CandidateWorker { .. } | ImportError::CandidateEncoding { .. } => {
-            ApiError::new(
+impl From<crate::component::import::ImportError> for ApiError {
+    fn from(error: crate::component::import::ImportError) -> Self {
+        use crate::component::import::ImportError;
+        use crate::http::error::ApiErrorCode;
+        match error {
+            ImportError::Busy => Self::unavailable("import_busy"),
+            ImportError::InvalidWorkbook { source: diagnostic } => Self::new(
+                StatusCode::BAD_REQUEST,
+                "Bad Request",
+                ApiErrorCode::ImportCandidateInvalid,
+                "import_workbook_invalid",
+            )
+            .with_title(diagnostic.to_string()),
+            ImportError::CandidateWorker { .. } | ImportError::CandidateEncoding { .. } => {
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    "Bad Request",
+                    ApiErrorCode::ImportCandidateInvalid,
+                    "import_candidate_invalid",
+                )
+                .report_from(error)
+            }
+            ImportError::CandidateInvalid => Self::new(
                 StatusCode::BAD_REQUEST,
                 "Bad Request",
                 ApiErrorCode::ImportCandidateInvalid,
                 "import_candidate_invalid",
-            )
-            .report_from(error)
-        }
-        ImportError::CandidateInvalid => ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            ApiErrorCode::ImportCandidateInvalid,
-            "import_candidate_invalid",
-        ),
-        ImportError::CandidatePending => ApiError::new(
-            StatusCode::CONFLICT,
-            "Conflict",
-            ApiErrorCode::ImportCandidatePending,
-            "import_candidate_pending",
-        ),
-        ImportError::CandidateUnavailable => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "Not Found",
-            ApiErrorCode::ImportCandidateUnavailable,
-            "import_candidate_unavailable",
-        ),
-        ImportError::PreviewStale => ApiError::new(
-            StatusCode::CONFLICT,
-            "Conflict",
-            ApiErrorCode::ImportPreviewStale,
-            "import_preview_stale",
-        ),
-        ImportError::SeatOccupied => ApiError::new(
-            StatusCode::CONFLICT,
-            "Conflict",
-            ApiErrorCode::ImportSeatOccupied,
-            "import_seat_occupied",
-        ),
-        ImportError::EntropyUnavailable { .. } => {
-            ApiError::internal_error_from(error, "import_entropy_unavailable")
-        }
-        ImportError::VaultFailure { .. } => {
-            ApiError::internal_error_from(error, "import_vault_failure")
-        }
-        ImportError::PersistenceFailure { .. } => {
-            ApiError::internal_error_from(error, "import_persistence_failure")
+            ),
+            ImportError::CandidatePending => Self::new(
+                StatusCode::CONFLICT,
+                "Conflict",
+                ApiErrorCode::ImportCandidatePending,
+                "import_candidate_pending",
+            ),
+            ImportError::CandidateUnavailable => Self::new(
+                StatusCode::NOT_FOUND,
+                "Not Found",
+                ApiErrorCode::ImportCandidateUnavailable,
+                "import_candidate_unavailable",
+            ),
+            ImportError::PreviewStale => Self::new(
+                StatusCode::CONFLICT,
+                "Conflict",
+                ApiErrorCode::ImportPreviewStale,
+                "import_preview_stale",
+            ),
+            ImportError::SeatOccupied => Self::new(
+                StatusCode::CONFLICT,
+                "Conflict",
+                ApiErrorCode::ImportSeatOccupied,
+                "import_seat_occupied",
+            ),
+            ImportError::EntropyUnavailable { .. } => {
+                Self::internal_error_from(error, "import_entropy_unavailable")
+            }
+            ImportError::VaultFailure { .. } => {
+                Self::internal_error_from(error, "import_vault_failure")
+            }
+            ImportError::PersistenceFailure { .. } => {
+                Self::internal_error_from(error, "import_persistence_failure")
+            }
         }
     }
 }

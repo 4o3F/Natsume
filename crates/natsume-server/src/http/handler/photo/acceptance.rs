@@ -49,7 +49,7 @@ async fn pending(
     };
     match accept.pending(query).await {
         Ok(value) => Json(value).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -66,7 +66,7 @@ async fn preview(
     };
     match accept.preview(id).await {
         Ok(value) => Json(value).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 async fn commit(
@@ -78,7 +78,7 @@ async fn commit(
     };
     match accept.commit(id).await {
         Ok(value) => Json(value).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 async fn decide(
@@ -94,6 +94,6 @@ async fn decide(
     };
     match accept.decide(id, decision).await {
         Ok(value) => Json(value).into_response(),
-        Err(error) => super::map_error(error).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
