@@ -20,16 +20,17 @@ use crate::component::print::{
 };
 
 pub(super) fn client_routes() -> Routes<Arc<PrintComponent>> {
+    use natsume_print_protocol::paths::{
+        CLIENT_ATTEMPT_DOCUMENT_ROUTE, CLIENT_ATTEMPT_JOB_ROUTE, CLIENT_ATTEMPT_REPORTS_ROUTE,
+        CLIENT_ATTEMPT_ROUTE, CLIENT_ATTEMPTS_CURRENT_ROUTE, CLIENT_CLAIMS_ROUTE,
+    };
     vec![
-        ("/print/client/claims", post(claim)),
-        ("/print/client/attempts/current", get(current)),
-        ("/print/client/attempts/{attempt_id}", get(attempt)),
-        ("/print/client/attempts/{attempt_id}/job", put(register_job)),
-        ("/print/client/attempts/{attempt_id}/reports", post(report)),
-        (
-            "/print/client/attempts/{attempt_id}/document",
-            get(document),
-        ),
+        (CLIENT_CLAIMS_ROUTE, post(claim)),
+        (CLIENT_ATTEMPTS_CURRENT_ROUTE, get(current)),
+        (CLIENT_ATTEMPT_ROUTE, get(attempt)),
+        (CLIENT_ATTEMPT_JOB_ROUTE, put(register_job)),
+        (CLIENT_ATTEMPT_REPORTS_ROUTE, post(report)),
+        (CLIENT_ATTEMPT_DOCUMENT_ROUTE, get(document)),
     ]
 }
 

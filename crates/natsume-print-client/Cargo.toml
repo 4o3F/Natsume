@@ -13,6 +13,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+natsume-print-protocol = { path = "../natsume-print-protocol" }
 arboard = { version = "3.6", default-features = false }
 clap.workspace = true
 hex.workspace = true
@@ -47,6 +48,7 @@ windows = { workspace = true, features = [
 slint = { workspace = true, features = ["backend-winit-wayland", "renderer-software"] }
 
 [dev-dependencies]
+natsume-print-protocol = { path = "../natsume-print-protocol" }
 hex.workspace = true
 rcgen = { workspace = true, features = ["pem"] }
 reqwest.workspace = true

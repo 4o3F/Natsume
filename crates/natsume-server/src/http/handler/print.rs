@@ -30,15 +30,15 @@ use crate::component::print::{
 };
 
 pub(crate) fn source_routes() -> Routes<Arc<PrintComponent>> {
+    use natsume_print_protocol::paths::{
+        REQUEST_DOCUMENT_ROUTE, REQUEST_GENERATION_FAILURE_ROUTE, REQUEST_ROUTE, REQUESTS_ROUTE,
+    };
     vec![
-        ("/print/requests", post(register)),
-        ("/print/requests/{request_id}", get(get_request)),
+        (REQUESTS_ROUTE, post(register)),
+        (REQUEST_ROUTE, get(get_request)),
+        (REQUEST_GENERATION_FAILURE_ROUTE, post(generation_failure)),
         (
-            "/print/requests/{request_id}/generation-failure",
-            post(generation_failure),
-        ),
-        (
-            "/print/requests/{request_id}/document",
+            REQUEST_DOCUMENT_ROUTE,
             put(upload).layer(DefaultBodyLimit::max(DOCUMENT_LIMIT)),
         ),
     ]

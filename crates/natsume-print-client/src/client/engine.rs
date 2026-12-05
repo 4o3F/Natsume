@@ -8,7 +8,7 @@ use super::{
     api::Api,
     error::{AttentionSnafu, ClientError, PermissionSnafu, PrintSnafu, Result, WorkerSnafu},
     state::{Store, Work},
-    wire::{Attempt, Binding, Job, Report},
+    wire::{Attempt, Binding, Job, Report, attempt_job, attempt_same_identity, validate_attempt},
 };
 use crate::{Document, JobObservation};
 
@@ -45,11 +45,11 @@ async fn confirm_started(
     attempt: &Attempt,
     job_id: u32,
 ) -> Result<()> {
-    let job = attempt.job(job_id);
+    let job = attempt_job(attempt, job_id);
     {
         let mut state = locked(store)?;
         ensure!(
-            matches!(&state.state.work, Work::Starting { attempt: saved } if saved.same_identity(attempt)),
+            matches!(&state.state.work, Work::Starting { attempt: saved } if attempt_same_identity(saved, attempt)),
             AttentionSnafu {
                 reason: "submission no longer owns the local attempt"
             }
@@ -70,20 +70,20 @@ async fn confirm_started(
         }
         .build()
     })?;
-    reply.validate(binding, &attempt.queue_name)?;
+    validate_attempt(&reply, binding, &attempt.queue_name)?;
     ensure!(
         matches!(&state.state.work, Work::Observing { attempt: saved, job: saved_job }
-            if saved.same_identity(attempt) && saved_job == &job),
+            if attempt_same_identity(saved, attempt) && saved_job == &job),
         PermissionSnafu
     );
     ensure!(
-        attempt.same_identity(&reply),
+        attempt_same_identity(attempt, &reply),
         AttentionSnafu {
             reason: "job registration changed the attempt identity"
         }
     );
     ensure!(
-        reply.active() && reply.job_id == Some(job_id),
+        reply.is_active() && reply.job_id == Some(i64::from(job_id)),
         PermissionSnafu
     );
     Ok(())
@@ -131,9 +131,13 @@ impl<P: Printer> Engine<P> {
     }
 
     fn validate(&self, original: &Attempt, reply: &Attempt) -> Result<()> {
-        reply.validate(&self.binding()?, &locked(&self.store)?.state.queue_name)?;
+        validate_attempt(
+            reply,
+            &self.binding()?,
+            &locked(&self.store)?.state.queue_name,
+        )?;
         ensure!(
-            original.same_identity(reply)
+            attempt_same_identity(original, reply)
                 && original.job_id.is_none_or(|id| reply.job_id == Some(id)),
             AttentionSnafu {
                 reason: "server changed the original attempt identity"
@@ -245,7 +249,7 @@ impl<P: Printer> Engine<P> {
                     .report(&attempt.attempt_id, &Report::Contact)
                     .await?;
                 self.validate(&attempt, &reply)?;
-                if !reply.active() {
+                if !reply.is_active() {
                     self.save(Work::Idle)?;
                 }
                 Ok(())
@@ -255,7 +259,7 @@ impl<P: Printer> Engine<P> {
                 let reply = self.api.report(&attempt.attempt_id, &report).await?;
                 self.validate(&attempt, &reply)?;
                 ensure!(
-                    !reply.active(),
+                    !reply.is_active(),
                     AttentionSnafu {
                         reason: "result was not confirmed"
                     }
@@ -269,7 +273,7 @@ impl<P: Printer> Engine<P> {
     async fn observe(&self, attempt: Attempt, job: Job) -> Result<()> {
         let reply = self.api.attempt(&attempt.attempt_id).await?;
         self.validate(&attempt, &reply)?;
-        if !reply.active() {
+        if !reply.is_active() {
             return self.save(Work::Idle);
         }
         ensure!(
@@ -278,14 +282,16 @@ impl<P: Printer> Engine<P> {
                 reason: "server Job ID does not match the saved job"
             }
         );
+        let job_id = job.job_id_u32().map_err(|_| {
+            AttentionSnafu {
+                reason: "invalid local job identity",
+            }
+            .build()
+        })?;
         let printer = Arc::clone(&self.printer);
         let observed_job = job.clone();
         let observation = tokio::task::spawn_blocking(move || {
-            printer.observe(
-                &observed_job.queue_name,
-                observed_job.job_id,
-                &observed_job.label,
-            )
+            printer.observe(&observed_job.queue_name, job_id, &observed_job.label)
         })
         .await
         .context(WorkerSnafu)?
@@ -300,7 +306,7 @@ impl<P: Printer> Engine<P> {
         if matches!(report, Report::Observed(_) | Report::Printed(_)) && reply.job_id.is_none() {
             let registered = self.api.register(&attempt.attempt_id, &job).await?;
             self.validate(&attempt, &registered)?;
-            if !registered.active() {
+            if !registered.is_active() {
                 return self.save(Work::Idle);
             }
             ensure!(
@@ -315,7 +321,7 @@ impl<P: Printer> Engine<P> {
         } else {
             let reply = self.api.report(&attempt.attempt_id, &report).await?;
             self.validate(&attempt, &reply)?;
-            if !reply.active() {
+            if !reply.is_active() {
                 self.save(Work::Idle)?;
             }
             if observation == JobObservation::NeedsAttention {
@@ -329,8 +335,8 @@ impl<P: Printer> Engine<P> {
         let Some(attempt) = self.api.claim(request_id, queue).await? else {
             return self.save(Work::Idle);
         };
-        attempt.validate(&self.binding()?, queue)?;
-        if !attempt.active() {
+        validate_attempt(&attempt, &self.binding()?, queue)?;
+        if !attempt.is_active() {
             return self.save(Work::Idle);
         }
         ensure!(
@@ -351,7 +357,7 @@ impl<P: Printer> Engine<P> {
             .report(&attempt.attempt_id, &Report::Contact)
             .await?;
         self.validate(&attempt, &reply)?;
-        if !reply.active() {
+        if !reply.is_active() {
             return self.save(Work::Idle);
         }
         ensure!(

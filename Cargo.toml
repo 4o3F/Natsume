@@ -12,6 +12,7 @@ members = [
   "crates/natsume-workstation-agent",
   "crates/natsume-workstation-protocol",
   "crates/natsume-workstation-ipc",
+  "crates/natsume-print-protocol",
   "crates/natsume-print-domjudge",
   "crates/natsume-print-client"
 ]
@@ -24,6 +25,7 @@ default-members = [
   "crates/natsume-workstation-agent",
   "crates/natsume-workstation-protocol",
   "crates/natsume-workstation-ipc",
+  "crates/natsume-print-protocol",
   "crates/natsume-print-domjudge",
   "crates/natsume-print-client"
 ]

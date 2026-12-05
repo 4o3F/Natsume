@@ -6,6 +6,7 @@ pub mod wire;
 
 use std::{fmt, path::PathBuf, time::Duration};
 
+use natsume_print_protocol::paths;
 use reqwest::{Method, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
@@ -124,7 +125,7 @@ impl Session<'_> {
                 bytes.extend_from_slice(&chunk);
             }
             let fact: Fact = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
-            fact.validate(&self.input.request_id, &self.input.account)?;
+            wire::validate_fact(&fact, &self.input.request_id, &self.input.account)?;
             Ok(fact)
         };
         tokio::select! {
@@ -134,16 +135,12 @@ impl Session<'_> {
         }
     }
 
-    fn path(&self) -> String {
-        format!("/api/v2/print/requests/{}", self.input.request_id)
-    }
-
-    async fn register(&self, registration: Registration<'_>) -> Result<Fact> {
-        let body = serde_json::to_vec(&registration).map_err(|_| Error::InvalidInput)?;
+    async fn register(&self, registration: &Registration) -> Result<Fact> {
+        let body = serde_json::to_vec(registration).map_err(|_| Error::InvalidInput)?;
         match self
             .exchange(
                 Method::POST,
-                "/api/v2/print/requests",
+                paths::REQUESTS,
                 Some(("application/json", body.clone())),
             )
             .await
@@ -157,7 +154,7 @@ impl Session<'_> {
         match self
             .exchange(
                 Method::POST,
-                "/api/v2/print/requests",
+                paths::REQUESTS,
                 Some(("application/json", body)),
             )
             .await
@@ -169,7 +166,7 @@ impl Session<'_> {
     }
 
     async fn verify(&self) -> Result<Fact> {
-        self.exchange(Method::GET, &self.path(), None)
+        self.exchange(Method::GET, &paths::request(&self.input.request_id), None)
             .await
             .map_err(|_| Error::Ambiguous)
     }
@@ -205,12 +202,12 @@ pub async fn run(
         cancellation,
     };
     let registration = Registration {
-        request_id: &input.request_id,
-        account: &input.account,
-        original_filename: &input.original,
+        request_id: input.request_id.clone(),
+        account: input.account.clone(),
+        original_filename: input.original.clone(),
         source_sha256: hex::encode(Sha256::digest(&source)),
     };
-    let registered = session.register(registration).await?;
+    let registered = session.register(&registration).await?;
     match registered.state {
         State::Ready => return Ok(registered),
         State::GenerationFailed => return Err(Error::AlreadyFailed),
@@ -234,7 +231,7 @@ pub async fn run(
             let _ = session
                 .exchange(
                     Method::POST,
-                    &format!("{}/generation-failure", session.path()),
+                    &paths::request_generation_failure(&input.request_id),
                     Some(("application/json", body)),
                 )
                 .await;
@@ -243,11 +240,11 @@ pub async fn run(
         Err(error) => return Err(error),
     };
     let document_hash = hex::encode(Sha256::digest(&document));
-    let document_bytes = document.len() as u64;
+    let document_bytes = i64::try_from(document.len()).ok();
     let uploaded = match session
         .exchange(
             Method::PUT,
-            &format!("{}/document", session.path()),
+            &paths::request_document(&input.request_id),
             Some(("application/pdf", document)),
         )
         .await
@@ -259,11 +256,11 @@ pub async fn run(
     if uploaded.state != State::Ready {
         return Err(Error::Ambiguous);
     }
-    if !registered.same_registration(&uploaded)
+    if !wire::same_registration(&registered, &uploaded)
         || !uploaded
             .document
             .as_ref()
-            .is_some_and(|d| d.sha256 == document_hash && d.bytes == document_bytes)
+            .is_some_and(|d| d.sha256 == document_hash && Some(d.bytes) == document_bytes)
     {
         return Err(Error::Ambiguous);
     }
