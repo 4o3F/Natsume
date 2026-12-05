@@ -1137,6 +1137,14 @@ pub(crate) mod tests {
 
     #[test]
     fn clones_bound_blocking_threads_before_pool_checkout() {
+        let fixture = DatabaseFixture::new();
+        let setup_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|error| panic!("setup runtime: {error}"));
+        let database = setup_runtime.block_on(fixture_database(&fixture));
+        drop(setup_runtime);
+
         let threads = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&threads);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1148,8 +1156,6 @@ pub(crate) mod tests {
             .build()
             .unwrap_or_else(|error| panic!("test runtime: {error}"));
         runtime.block_on(async {
-            let fixture = DatabaseFixture::new();
-            let database = fixture_database(&fixture).await;
             let held = HeldWork::new();
             let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
             let mut tasks = Vec::new();
