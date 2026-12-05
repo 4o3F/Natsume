@@ -37,7 +37,10 @@ impl PowerControlComponent {
     ) -> Result<PowerControlTarget, PowerError> {
         self.database
             .read(move |transaction| {
-                if !db::device_exists(transaction, &device_id)? {
+                if !crate::component::device::DeviceComponent::exists_in_transaction(
+                    transaction,
+                    &device_id,
+                )? {
                     return Err(PowerError::DeviceNotFound);
                 }
                 if let Some(value) = db::find(transaction, &device_id)? {
@@ -83,7 +86,7 @@ fn find_or_insert(
     transaction: &mut Transaction<'_>,
     device_id: &DeviceId,
 ) -> Result<PowerControlTarget, PowerError> {
-    if !db::device_exists(transaction, device_id)? {
+    if !crate::component::device::DeviceComponent::exists_in_transaction(transaction, device_id)? {
         return Err(PowerError::DeviceNotFound);
     }
     if let Some(value) = db::find(transaction, device_id)? {

@@ -94,6 +94,13 @@ impl DeviceComponent {
             .map_err(DeviceError::from)
     }
 
+    pub(in crate::component) fn exists_in_transaction(
+        transaction: &mut Transaction<'_>,
+        device: &DeviceId,
+    ) -> Result<bool, PersistenceError> {
+        db::exists_by_id(transaction, device)
+    }
+
     pub(in crate::component) fn enabled_target_devices(
         transaction: &mut Transaction<'_>,
     ) -> Result<Vec<DeviceId>, PersistenceError> {

@@ -134,7 +134,7 @@ fn require_existing_device(
     transaction: &mut Transaction<'_>,
     device_id: &DeviceId,
 ) -> Result<(), SessionControlError> {
-    if db::device_exists(transaction, device_id)? {
+    if crate::component::device::DeviceComponent::exists_in_transaction(transaction, device_id)? {
         Ok(())
     } else {
         Err(SessionControlError::DeviceNotFound)

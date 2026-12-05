@@ -1,4 +1,4 @@
-use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, dsl::exists};
 use std::net::IpAddr;
 
 use crate::{
@@ -23,6 +23,17 @@ type PersistedDeviceProjection = (
     Option<String>,
     Option<i64>,
 );
+
+pub(in crate::component::device) fn exists_by_id(
+    transaction: &mut Transaction<'_>,
+    device_id: &DeviceId,
+) -> Result<bool, PersistenceError> {
+    diesel::select(exists(
+        devices::table.filter(devices::device_id.eq(device_id.as_text())),
+    ))
+    .get_result::<bool>(transaction.connection())
+    .map_err(PersistenceError::from)
+}
 
 pub(in crate::component::device) fn enabled_ids(
     transaction: &mut Transaction<'_>,

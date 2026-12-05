@@ -6,7 +6,10 @@ use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    component::{TargetChange, device::DeviceId},
+    component::{
+        TargetChange,
+        device::{DeviceComponent, DeviceId, DeviceState},
+    },
     db::{Database, Transaction, TransactionError},
     journal::{Journal, JournalContext, event::Event},
     vault::VaultSession,
@@ -401,13 +404,10 @@ fn require_enabled_device(
     transaction: &mut Transaction<'_>,
     device_id: &DeviceId,
 ) -> Result<(), BindingError> {
-    match db::find_device_state(transaction, device_id)?.as_deref() {
+    match DeviceComponent::target_device_state(transaction, device_id)? {
         None => Err(BindingError::DeviceNotFound),
-        Some("enabled") => Ok(()),
-        Some("disabled" | "revoked") => Err(BindingError::DeviceNotEligible),
-        Some(_) => Err(BindingError::InvalidPersistedFacts {
-            source: crate::db::PersistenceError::invalid("persisted facts"),
-        }),
+        Some(DeviceState::Enabled) => Ok(()),
+        Some(DeviceState::Disabled | DeviceState::Revoked) => Err(BindingError::DeviceNotEligible),
     }
 }
 
@@ -415,12 +415,9 @@ fn require_existing_device(
     transaction: &mut Transaction<'_>,
     device_id: &DeviceId,
 ) -> Result<(), BindingError> {
-    match db::find_device_state(transaction, device_id)?.as_deref() {
+    match DeviceComponent::target_device_state(transaction, device_id)? {
         None => Err(BindingError::DeviceNotFound),
-        Some("enabled" | "disabled" | "revoked") => Ok(()),
-        Some(_) => Err(BindingError::InvalidPersistedFacts {
-            source: crate::db::PersistenceError::invalid("persisted facts"),
-        }),
+        Some(_) => Ok(()),
     }
 }
 

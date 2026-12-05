@@ -5,7 +5,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     component::device::DeviceId,
-    db::{Database, PersistenceError, TransactionError},
+    db::{Database, PersistenceError, Transaction, TransactionError},
 };
 
 mod db;
@@ -50,6 +50,36 @@ pub(crate) struct BindingFacts {
     pub(crate) device: DeviceId,
 }
 
+pub(in crate::component) struct SeatLookup {
+    pub(in crate::component) seat_id: uuid::Uuid,
+    pub(in crate::component) seat_code: String,
+    pub(in crate::component) mapped: bool,
+}
+
+pub(in crate::component) struct BoundSeatAccount {
+    pub(in crate::component) seat_code: String,
+    pub(in crate::component) account_id: uuid::Uuid,
+    pub(in crate::component) domjudge_username: String,
+    pub(in crate::component) credential_revision: i64,
+}
+
+pub(in crate::component) struct AccountTargetFacts {
+    pub(in crate::component) nonce: Vec<u8>,
+    pub(in crate::component) ciphertext: Vec<u8>,
+    pub(in crate::component) organization_id: i64,
+    pub(in crate::component) team_name_zh: String,
+    pub(in crate::component) team_name_en: String,
+    pub(in crate::component) school_name_zh: String,
+    pub(in crate::component) school_name_en: String,
+}
+
+pub(in crate::component) struct PrintAccountFacts {
+    pub(in crate::component) account_id: String,
+    pub(in crate::component) name_zh: String,
+    pub(in crate::component) name_en: String,
+    pub(in crate::component) seat_code: Option<String>,
+}
+
 /// Contest-owned current facts exposed to transport and peer components.
 pub(crate) struct ContestComponent {
     database: Database,
@@ -62,6 +92,96 @@ pub(crate) struct ContestComponent {
 }
 
 impl ContestComponent {
+    pub(in crate::component) fn find_seat_by_code(
+        transaction: &mut Transaction<'_>,
+        seat_code: &str,
+    ) -> Result<Option<SeatLookup>, PersistenceError> {
+        db::find_seat_by_code(transaction, seat_code).map(|row| {
+            row.map(|row| SeatLookup {
+                seat_id: row.seat_id,
+                seat_code: row.seat_code,
+                mapped: row.mapped,
+            })
+        })
+    }
+
+    pub(in crate::component) fn find_seat_code_by_id(
+        transaction: &mut Transaction<'_>,
+        seat_id: &str,
+    ) -> Result<Option<String>, PersistenceError> {
+        db::find_seat_code_by_id(transaction, seat_id)
+    }
+
+    pub(in crate::component) fn require_bound_seat_account(
+        transaction: &mut Transaction<'_>,
+        seat_id: uuid::Uuid,
+    ) -> Result<BoundSeatAccount, PersistenceError> {
+        db::require_bound_seat_account(transaction, seat_id).map(|row| BoundSeatAccount {
+            seat_code: row.seat_code,
+            account_id: row.account_id,
+            domjudge_username: row.domjudge_username,
+            credential_revision: row.credential_revision,
+        })
+    }
+
+    pub(in crate::component) fn list_bound_seat_accounts(
+        transaction: &mut Transaction<'_>,
+        seat_ids: &[uuid::Uuid],
+    ) -> Result<std::collections::HashMap<uuid::Uuid, BoundSeatAccount>, PersistenceError> {
+        db::list_bound_seat_accounts(transaction, seat_ids).map(|rows| {
+            rows.into_iter()
+                .map(|(seat_id, row)| {
+                    (
+                        seat_id,
+                        BoundSeatAccount {
+                            seat_code: row.seat_code,
+                            account_id: row.account_id,
+                            domjudge_username: row.domjudge_username,
+                            credential_revision: row.credential_revision,
+                        },
+                    )
+                })
+                .collect()
+        })
+    }
+
+    pub(in crate::component) fn require_account_target_facts(
+        transaction: &mut Transaction<'_>,
+        account_id: uuid::Uuid,
+    ) -> Result<AccountTargetFacts, PersistenceError> {
+        db::require_account_target_facts(transaction, account_id).map(|row| AccountTargetFacts {
+            nonce: row.nonce,
+            ciphertext: row.ciphertext,
+            organization_id: row.organization_id,
+            team_name_zh: row.team_name_zh,
+            team_name_en: row.team_name_en,
+            school_name_zh: row.school_name_zh,
+            school_name_en: row.school_name_en,
+        })
+    }
+
+    pub(in crate::component) fn find_print_account(
+        transaction: &mut Transaction<'_>,
+        domjudge_username: &str,
+    ) -> Result<Option<PrintAccountFacts>, PersistenceError> {
+        db::find_print_account(transaction, domjudge_username).map(|row| {
+            row.map(|row| PrintAccountFacts {
+                account_id: row.account_id,
+                name_zh: row.name_zh,
+                name_en: row.name_en,
+                seat_code: row.seat_code,
+            })
+        })
+    }
+
+    pub(in crate::component) fn account_matches_username(
+        transaction: &mut Transaction<'_>,
+        account_id: &str,
+        domjudge_username: &str,
+    ) -> Result<bool, PersistenceError> {
+        db::account_matches_username(transaction, account_id, domjudge_username)
+    }
+
     pub(crate) fn new(
         database: Database,
         vault: Arc<crate::vault::VaultSession>,

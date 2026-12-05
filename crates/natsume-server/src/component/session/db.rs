@@ -1,21 +1,10 @@
-use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, dsl::exists};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 
 use crate::{
     component::device::DeviceId,
     db::{PersistenceError, Transaction},
-    diesel_schema::{device_session_targets, devices},
+    diesel_schema::device_session_targets,
 };
-
-pub(in crate::component::session) fn device_exists(
-    transaction: &mut Transaction<'_>,
-    device_id: &DeviceId,
-) -> Result<bool, PersistenceError> {
-    diesel::select(exists(
-        devices::table.filter(devices::device_id.eq(device_id.as_text())),
-    ))
-    .get_result::<bool>(transaction.connection())
-    .map_err(PersistenceError::from)
-}
 
 pub(in crate::component::session) fn find_target(
     transaction: &mut Transaction<'_>,

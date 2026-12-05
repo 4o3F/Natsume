@@ -2,10 +2,8 @@ pub(super) mod execution;
 pub(super) mod printers;
 
 use diesel::{
-    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, NullableExpressionMethods,
-    OptionalExtension, QueryDsl, RunQueryDsl,
-    dsl::{count_star, exists},
-    sql_types::BigInt,
+    BoolExpressionMethods, ExpressionMethods, JoinOnDsl, OptionalExtension, QueryDsl, RunQueryDsl,
+    dsl::count_star, sql_types::BigInt,
 };
 
 use super::{
@@ -13,10 +11,9 @@ use super::{
     PrintRegistration, PrintRequest, PrintSource, PrintState, SourceIdentity,
 };
 use crate::{
+    component::contest::ContestComponent,
     db::Transaction,
-    diesel_schema::{
-        account_mappings, accounts, print_documents, print_requests, print_sources, seats, teams,
-    },
+    diesel_schema::{print_documents, print_requests, print_sources},
 };
 
 // SQLite's integer SUM returns an integer or NULL; Diesel's generic SUM uses Numeric.
@@ -294,31 +291,21 @@ pub(super) fn register(
         }
         return request(transaction, source, &input.request_id);
     }
-    let (account_id, name_zh, name_en, seat_label) = accounts::table
-        .inner_join(teams::table)
-        .left_join(
-            account_mappings::table.on(account_mappings::account_id.eq(accounts::account_id)),
-        )
-        .left_join(seats::table.on(seats::seat_id.eq(account_mappings::seat_id)))
-        .select((
-            accounts::account_id,
-            teams::name_zh,
-            teams::name_en,
-            seats::seat_code.nullable(),
-        ))
-        .filter(accounts::domjudge_username.eq(&input.account))
-        .first::<(String, String, String, Option<String>)>(transaction.connection())
-        .optional()?
+    let owner = ContestComponent::find_print_account(transaction, &input.account)?
         .ok_or(PrintError::Invalid)?;
-    let team_name = if name_zh.is_empty() { name_en } else { name_zh };
+    let team_name = if owner.name_zh.is_empty() {
+        owner.name_en
+    } else {
+        owner.name_zh
+    };
     diesel::insert_into(print_requests::table)
         .values((
             print_requests::source_id.eq(source),
             print_requests::request_id.eq(&input.request_id),
-            print_requests::account_id.eq(account_id),
+            print_requests::account_id.eq(owner.account_id),
             print_requests::account.eq(&input.account),
             print_requests::team_name.eq(team_name),
-            print_requests::seat_label.eq(seat_label),
+            print_requests::seat_label.eq(owner.seat_code),
             print_requests::original_filename.eq(&input.original_filename),
             print_requests::source_sha256.eq(&input.source_sha256),
         ))
@@ -387,12 +374,11 @@ pub(super) fn admit(
     if current.state != PrintState::Preparing {
         return Err(PrintError::Conflict);
     }
-    let identity_exists = diesel::select(exists(
-        accounts::table
-            .filter(accounts::account_id.eq(&current.account_id))
-            .filter(accounts::domjudge_username.eq(&current.account)),
-    ))
-    .get_result::<bool>(transaction.connection())?;
+    let identity_exists = ContestComponent::account_matches_username(
+        transaction,
+        &current.account_id,
+        &current.account,
+    )?;
     if !identity_exists {
         return Err(PrintError::Conflict);
     }
