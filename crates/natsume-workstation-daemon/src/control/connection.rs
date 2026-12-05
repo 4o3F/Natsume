@@ -1146,10 +1146,6 @@ mod tests {
         let peer = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await?;
             let tls = acceptor.accept(tcp).await?;
-            #[expect(
-                clippy::result_large_err,
-                reason = "tungstenite callback requires this response type"
-            )]
             let callback = |_: &Request, _: Response| {
                 Err(tokio_tungstenite::tungstenite::http::Response::builder()
                     .status(403)
