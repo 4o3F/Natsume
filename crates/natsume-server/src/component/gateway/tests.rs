@@ -8,7 +8,7 @@ use std::{
 };
 
 use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -366,7 +366,8 @@ async fn valid_but_expired_persisted_grant_replaces_the_generation() {
 }
 
 fn valid_csr() -> Vec<u8> {
-    let key = KeyPair::generate().unwrap_or_else(|_| panic!("test CSR key generation failed"));
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .unwrap_or_else(|_| panic!("test CSR key generation failed"));
     CertificateParams::default()
         .serialize_request(&key)
         .map_or_else(
