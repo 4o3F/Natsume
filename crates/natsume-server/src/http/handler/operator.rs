@@ -82,20 +82,20 @@ async fn require_logged_out(
     State(state): State<Arc<OperatorComponent>>,
     request: Request,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Ok(credential) = cookie::session_credential(request.headers()) {
         match state.authenticate_session(credential).await {
             Ok(identity) => {
                 if let Some(audit) = request.extensions().get::<RequestAudit>() {
                     audit.record_actor(identity);
                 }
-                return logout_required().into_response();
+                return Err(logout_required());
             }
             Err(OperatorError::SessionAuthenticationFailed) => {}
-            Err(error) => return ApiError::from(error).into_response(),
+            Err(error) => return Err(error.into()),
         }
     }
-    next.run(request).await
+    Ok(next.run(request).await)
 }
 
 fn parse_id(value: &str) -> Result<Uuid, ApiError> {
@@ -121,71 +121,58 @@ fn clear_session(response: Response) -> Response {
     })
 }
 
-pub(crate) async fn list_accounts(State(state): State<Arc<OperatorComponent>>) -> Response {
-    match state.list_accounts().await {
-        Ok(accounts) => Json(
-            accounts
-                .into_iter()
-                .map(OperatorAccountResponse::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+pub(in crate::http) async fn list_accounts(
+    State(state): State<Arc<OperatorComponent>>,
+) -> Result<Response, ApiError> {
+    let accounts = state.list_accounts().await?;
+    Ok(Json(
+        accounts
+            .into_iter()
+            .map(OperatorAccountResponse::from)
+            .collect::<Vec<_>>(),
+    )
+    .into_response())
 }
 
-pub(crate) async fn update_account(
+pub(in crate::http) async fn update_account(
     State(state): State<Arc<OperatorComponent>>,
     Path(path): Path<OperatorAccountPath>,
     request: Request,
-) -> Response {
-    let target = match parse_id(&path.operator_id) {
-        Ok(target) => target,
-        Err(error) => return error.into_response(),
-    };
+) -> Result<StatusCode, ApiError> {
+    let target = parse_id(&path.operator_id)?;
     let Ok(Json(request)) = Json::<OperatorRoleRequest>::from_request(request, &state).await else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state.change_role(target, request.role.into()).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    state.change_role(target, request.role.into()).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn delete_account(
+pub(in crate::http) async fn delete_account(
     State(state): State<Arc<OperatorComponent>>,
     Extension(actor): Extension<OperatorIdentity>,
     Path(path): Path<OperatorAccountPath>,
-) -> Response {
-    let target = match parse_id(&path.operator_id) {
-        Ok(target) => target,
-        Err(error) => return error.into_response(),
-    };
-    match state.delete_account(target).await {
-        Ok(()) if target == actor.operator_id() => {
-            clear_session(StatusCode::NO_CONTENT.into_response())
-        }
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let target = parse_id(&path.operator_id)?;
+    state.delete_account(target).await?;
+    Ok(if target == actor.operator_id() {
+        clear_session(StatusCode::NO_CONTENT.into_response())
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    })
 }
 
-pub(crate) async fn list_invitations(State(state): State<Arc<OperatorComponent>>) -> Response {
-    let invitations = match state.list_invitations().await {
-        Ok(invitations) => invitations,
-        Err(error) => return ApiError::from(error).into_response(),
-    };
-    let now = match now_ms() {
-        Ok(now) => now,
-        Err(error) => return error.into_response(),
-    };
-    Json(
+pub(in crate::http) async fn list_invitations(
+    State(state): State<Arc<OperatorComponent>>,
+) -> Result<Response, ApiError> {
+    let invitations = state.list_invitations().await?;
+    let now = now_ms()?;
+    Ok(Json(
         invitations
             .into_iter()
             .map(|invitation| OperatorInvitationResponse::new(&invitation, now))
             .collect::<Vec<_>>(),
     )
-    .into_response()
+    .into_response())
 }
 
 pub(in crate::http) async fn create_invitation(
@@ -193,45 +180,32 @@ pub(in crate::http) async fn create_invitation(
     State(state): State<Arc<OperatorComponent>>,
     Extension(actor): Extension<OperatorIdentity>,
     request: Result<Json<OperatorRoleRequest>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(request)) = request else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state
+    let issued = state
         .issue_invitation(actor.operator_id(), request.role.into())
-        .await
-    {
-        Ok(issued) => {
-            audit.record_target(AuditTarget::Invitation(issued.invitation.invitation_id));
-            let now = match now_ms() {
-                Ok(now) => now,
-                Err(error) => return error.into_response(),
-            };
-            (
-                StatusCode::CREATED,
-                Json(OperatorInvitationIssuedResponse {
-                    invitation: OperatorInvitationResponse::new(&issued.invitation, now),
-                    token: SecretValue::new(issued.token.expose()),
-                }),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .await?;
+    audit.record_target(AuditTarget::Invitation(issued.invitation.invitation_id));
+    let now = now_ms()?;
+    Ok((
+        StatusCode::CREATED,
+        Json(OperatorInvitationIssuedResponse {
+            invitation: OperatorInvitationResponse::new(&issued.invitation, now),
+            token: SecretValue::new(issued.token.expose()),
+        }),
+    )
+        .into_response())
 }
 
-pub(crate) async fn revoke_invitation(
+pub(in crate::http) async fn revoke_invitation(
     State(state): State<Arc<OperatorComponent>>,
     Path(path): Path<OperatorInvitationPath>,
-) -> Response {
-    let id = match parse_id(&path.invite_id) {
-        Ok(id) => id,
-        Err(error) => return error.into_response(),
-    };
-    match state.revoke_invitation(id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<StatusCode, ApiError> {
+    let id = parse_id(&path.invite_id)?;
+    state.revoke_invitation(id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(in crate::http) async fn regenerate_invitation(
@@ -239,29 +213,19 @@ pub(in crate::http) async fn regenerate_invitation(
     State(state): State<Arc<OperatorComponent>>,
     Extension(actor): Extension<OperatorIdentity>,
     Path(path): Path<OperatorInvitationPath>,
-) -> Response {
-    let id = match parse_id(&path.invite_id) {
-        Ok(id) => id,
-        Err(error) => return error.into_response(),
-    };
-    match state.regenerate_invitation(actor.operator_id(), id).await {
-        Ok(issued) => {
-            audit.record_target(AuditTarget::Invitation(issued.invitation.invitation_id));
-            let now = match now_ms() {
-                Ok(now) => now,
-                Err(error) => return error.into_response(),
-            };
-            (
-                StatusCode::CREATED,
-                Json(OperatorInvitationIssuedResponse {
-                    invitation: OperatorInvitationResponse::new(&issued.invitation, now),
-                    token: SecretValue::new(issued.token.expose()),
-                }),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let id = parse_id(&path.invite_id)?;
+    let issued = state.regenerate_invitation(actor.operator_id(), id).await?;
+    audit.record_target(AuditTarget::Invitation(issued.invitation.invitation_id));
+    let now = now_ms()?;
+    Ok((
+        StatusCode::CREATED,
+        Json(OperatorInvitationIssuedResponse {
+            invitation: OperatorInvitationResponse::new(&issued.invitation, now),
+            token: SecretValue::new(issued.token.expose()),
+        }),
+    )
+        .into_response())
 }
 
 pub(in crate::http) async fn create_password_reset(
@@ -269,58 +233,50 @@ pub(in crate::http) async fn create_password_reset(
     State(state): State<Arc<OperatorComponent>>,
     Extension(actor): Extension<OperatorIdentity>,
     Path(path): Path<OperatorAccountPath>,
-) -> Response {
-    let target = match parse_id(&path.operator_id) {
-        Ok(target) => target,
-        Err(error) => return error.into_response(),
-    };
-    match state
+) -> Result<Response, ApiError> {
+    let target = parse_id(&path.operator_id)?;
+    let issued = state
         .issue_password_reset(actor.operator_id(), target, audit.context())
-        .await
-    {
-        Ok(issued) => {
-            audit.record_target(AuditTarget::PasswordReset(issued.reset.reset_id));
-            (
-                StatusCode::CREATED,
-                Json(OperatorPasswordResetIssuedResponse {
-                    operator_id: issued.reset.operator_id,
-                    reset_id: issued.reset.reset_id,
-                    username: issued.reset.username,
-                    expires_at_unix_ms: issued.reset.expires_at_unix_ms,
-                    token: SecretValue::new(issued.token.expose()),
-                }),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .await?;
+    audit.record_target(AuditTarget::PasswordReset(issued.reset.reset_id));
+    Ok((
+        StatusCode::CREATED,
+        Json(OperatorPasswordResetIssuedResponse {
+            operator_id: issued.reset.operator_id,
+            reset_id: issued.reset.reset_id,
+            username: issued.reset.username,
+            expires_at_unix_ms: issued.reset.expires_at_unix_ms,
+            token: SecretValue::new(issued.token.expose()),
+        }),
+    )
+        .into_response())
 }
 
-pub(crate) async fn inspect_registration(
+pub(in crate::http) async fn inspect_registration(
     State(state): State<Arc<OperatorComponent>>,
     request: Result<Json<OperatorTokenRequest>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(request)) = request else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state.inspect_invitation(request.token.into_string()).await {
-        Ok(invitation) => Json(OperatorRegistrationInspectionResponse {
-            role: invitation.role.into(),
-        })
-        .into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    let invitation = state
+        .inspect_invitation(request.token.into_string())
+        .await?;
+    Ok(Json(OperatorRegistrationInspectionResponse {
+        role: invitation.role.into(),
+    })
+    .into_response())
 }
 
 pub(in crate::http) async fn register_operator(
     Extension(audit): Extension<RequestAudit>,
     State(state): State<Arc<OperatorComponent>>,
     request: Result<Json<OperatorRegistrationRequest>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(request)) = request else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state
+    let identity = state
         .register(
             request.token.into_string(),
             request.username.clone(),
@@ -328,70 +284,57 @@ pub(in crate::http) async fn register_operator(
             request.password_confirmation.into_string(),
             audit.context(),
         )
-        .await
-    {
-        Ok(identity) => {
-            audit.record_target(AuditTarget::Operator(OperatorId::from_committed_operator(
-                identity.operator_id(),
-            )));
-            (
-                StatusCode::CREATED,
-                Json(OperatorAccountResponse {
-                    operator_id: identity.operator_id(),
-                    username: request.username,
-                    role: identity.role().into(),
-                }),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .await?;
+    audit.record_target(AuditTarget::Operator(OperatorId::from_committed_operator(
+        identity.operator_id(),
+    )));
+    Ok((
+        StatusCode::CREATED,
+        Json(OperatorAccountResponse {
+            operator_id: identity.operator_id(),
+            username: request.username,
+            role: identity.role().into(),
+        }),
+    )
+        .into_response())
 }
 
-pub(crate) async fn inspect_password_reset(
+pub(in crate::http) async fn inspect_password_reset(
     State(state): State<Arc<OperatorComponent>>,
     request: Result<Json<OperatorTokenRequest>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(request)) = request else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state
+    let reset = state
         .inspect_password_reset(request.token.into_string())
-        .await
-    {
-        Ok(reset) => Json(OperatorPasswordResetInspectionResponse {
-            username: reset.username,
-        })
-        .into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .await?;
+    Ok(Json(OperatorPasswordResetInspectionResponse {
+        username: reset.username,
+    })
+    .into_response())
 }
 
 pub(in crate::http) async fn reset_password(
     Extension(audit): Extension<RequestAudit>,
     State(state): State<Arc<OperatorComponent>>,
     request: Result<Json<OperatorPasswordResetRequest>, JsonRejection>,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     let Ok(Json(request)) = request else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state
+    let operator_id = state
         .consume_password_reset(
             request.token.into_string(),
             request.password.into_string(),
             request.password_confirmation.into_string(),
             audit.context(),
         )
-        .await
-    {
-        Ok(operator_id) => {
-            audit.record_target(AuditTarget::Operator(OperatorId::from_committed_operator(
-                operator_id,
-            )));
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .await?;
+    audit.record_target(AuditTarget::Operator(OperatorId::from_committed_operator(
+        operator_id,
+    )));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(in crate::http) async fn change_password(
@@ -399,11 +342,11 @@ pub(in crate::http) async fn change_password(
     State(state): State<Arc<OperatorComponent>>,
     Extension(actor): Extension<OperatorIdentity>,
     request: Result<Json<OperatorPasswordChangeRequest>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(request)) = request else {
-        return ApiError::invalid_request("operator_form_rejected").into_response();
+        return Err(ApiError::invalid_request("operator_form_rejected"));
     };
-    match state
+    state
         .change_password(
             actor.operator_id(),
             request.current_password.into_string(),
@@ -412,10 +355,8 @@ pub(in crate::http) async fn change_password(
             audit.context(),
         )
         .await
-    {
-        Ok(()) => clear_session(StatusCode::NO_CONTENT.into_response()),
-        Err(error) => map_password_change_error(error).into_response(),
-    }
+        .map_err(map_password_change_error)?;
+    Ok(clear_session(StatusCode::NO_CONTENT.into_response()))
 }
 
 /// Each arm names its own static discriminant, so the exhaustive match keeps

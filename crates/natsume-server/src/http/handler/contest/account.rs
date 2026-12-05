@@ -72,18 +72,14 @@ impl From<crate::component::contest::TeamDetails> for TeamResponse {
     }
 }
 
-pub(crate) async fn list_accounts(
+pub(in crate::http) async fn list_accounts(
     State(state): State<Arc<ContestComponent>>,
     Extension(_identity): Extension<OperatorIdentity>,
-) -> Response {
-    match state.list_accounts().await {
-        Ok(facts) => {
-            let response = facts
-                .into_iter()
-                .map(AccountResponse::from)
-                .collect::<Vec<_>>();
-            Json(response).into_response()
-        }
-        Err(error) => crate::http::error::ApiError::from(error).into_response(),
-    }
+) -> Result<Response, crate::http::error::ApiError> {
+    let facts = state.list_accounts().await?;
+    let response = facts
+        .into_iter()
+        .map(AccountResponse::from)
+        .collect::<Vec<_>>();
+    Ok(Json(response).into_response())
 }

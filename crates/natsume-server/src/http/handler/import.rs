@@ -214,77 +214,66 @@ pub(crate) async fn get_template() -> Response {
 pub(in crate::http) async fn create_import(
     Extension(audit): Extension<RequestAudit>,
     upload: RosterUpload,
-) -> Response {
-    match upload.operation.create_candidate(&upload.bytes).await {
-        Ok(created) => {
-            audit.record_target(crate::journal::event::types::AuditTarget::Import(
-                created.candidate_id(),
-            ));
-            (
-                StatusCode::CREATED,
-                Json(ImportPreviewResponse {
-                    candidate_id: created.candidate_id(),
-                    preview_token: encode_preview_token(created.preview_token_bytes()),
-                    expires_at_unix_ms: created.expires_at_unix_ms(),
-                    diff: ImportRedactedDiff::from(created.diff()),
-                }),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let created = upload.operation.create_candidate(&upload.bytes).await?;
+    audit.record_target(crate::journal::event::types::AuditTarget::Import(
+        created.candidate_id(),
+    ));
+    Ok((
+        StatusCode::CREATED,
+        Json(ImportPreviewResponse {
+            candidate_id: created.candidate_id(),
+            preview_token: encode_preview_token(created.preview_token_bytes()),
+            expires_at_unix_ms: created.expires_at_unix_ms(),
+            diff: ImportRedactedDiff::from(created.diff()),
+        }),
+    )
+        .into_response())
 }
 
-pub(crate) async fn get_import(State(state): State<ImportState>) -> Response {
-    match state.import.read_pending().await {
-        Ok(pending) => Json(ImportPendingResponse {
-            pending: pending.as_ref().map(ImportPendingSummary::from),
-        })
-        .into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+pub(in crate::http) async fn get_import(
+    State(state): State<ImportState>,
+) -> Result<Response, ApiError> {
+    let pending = state.import.read_pending().await?;
+    Ok(Json(ImportPendingResponse {
+        pending: pending.as_ref().map(ImportPendingSummary::from),
+    })
+    .into_response())
 }
 
-pub(crate) async fn commit_import(
+pub(in crate::http) async fn commit_import(
     State(state): State<ImportState>,
     Path(path): Path<ImportPath>,
     headers: HeaderMap,
     upload: RosterUpload,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     let Some(import_id) = canonical_uuid_v7(&path.import_id) else {
-        return ApiError::invalid_request("import_id_not_canonical_uuid_v7").into_response();
+        return Err(ApiError::invalid_request("import_id_not_canonical_uuid_v7"));
     };
     let Some(token) = headers
         .get(PREVIEW_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(decode_preview_token)
     else {
-        return ApiError::invalid_request("import_preview_token_rejected").into_response();
+        return Err(ApiError::invalid_request("import_preview_token_rejected"));
     };
-    match upload
+    let change = upload
         .operation
         .commit(import_id, &token, &upload.bytes)
-        .await
-    {
-        Ok(change) => {
-            state.device_control.publish(change).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+        .await?;
+    state.device_control.publish(change).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn delete_import(
+pub(in crate::http) async fn delete_import(
     State(state): State<ImportState>,
     Path(path): Path<ImportPath>,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     let Some(import_id) = canonical_uuid_v7(&path.import_id) else {
-        return ApiError::invalid_request("import_id_not_canonical_uuid_v7").into_response();
+        return Err(ApiError::invalid_request("import_id_not_canonical_uuid_v7"));
     };
-    match state.import.discard(import_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    state.import.discard(import_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 impl From<&OrganizationDetails> for ImportOrganizationResponse {

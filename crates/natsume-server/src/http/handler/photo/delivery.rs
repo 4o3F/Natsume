@@ -32,44 +32,35 @@ pub(crate) fn routes() -> Routes<Arc<PhotoComponent>> {
         ),
     ]
 }
-async fn list(State(deliver): State<Arc<PhotoComponent>>) -> Response {
-    match deliver.list().await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+async fn list(State(deliver): State<Arc<PhotoComponent>>) -> Result<Response, ApiError> {
+    Ok(Json(deliver.list().await?).into_response())
 }
 async fn image(
     State(deliver): State<Arc<PhotoComponent>>,
     path: Result<Path<String>, PathRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Path(id)) = path else {
-        return ApiError::invalid_request("photo_account_id").into_response();
+        return Err(ApiError::invalid_request("photo_account_id"));
     };
-    match deliver.image(id).await {
-        Ok((ready, admission)) => response(ready, admission, None),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    let (ready, admission) = deliver.image(id).await?;
+    Ok(response(ready, admission, None))
 }
-async fn export(State(deliver): State<Arc<PhotoComponent>>) -> Response {
-    match deliver.export().await {
-        Ok((ready, admission)) => response(
-            ready,
-            admission,
-            Some("attachment; filename=\"team-photos.zip\""),
-        ),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+async fn export(State(deliver): State<Arc<PhotoComponent>>) -> Result<Response, ApiError> {
+    let (ready, admission) = deliver.export().await?;
+    Ok(response(
+        ready,
+        admission,
+        Some("attachment; filename=\"team-photos.zip\""),
+    ))
 }
 
-async fn export_pyrite(State(deliver): State<Arc<PhotoComponent>>) -> Response {
-    match deliver.export_pyrite().await {
-        Ok((ready, admission)) => response(
-            ready,
-            admission,
-            Some("attachment; filename=\"pyrite-assets.zip\""),
-        ),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+async fn export_pyrite(State(deliver): State<Arc<PhotoComponent>>) -> Result<Response, ApiError> {
+    let (ready, admission) = deliver.export_pyrite().await?;
+    Ok(response(
+        ready,
+        admission,
+        Some("attachment; filename=\"pyrite-assets.zip\""),
+    ))
 }
 
 fn response(

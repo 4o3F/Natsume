@@ -47,35 +47,26 @@ async fn claim(
     State(state): State<Arc<PrintComponent>>,
     Extension(client): Extension<ClientIdentity>,
     body: Result<Json<PrintClaim>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(input)) = body else {
-        return ApiError::invalid_request("print_claim_json").into_response();
+        return Err(ApiError::invalid_request("print_claim_json"));
     };
-    match state.claim(client, input).await {
-        Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(state.claim(client, input).await?).into_response())
 }
 
 async fn current(
     State(state): State<Arc<PrintComponent>>,
     Extension(client): Extension<ClientIdentity>,
-) -> Response {
-    match state.current_attempt(client).await {
-        Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    Ok(Json(state.current_attempt(client).await?).into_response())
 }
 
 async fn attempt(
     State(state): State<Arc<PrintComponent>>,
     Extension(client): Extension<ClientIdentity>,
     PrintPathId(id): PrintPathId,
-) -> Response {
-    match state.get_attempt(client, id).await {
-        Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    Ok(Json(state.get_attempt(client, id).await?).into_response())
 }
 
 async fn register_job(
@@ -83,14 +74,11 @@ async fn register_job(
     Extension(client): Extension<ClientIdentity>,
     PrintPathId(id): PrintPathId,
     body: Result<Json<JobIdentity>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(job)) = body else {
-        return ApiError::invalid_request("print_job_json").into_response();
+        return Err(ApiError::invalid_request("print_job_json"));
     };
-    match state.register_job(client, id, job).await {
-        Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(state.register_job(client, id, job).await?).into_response())
 }
 
 async fn report(
@@ -98,47 +86,37 @@ async fn report(
     Extension(client): Extension<ClientIdentity>,
     PrintPathId(id): PrintPathId,
     body: Result<Json<AttemptReport>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(report)) = body else {
-        return ApiError::invalid_request("print_report_json").into_response();
+        return Err(ApiError::invalid_request("print_report_json"));
     };
-    match state.report_attempt(client, id, report).await {
-        Ok(attempt) => Json(attempt).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(state.report_attempt(client, id, report).await?).into_response())
 }
 
 async fn document(
     State(state): State<Arc<PrintComponent>>,
     Extension(client): Extension<ClientIdentity>,
     PrintPathId(id): PrintPathId,
-) -> Response {
-    match state.attempt_document(client, id).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let bytes = state.attempt_document(client, id).await?;
+    Ok(([(header::CONTENT_TYPE, "application/pdf")], bytes).into_response())
 }
 
 async fn requeue(
     State(state): State<Arc<PrintComponent>>,
     path: Result<Path<i64>, PathRejection>,
     body: Result<Json<PrintRequeue>, JsonRejection>,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     let Ok(Path(sequence)) = path else {
-        return ApiError::invalid_request("print_execution_sequence").into_response();
+        return Err(ApiError::invalid_request("print_execution_sequence"));
     };
     let Ok(Json(input)) = body else {
-        return ApiError::invalid_request("print_requeue_json").into_response();
+        return Err(ApiError::invalid_request("print_requeue_json"));
     };
-    match state.requeue(sequence, input).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    state.requeue(sequence, input).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-async fn executions(State(state): State<Arc<PrintComponent>>) -> Response {
-    match state.list_executions().await {
-        Ok(executions) => Json(executions).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+async fn executions(State(state): State<Arc<PrintComponent>>) -> Result<Response, ApiError> {
+    Ok(Json(state.list_executions().await?).into_response())
 }

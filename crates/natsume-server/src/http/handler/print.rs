@@ -76,134 +76,119 @@ pub(crate) struct PrintSourceCreate {
 }
 
 /// Canonical path IDs reject Axum decoding failures using the public error envelope.
-pub(crate) struct PrintPathId(String);
+pub(in crate::http) struct PrintPathId(String);
 impl<S: Send + Sync> FromRequestParts<S> for PrintPathId {
-    type Rejection = Response;
+    type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Path(id) = Path::<String>::from_request_parts(parts, state)
             .await
             // Malformed request input is a domain rejection; parser detail is irrelevant.
-            .map_err(|_| ApiError::invalid_request("print_path").into_response())?;
-        canonical_id(&id).map_err(|error| ApiError::from(error).into_response())?;
+            .map_err(|_| ApiError::invalid_request("print_path"))?;
+        canonical_id(&id)?;
         Ok(Self(id))
     }
 }
 
-pub(crate) async fn list_queue(State(state): State<Arc<PrintComponent>>) -> Response {
-    match state.list_queue().await {
-        Ok(queue) => Json(queue).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+pub(in crate::http) async fn list_queue(
+    State(state): State<Arc<PrintComponent>>,
+) -> Result<Response, ApiError> {
+    Ok(Json(state.list_queue().await?).into_response())
 }
 
 pub(in crate::http) async fn create_source(
     Extension(audit): Extension<RequestAudit>,
     State(state): State<Arc<PrintComponent>>,
     body: Result<Json<PrintSourceCreate>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("print_json").into_response();
+        return Err(ApiError::invalid_request("print_json"));
     };
-    match state.create_source(body.name).await {
-        Ok(source) => {
-            if let Some(id) = canonical_uuid(&source.source_id) {
-                audit.record_target(crate::journal::event::types::AuditTarget::PrintSource(id));
-            }
-            Json(PrintSourceIssued::from(source)).into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
+    let source = state.create_source(body.name).await?;
+    if let Some(id) = canonical_uuid(&source.source_id) {
+        audit.record_target(crate::journal::event::types::AuditTarget::PrintSource(id));
     }
+    Ok(Json(PrintSourceIssued::from(source)).into_response())
 }
 
-pub(crate) async fn list_sources(State(state): State<Arc<PrintComponent>>) -> Response {
-    match state.list_sources().await {
-        Ok(sources) => Json(
-            sources
-                .into_iter()
-                .map(PrintSource::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+pub(in crate::http) async fn list_sources(
+    State(state): State<Arc<PrintComponent>>,
+) -> Result<Response, ApiError> {
+    let sources = state.list_sources().await?;
+    Ok(Json(
+        sources
+            .into_iter()
+            .map(PrintSource::from)
+            .collect::<Vec<_>>(),
+    )
+    .into_response())
 }
 
-pub(crate) async fn revoke_source(
+pub(in crate::http) async fn revoke_source(
     State(state): State<Arc<PrintComponent>>,
     PrintPathId(id): PrintPathId,
-) -> Response {
-    match state.revoke_source(id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => ApiError::from(e).into_response(),
-    }
+) -> Result<StatusCode, ApiError> {
+    state.revoke_source(id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(in crate::http) async fn register(
     State(state): State<Arc<PrintComponent>>,
     Extension(source): Extension<SourceIdentity>,
     body: Result<Json<PrintRegistration>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("print_json").into_response();
+        return Err(ApiError::invalid_request("print_json"));
     };
-    match state.register(source, body.into()).await {
-        Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    let request = state.register(source, body.into()).await?;
+    Ok(Json(PrintRequest::from(request)).into_response())
 }
 
-pub(crate) async fn get_request(
+pub(in crate::http) async fn get_request(
     State(state): State<Arc<PrintComponent>>,
     Extension(source): Extension<SourceIdentity>,
     PrintPathId(id): PrintPathId,
-) -> Response {
-    match state.get(source, id).await {
-        Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    let request = state.get(source, id).await?;
+    Ok(Json(PrintRequest::from(request)).into_response())
 }
 
-pub(crate) async fn generation_failure(
+pub(in crate::http) async fn generation_failure(
     State(state): State<Arc<PrintComponent>>,
     Extension(source): Extension<SourceIdentity>,
     PrintPathId(id): PrintPathId,
     body: Result<Json<PrintGenerationFailure>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("print_json").into_response();
+        return Err(ApiError::invalid_request("print_json"));
     };
-    match state.generation_failure(source, id, body.into()).await {
-        Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    let request = state.generation_failure(source, id, body.into()).await?;
+    Ok(Json(PrintRequest::from(request)).into_response())
 }
 
-pub(crate) async fn upload(
+pub(in crate::http) async fn upload(
     State(state): State<Arc<PrintComponent>>,
     Extension(source): Extension<SourceIdentity>,
     PrintPathId(id): PrintPathId,
     headers: axum::http::HeaderMap,
     body: Result<Bytes, BytesRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         != Some("application/pdf")
     {
-        return ApiError::invalid_request("print_pdf_content_type").into_response();
+        return Err(ApiError::invalid_request("print_pdf_content_type"));
     }
     let bytes = match body {
         Ok(bytes) => bytes,
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return ApiError::from(PrintError::TooLarge).into_response();
+            return Err(PrintError::TooLarge.into());
         }
-        Err(_) => return ApiError::invalid_request("print_pdf_body").into_response(),
+        Err(_) => return Err(ApiError::invalid_request("print_pdf_body")),
     };
-    match state.upload(source, id, bytes.to_vec()).await {
-        Ok(request) => Json(PrintRequest::from(request)).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    let request = state.upload(source, id, bytes.to_vec()).await?;
+    Ok(Json(PrintRequest::from(request)).into_response())
 }
 
 impl From<PrintError> for ApiError {

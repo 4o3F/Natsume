@@ -95,86 +95,69 @@ async fn create_source(
     Extension(audit): Extension<RequestAudit>,
     State(state): State<Arc<PhotoComponent>>,
     body: Result<Json<PhotoSourceCreate>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("photo_source_json").into_response();
+        return Err(ApiError::invalid_request("photo_source_json"));
     };
-    match state.create_source(body.name).await {
-        Ok(source) => {
-            if let Some(id) = canonical_uuid(source.source_id.as_str()) {
-                audit.record_target(AuditTarget::PhotoSource(id));
-            }
-            (StatusCode::CREATED, Json(source)).into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
+    let source = state.create_source(body.name).await?;
+    if let Some(id) = canonical_uuid(source.source_id.as_str()) {
+        audit.record_target(AuditTarget::PhotoSource(id));
     }
+    Ok((StatusCode::CREATED, Json(source)).into_response())
 }
-async fn list_sources(State(state): State<Arc<PhotoComponent>>) -> Response {
-    match state.list_sources().await {
-        Ok(sources) => Json(sources).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+async fn list_sources(State(state): State<Arc<PhotoComponent>>) -> Result<Response, ApiError> {
+    Ok(Json(state.list_sources().await?).into_response())
 }
 async fn issue_code(
     State(state): State<Arc<PhotoComponent>>,
     path: Result<Path<natsume_photo_protocol::SourceId>, PathRejection>,
     body: Result<Json<PhotoPairingCodeRequest>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Path(id)) = path else {
-        return ApiError::invalid_request("photo_identifier").into_response();
+        return Err(ApiError::invalid_request("photo_identifier"));
     };
     let Ok(Json(_body)) = body else {
-        return ApiError::invalid_request("photo_pairing_code_json").into_response();
+        return Err(ApiError::invalid_request("photo_pairing_code_json"));
     };
-    match state.issue_code(id, PendingEnrollment::Preserve).await {
-        Ok(code) => Json(code).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(state.issue_code(id, PendingEnrollment::Preserve).await?).into_response())
 }
 async fn reset_enrollment(
     State(state): State<Arc<PhotoComponent>>,
     path: Result<Path<natsume_photo_protocol::SourceId>, PathRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Path(id)) = path else {
-        return ApiError::invalid_request("photo_identifier").into_response();
+        return Err(ApiError::invalid_request("photo_identifier"));
     };
-    match state.issue_code(id, PendingEnrollment::Replace).await {
-        Ok(code) => Json(code).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(state.issue_code(id, PendingEnrollment::Replace).await?).into_response())
 }
 async fn update_state(
     State(state): State<Arc<PhotoComponent>>,
     path: Result<Path<natsume_photo_protocol::SourceId>, PathRejection>,
     body: Result<Json<PhotoSourceStateUpdate>, JsonRejection>,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     let Ok(Path(id)) = path else {
-        return ApiError::invalid_request("photo_identifier").into_response();
+        return Err(ApiError::invalid_request("photo_identifier"));
     };
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("photo_source_state_json").into_response();
+        return Err(ApiError::invalid_request("photo_source_state_json"));
     };
-    match state.set_state(id, body.state).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    state.set_state(id, body.state).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
-async fn pair(State(state): State<Arc<PhotoComponent>>, request: Request) -> Response {
+async fn pair(
+    State(state): State<Arc<PhotoComponent>>,
+    request: Request,
+) -> Result<Response, ApiError> {
     let Some(ConnectInfo(PeerAddress(peer))) =
         request.extensions().get::<ConnectInfo<PeerAddress>>()
     else {
-        return ApiError::unavailable("photo_pairing_peer_unavailable").into_response();
+        return Err(ApiError::unavailable("photo_pairing_peer_unavailable"));
     };
-    if let Err(error) = state.admit_pairing(*peer) {
-        return ApiError::from(error).into_response();
-    }
+    state.admit_pairing(*peer)?;
     let Ok(Json(body)) = Json::<PhotoPairRequest>::from_request(request, &state).await else {
-        return ApiError::invalid_request("photo_pairing_json").into_response();
+        return Err(ApiError::invalid_request("photo_pairing_json"));
     };
-    match state.pair(body).await {
-        Ok(issued) => (StatusCode::CREATED, Json(issued)).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok((StatusCode::CREATED, Json(state.pair(body).await?)).into_response())
 }
 async fn mutation_token(
     state: &PhotoComponent,
@@ -182,84 +165,66 @@ async fn mutation_token(
     purpose: CredentialUse,
 ) -> Result<String, ApiError> {
     let token = bearer(headers)?.to_owned();
-    state
-        .check_token(&token, purpose)
-        .await
-        .map_err(ApiError::from)?;
+    state.check_token(&token, purpose).await?;
     Ok(token)
 }
-async fn confirm(State(state): State<Arc<PhotoComponent>>, request: Request) -> Response {
-    let token = match mutation_token(&state, request.headers(), CredentialUse::Initialization).await
-    {
-        Ok(token) => token,
-        Err(error) => return error.into_response(),
-    };
+async fn confirm(
+    State(state): State<Arc<PhotoComponent>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let token = mutation_token(&state, request.headers(), CredentialUse::Initialization).await?;
     let Ok(Json(body)) = Json::<PhotoConfirmation>::from_request(request, &state).await else {
-        return ApiError::invalid_request("photo_confirmation_json").into_response();
+        return Err(ApiError::invalid_request("photo_confirmation_json"));
     };
-    match state.confirm(&token, body).await {
-        Ok(source) => Json(source).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(state.confirm(&token, body).await?).into_response())
 }
-async fn initialization(State(state): State<Arc<PhotoComponent>>, headers: HeaderMap) -> Response {
-    let token = match bearer(&headers) {
-        Ok(token) => token,
-        Err(error) => return error.into_response(),
-    };
-    match state.initialize(token).await {
-        Ok(download) => (
-            [
-                (header::CONTENT_TYPE, "application/json".to_owned()),
-                (header::ETAG, format!("\"{}\"", download.sha256)),
-            ],
-            download.json,
-        )
-            .into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+async fn initialization(
+    State(state): State<Arc<PhotoComponent>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let token = bearer(&headers)?;
+    let download = state.initialize(token).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (header::ETAG, format!("\"{}\"", download.sha256)),
+        ],
+        download.json,
+    )
+        .into_response())
 }
 async fn resource(
     State(state): State<Arc<PhotoComponent>>,
     path: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Path(hash)) = path else {
-        return ApiError::invalid_request("photo_resource_path").into_response();
+        return Err(ApiError::invalid_request("photo_resource_path"));
     };
-    let token = match bearer(&headers) {
-        Ok(token) => token,
-        Err(error) => return error.into_response(),
-    };
-    match state.resource(token, &hash).await {
-        Ok(download) => {
-            // Retain capacity until the response stream is consumed/dropped.
-            let stream = futures_util::stream::unfold(
-                (Some(download.bytes), download.permit),
-                |(bytes, permit)| async move {
-                    bytes.map(|bytes| (Ok::<_, std::io::Error>(Bytes::from(bytes)), (None, permit)))
-                },
-            );
-            (
-                [(header::CONTENT_TYPE, "image/png")],
-                Body::from_stream(stream),
-            )
-                .into_response()
-        }
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    let token = bearer(&headers)?;
+    let download = state.resource(token, &hash).await?;
+    // Retain capacity until the response stream is consumed/dropped.
+    let stream = futures_util::stream::unfold(
+        (Some(download.bytes), download.permit),
+        |(bytes, permit)| async move {
+            bytes.map(|bytes| (Ok::<_, std::io::Error>(Bytes::from(bytes)), (None, permit)))
+        },
+    );
+    Ok((
+        [(header::CONTENT_TYPE, "image/png")],
+        Body::from_stream(stream),
+    )
+        .into_response())
 }
-async fn complete(State(state): State<Arc<PhotoComponent>>, request: Request) -> Response {
-    let token = match mutation_token(&state, request.headers(), CredentialUse::Completion).await {
-        Ok(token) => token,
-        Err(error) => return error.into_response(),
-    };
+async fn complete(
+    State(state): State<Arc<PhotoComponent>>,
+    request: Request,
+) -> Result<StatusCode, ApiError> {
+    let token = mutation_token(&state, request.headers(), CredentialUse::Completion).await?;
     let Ok(Json(body)) = Json::<PhotoInitializationComplete>::from_request(request, &state).await
     else {
-        return ApiError::invalid_request("photo_completion_json").into_response();
+        return Err(ApiError::invalid_request("photo_completion_json"));
     };
-    match state.complete(&token, body).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    state.complete(&token, body).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

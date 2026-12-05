@@ -43,14 +43,11 @@ pub(crate) fn routes() -> Routes<Arc<PhotoComponent>> {
 async fn pending(
     State(accept): State<Arc<PhotoComponent>>,
     query: Result<Query<PendingPhotoQuery>, QueryRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Query(query)) = query else {
-        return ApiError::invalid_request("photo_pending_query").into_response();
+        return Err(ApiError::invalid_request("photo_pending_query"));
     };
-    match accept.pending(query).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(accept.pending(query).await?).into_response())
 }
 
 fn id(path: Result<Path<String>, PathRejection>) -> Option<uuid::Uuid> {
@@ -60,40 +57,31 @@ fn id(path: Result<Path<String>, PathRejection>) -> Option<uuid::Uuid> {
 async fn preview(
     State(accept): State<Arc<PhotoComponent>>,
     path: Result<Path<String>, PathRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Some(id) = id(path) else {
-        return ApiError::invalid_request("photo_import_id").into_response();
+        return Err(ApiError::invalid_request("photo_import_id"));
     };
-    match accept.preview(id).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(accept.preview(id).await?).into_response())
 }
 async fn commit(
     State(accept): State<Arc<PhotoComponent>>,
     path: Result<Path<String>, PathRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Some(id) = id(path) else {
-        return ApiError::invalid_request("photo_import_id").into_response();
+        return Err(ApiError::invalid_request("photo_import_id"));
     };
-    match accept.commit(id).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(accept.commit(id).await?).into_response())
 }
 async fn decide(
     State(accept): State<Arc<PhotoComponent>>,
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<PhotoDecision>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Some(id) = id(path) else {
-        return ApiError::invalid_request("photo_import_id").into_response();
+        return Err(ApiError::invalid_request("photo_import_id"));
     };
     let Ok(Json(decision)) = body else {
-        return ApiError::invalid_request("photo_decision").into_response();
+        return Err(ApiError::invalid_request("photo_decision"));
     };
-    match accept.decide(id, decision).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => ApiError::from(error).into_response(),
-    }
+    Ok(Json(accept.decide(id, decision).await?).into_response())
 }
