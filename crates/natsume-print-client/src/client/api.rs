@@ -1,3 +1,4 @@
+use natsume_print_protocol::paths;
 use reqwest::{
     Method,
     header::{AUTHORIZATION, HeaderValue},
@@ -10,7 +11,10 @@ use snafu::{ResultExt as _, ensure};
 use super::{
     config::Config,
     error::{RejectedSnafu, ResponseSnafu, Result, TransportSnafu},
-    wire::{Attempt, Job, Pairing, PrinterInfo, Report},
+    wire::{
+        Attempt, DOCUMENT_LIMIT, Job, Pairing, PrintClaim, PrintClientPair, PrinterInfo, Report,
+        validate_pairing,
+    },
 };
 
 #[derive(Clone)]
@@ -34,9 +38,7 @@ impl Api {
     }
 
     fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
-        let mut request = self
-            .http
-            .request(method, format!("{}/api/v2/print/{path}", self.origin));
+        let mut request = self.http.request(method, format!("{}{path}", self.origin));
         if let Some(token) = &self.token {
             let mut header = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
                 .map_err(|_| ResponseSnafu.build())?;
@@ -77,38 +79,42 @@ impl Api {
     }
 
     pub async fn pair(&self, code: &str) -> Result<Pairing> {
-        let pairing: Pairing = Self::json(
-            self.request(Method::POST, "client/pair")?
-                .json(&serde_json::json!({"code":code})),
-        )
+        let pairing: Pairing = Self::json(self.request(Method::POST, paths::CLIENT_PAIR)?.json(
+            &PrintClientPair {
+                code: code.to_owned(),
+            },
+        ))
         .await?;
-        pairing.validate()?;
+        validate_pairing(&pairing)?;
         Ok(pairing)
     }
 
     pub async fn confirm(&self) -> Result<PrinterInfo> {
-        Self::json(self.request(Method::POST, "client/confirmation")?).await
+        Self::json(self.request(Method::POST, paths::CLIENT_CONFIRMATION)?).await
     }
 
     pub async fn current(&self) -> Result<Option<Attempt>> {
-        Self::json(self.request(Method::GET, "client/attempts/current")?).await
+        Self::json(self.request(Method::GET, paths::CLIENT_ATTEMPTS_CURRENT)?).await
     }
 
     pub async fn claim(&self, request_id: &str, queue_name: &str) -> Result<Option<Attempt>> {
         Self::json(
-            self.request(Method::POST, "client/claims")?
-                .json(&serde_json::json!({"request_id":request_id,"queue_name":queue_name})),
+            self.request(Method::POST, paths::CLIENT_CLAIMS)?
+                .json(&PrintClaim {
+                    request_id: request_id.to_owned(),
+                    queue_name: queue_name.to_owned(),
+                }),
         )
         .await
     }
 
     pub async fn attempt(&self, id: &str) -> Result<Attempt> {
-        Self::json(self.request(Method::GET, &format!("client/attempts/{id}"))?).await
+        Self::json(self.request(Method::GET, &paths::client_attempt(id))?).await
     }
 
     pub async fn register(&self, id: &str, job: &Job) -> Result<Attempt> {
         Self::json(
-            self.request(Method::PUT, &format!("client/attempts/{id}/job"))?
+            self.request(Method::PUT, &paths::client_attempt_job(id))?
                 .json(job),
         )
         .await
@@ -116,7 +122,7 @@ impl Api {
 
     pub async fn report(&self, id: &str, report: &Report) -> Result<Attempt> {
         Self::json(
-            self.request(Method::POST, &format!("client/attempts/{id}/reports"))?
+            self.request(Method::POST, &paths::client_attempt_reports(id))?
                 .json(report),
         )
         .await
@@ -126,13 +132,13 @@ impl Api {
         let bytes = Self::bytes(
             self.request(
                 Method::GET,
-                &format!("client/attempts/{}/document", attempt.attempt_id),
+                &paths::client_attempt_document(&attempt.attempt_id),
             )?,
-            8 * 1024 * 1024,
+            DOCUMENT_LIMIT,
         )
         .await?;
         ensure!(
-            bytes.len() as u64 == attempt.document_bytes
+            i64::try_from(bytes.len()).ok() == Some(attempt.document_bytes)
                 && hex::encode(Sha256::digest(&bytes)) == attempt.document_sha256,
             ResponseSnafu
         );

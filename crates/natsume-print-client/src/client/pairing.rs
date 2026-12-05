@@ -2,7 +2,7 @@ use super::{
     api::Api,
     error::Result,
     state::Store,
-    wire::{Binding, Pairing},
+    wire::{Binding, Pairing, validate_pairing, validate_printer_info},
 };
 
 /// Platform credential operations; no token is persisted in the execution journal.
@@ -18,12 +18,11 @@ pub(super) fn restore(store: &mut Store, credentials: &impl Credentials) -> Resu
     };
     if binding.confirmed {
         let token = credentials.load(&store.state.server_url, &binding.client_id)?;
-        Pairing {
+        validate_pairing(&Pairing {
             printer_id: binding.printer_id,
             client_id: binding.client_id,
             token: token.clone(),
-        }
-        .validate()?;
+        })?;
         return Ok(Some(token));
     }
     credentials.remove(&store.state.server_url, &binding.client_id)?;
@@ -56,7 +55,7 @@ pub(super) async fn complete(
     let result = async {
         credentials.save(&store.state.server_url, &binding.client_id, &pairing.token)?;
         api.authenticate(pairing.token);
-        api.confirm().await?.validate(&binding)?;
+        validate_printer_info(&api.confirm().await?, &binding)?;
         let mut state = store.state.clone();
         state.binding = Some(Binding {
             confirmed: true,

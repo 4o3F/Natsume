@@ -1,4 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+
+pub(crate) use natsume_print_protocol::{
+    GenerationFailure, PrintAdmission, PrintDocument, PrintGenerationFailure, PrintRegistration,
+    PrintRequest, PrintState,
+};
 
 use crate::component::print as domain;
 
@@ -17,76 +22,6 @@ pub(crate) struct PrintSourceIssued {
     name: String,
     revoked: bool,
     token: String,
-}
-
-#[derive(Deserialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintRegistration {
-    request_id: String,
-    account: String,
-    /// Display only: at most 1024 UTF-8 bytes, without separators or controls.
-    original_filename: String,
-    source_sha256: String,
-}
-
-#[derive(Serialize, Deserialize, specta::Type)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum GenerationFailure {
-    CompileTimeout,
-    CompileFailed,
-    DocumentTooLarge,
-    WrapperDeadline,
-}
-
-#[derive(Deserialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintGenerationFailure {
-    code: GenerationFailure,
-}
-
-#[derive(Serialize, specta::Type)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PrintState {
-    Preparing,
-    GenerationFailed,
-    Ready,
-}
-
-#[derive(Serialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintDocument {
-    sha256: String,
-    #[specta(type = specta_typescript::Number)]
-    bytes: i64,
-    #[specta(type = specta_typescript::Number)]
-    pages: i64,
-}
-
-#[derive(Serialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintAdmission {
-    #[specta(type = specta_typescript::Number)]
-    ready_sequence: i64,
-    #[specta(type = specta_typescript::Number)]
-    ahead_tasks: i64,
-    #[specta(type = specta_typescript::Number)]
-    ahead_pages: i64,
-    #[specta(type = specta_typescript::Number)]
-    in_progress_tasks: i64,
-}
-
-#[derive(Serialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintRequest {
-    request_id: String,
-    account_id: String,
-    account: String,
-    team_name: String,
-    seat_label: Option<String>,
-    state: PrintState,
-    document: Option<PrintDocument>,
-    admission: Option<PrintAdmission>,
-    generation_failure: Option<GenerationFailure>,
 }
 
 impl From<domain::PrintSource> for PrintSource {

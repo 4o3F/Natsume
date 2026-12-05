@@ -90,8 +90,11 @@ impl Snapshot {
             | Work::Reporting {
                 report: Report::Printed(job),
                 ..
-            } => Some(job.job_id),
-            _ => state.work.attempt().and_then(|attempt| attempt.job_id),
+            } => job.job_id_u32().ok(),
+            _ => state
+                .work
+                .attempt()
+                .and_then(|attempt| attempt.job_id_u32().ok().flatten()),
         };
         Self {
             origin: state.server_url.clone(),

@@ -10,15 +10,7 @@ use super::{
 };
 use crate::db::TransactionError;
 
-#[derive(serde::Serialize, specta::Type)]
-pub(crate) struct PrintPrinter {
-    pub printer_id: String,
-    pub name: String,
-    pub client_id: Option<String>,
-    pub client_confirmed: bool,
-    #[specta(type = Option<specta_typescript::Number>)]
-    pub pairing_expires_at_unix_ms: Option<i64>,
-}
+pub(crate) use natsume_print_protocol::{PrintClientIssued, PrintPrinter};
 
 #[derive(serde::Serialize, specta::Type)]
 pub(crate) struct PrintPairingCode {
@@ -26,13 +18,6 @@ pub(crate) struct PrintPairingCode {
     pub code: String,
     #[specta(type = specta_typescript::Number)]
     pub expires_at_unix_ms: i64,
-}
-
-#[derive(serde::Serialize, specta::Type)]
-pub(crate) struct PrintClientIssued {
-    pub printer_id: String,
-    pub client_id: String,
-    pub token: String,
 }
 
 /// Bounded by the global admission limit; rejected traffic cannot grow the maps.

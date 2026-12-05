@@ -229,7 +229,7 @@ async fn real_typst_https_admission_replay_lost_response_restart_and_revocation(
             .documents_path()
             .join(format!("{}.pdf", first_document.sha256)),
     )?;
-    assert_eq!(pdf.len() as u64, first_document.bytes);
+    assert_eq!(i64::try_from(pdf.len()).ok(), Some(first_document.bytes));
     let pdf_path = private.path().join("admitted.pdf");
     std::fs::write(&pdf_path, &pdf)?;
     let text = std::process::Command::new("pdftotext")

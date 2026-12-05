@@ -12,6 +12,10 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::{delete, post},
 };
+use natsume_print_protocol::{
+    PrintClientPair,
+    paths::{CLIENT_CONFIRMATION_ROUTE, CLIENT_PAIR_ROUTE},
+};
 use serde::Deserialize;
 
 use super::{ApiError, PrintComponent, PrintError, PrintPathId, middleware};
@@ -21,12 +25,6 @@ use crate::tls::PeerAddress;
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrintPrinterCreate {
     name: String,
-}
-
-#[derive(Deserialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintClientPair {
-    code: String,
 }
 
 pub(super) fn operator_routes() -> Routes<Arc<PrintComponent>> {
@@ -49,10 +47,10 @@ pub(super) fn operator_routes() -> Routes<Arc<PrintComponent>> {
 pub(super) fn public_routes(state: Arc<PrintComponent>) -> Routes<Arc<PrintComponent>> {
     vec![
         (
-            "/print/client/pair",
+            CLIENT_PAIR_ROUTE,
             post(pair).route_layer(axum_middleware::from_fn_with_state(state, pairing_limit)),
         ),
-        ("/print/client/confirmation", post(confirm)),
+        (CLIENT_CONFIRMATION_ROUTE, post(confirm)),
     ]
 }
 

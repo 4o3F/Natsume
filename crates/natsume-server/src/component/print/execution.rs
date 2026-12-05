@@ -46,15 +46,9 @@ impl AttemptOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, specta::Type)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AttemptState {
-    Preparing,
-    Observing,
-    Printed,
-    Failed,
-    Unknown,
-}
+pub(crate) use natsume_print_protocol::{
+    AttemptReport, AttemptState, JobIdentity, PrintAttempt, PrintClaim,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
@@ -103,73 +97,10 @@ pub(crate) struct PrintExecution {
     pub last_outcome: Option<AttemptOutcome>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, specta::Type)]
-pub(crate) struct PrintAttempt {
-    pub attempt_id: String,
-    #[specta(type = specta_typescript::Number)]
-    pub ready_sequence: i64,
-    pub printer_id: String,
-    pub client_id: String,
-    pub attempt_number: i32,
-    pub queue_name: String,
-    pub label: String,
-    pub state: AttemptState,
-    #[specta(type = specta_typescript::Number)]
-    pub claimed_at_unix_ms: i64,
-    #[specta(type = specta_typescript::Number)]
-    pub prepare_expires_at_unix_ms: i64,
-    #[specta(type = specta_typescript::Number)]
-    pub lease_expires_at_unix_ms: i64,
-    #[specta(type = specta_typescript::Number)]
-    pub last_contact_at_unix_ms: i64,
-    #[specta(type = Option<specta_typescript::Number>)]
-    pub last_observed_at_unix_ms: Option<i64>,
-    #[specta(type = Option<specta_typescript::Number>)]
-    pub job_id: Option<i64>,
-    #[specta(type = Option<specta_typescript::Number>)]
-    pub finished_at_unix_ms: Option<i64>,
-    pub document_sha256: String,
-    #[specta(type = specta_typescript::Number)]
-    pub document_bytes: i64,
-    #[specta(type = specta_typescript::Number)]
-    pub document_pages: i64,
-}
-
 #[derive(Debug, Deserialize, specta::Type)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrintRequeue {
     pub expected_requeue_count: i32,
-}
-
-#[derive(Debug, Deserialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PrintClaim {
-    pub request_id: String,
-    pub queue_name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, specta::Type)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct JobIdentity {
-    pub queue_name: String,
-    #[specta(type = specta_typescript::Number)]
-    pub job_id: i64,
-    pub label: String,
-}
-
-#[derive(Debug, Deserialize, specta::Type)]
-#[serde(
-    tag = "kind",
-    content = "job",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub(crate) enum AttemptReport {
-    Contact,
-    Observed(JobIdentity),
-    Printed(JobIdentity),
-    Failed,
-    Unknown,
 }
 
 impl PrintComponent {

@@ -456,6 +456,7 @@ if [ "$1 $2" = 'nextest --version' ] && [ "$NATSUME_TEST_MISSING_NEXTEST" = '1' 
             "natsume-photo-client",
             "natsume-photo-protocol",
             "natsume-print-client",
+            "natsume-print-protocol",
           ]
           : packageTargets[target as keyof typeof packageTargets].crates)
           .filter((name) => name !== helper)

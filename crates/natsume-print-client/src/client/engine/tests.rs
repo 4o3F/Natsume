@@ -16,7 +16,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::super::{
     config::Config,
-    wire::{AttemptState, Pairing},
+    wire::{AttemptState, Pairing, validate_pairing, validate_printer_info},
 };
 use super::*;
 
@@ -58,7 +58,7 @@ fn attempt() -> Attempt {
         job_id: None,
         finished_at_unix_ms: None,
         document_sha256: hex::encode(Sha256::digest(PDF)),
-        document_bytes: PDF.len() as u64,
+        document_bytes: must(i64::try_from(PDF.len())),
         document_pages: 1,
     }
 }
@@ -319,7 +319,7 @@ async fn pause_is_persistent_and_does_not_cancel_existing_work() {
         &config,
         Work::Observing {
             attempt: registered(),
-            job: attempt().job(42),
+            job: attempt_job(&attempt(), 42),
         },
         true,
         FakePrinter::default(),
@@ -494,7 +494,7 @@ async fn restart_only_observes_a_saved_job_and_never_submits_it_again() {
         &config,
         Work::Observing {
             attempt: registered(),
-            job: attempt().job(42),
+            job: attempt_job(&attempt(), 42),
         },
         false,
         printer,
@@ -532,7 +532,7 @@ async fn completed_result_is_retried_after_a_lost_response_without_reprinting() 
         &config,
         Work::Reporting {
             attempt: registered(),
-            report: Report::Printed(attempt().job(42)),
+            report: Report::Printed(attempt_job(&attempt(), 42)),
         },
         false,
         FakePrinter::default(),
@@ -567,7 +567,7 @@ async fn missing_deleted_and_reused_job_ids_are_unknown_not_success() {
             &config,
             Work::Observing {
                 attempt: registered(),
-                job: attempt().job(42),
+                job: attempt_job(&attempt(), 42),
             },
             false,
             printer,
@@ -599,7 +599,7 @@ async fn sent_to_device_and_faulted_matching_jobs_keep_observing() {
             &config,
             Work::Observing {
                 attempt: registered(),
-                job: attempt().job(42),
+                job: attempt_job(&attempt(), 42),
             },
             false,
             printer,
@@ -622,7 +622,7 @@ async fn terminal_server_attempt_clears_local_work_without_observing_or_submitti
         &config,
         Work::Observing {
             attempt: registered(),
-            job: attempt().job(42),
+            job: attempt_job(&attempt(), 42),
         },
         false,
         FakePrinter::default(),
@@ -664,7 +664,7 @@ async fn mismatched_server_identity_or_job_never_reaches_the_printer() {
             &config,
             Work::Observing {
                 attempt: registered(),
-                job: attempt().job(42),
+                job: attempt_job(&attempt(), 42),
             },
             false,
             FakePrinter::default(),
@@ -717,9 +717,12 @@ async fn pairing_uses_separate_endpoints_and_has_no_json_version_field() {
     let config = config(&directory, &server);
     let mut api = must(Api::new(&config));
     let pairing = must(api.pair("ABCD-2345").await);
-    must(pairing.validate());
+    must(validate_pairing(&pairing));
     api.authenticate(pairing.token);
-    must(must(api.confirm().await).validate(&binding()));
+    must(validate_printer_info(
+        &must(api.confirm().await),
+        &binding(),
+    ));
     let seen = must(server.seen.lock());
     assert!(!seen[0].authenticated);
     assert!(seen[1].authenticated);
@@ -730,7 +733,7 @@ async fn pairing_uses_separate_endpoints_and_has_no_json_version_field() {
         client_id: CLIENT.to_owned(),
         token: "wrong".to_owned(),
     };
-    assert!(malformed.validate().is_err());
+    assert!(validate_pairing(&malformed).is_err());
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ use snafu::{ResultExt as _, ensure};
 use super::{
     config::Config,
     error::{AttentionSnafu, RecordSnafu, Result, StorageSnafu},
-    wire::{Attempt, Binding, Job, Report, canonical_id},
+    wire::{Attempt, Binding, Job, Report, attempt_job, canonical_id, validate_attempt},
 };
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
@@ -89,23 +89,25 @@ impl State {
                 }
                 .build()
             })?;
-            attempt.validate(binding, &self.queue_name)?;
+            validate_attempt(attempt, binding, &self.queue_name)?;
             ensure!(
-                attempt.active(),
+                attempt.is_active(),
                 AttentionSnafu {
                     reason: "local work contains a terminal attempt"
                 }
             );
             match &self.work {
                 Work::Observing { job, .. } => ensure!(
-                    *job == attempt.job(job.job_id) && job.job_id > 0,
+                    job.job_id_u32()
+                        .is_ok_and(|id| *job == attempt_job(attempt, id)),
                     AttentionSnafu {
                         reason: "invalid local job identity"
                     }
                 ),
                 Work::Reporting { report, .. } => match report {
                     Report::Printed(job) => ensure!(
-                        *job == attempt.job(job.job_id) && job.job_id > 0,
+                        job.job_id_u32()
+                            .is_ok_and(|id| *job == attempt_job(attempt, id)),
                         AttentionSnafu {
                             reason: "invalid completion identity"
                         }

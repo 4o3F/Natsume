@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::db::{Database, PersistenceError, TransactionError};
 use storage::{DocumentStore, StorageError};
 
-pub(crate) const DOCUMENT_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const DOCUMENT_LIMIT: usize = natsume_print_protocol::DOCUMENT_LIMIT;
 
 pub(crate) struct PrintComponent {
     database: Database,
@@ -191,12 +191,7 @@ impl From<PersistenceError> for PrintError {
     }
 }
 pub(crate) fn canonical_id(value: &str) -> Result<(), PrintError> {
-    // Malformed request IDs are a domain rejection; UUID parser detail is irrelevant.
-    let id = Uuid::parse_str(value).map_err(|_| PrintError::Invalid)?;
-    if id.get_version_num() != 7
-        || id.get_variant() != uuid::Variant::RFC4122
-        || id.to_string() != value
-    {
+    if !natsume_print_protocol::is_canonical_uuid_v7(value) {
         return Err(PrintError::Invalid);
     }
     Ok(())
@@ -443,10 +438,7 @@ impl PrintComponent {
 }
 
 fn lowercase_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    natsume_print_protocol::is_lowercase_sha256(value)
 }
 
 fn hash_matches(actual: &[u8], expected: &[u8; 32]) -> bool {

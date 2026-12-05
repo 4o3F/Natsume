@@ -1631,6 +1631,7 @@ crates/natsume-workstation-protocol/
 crates/natsume-workstation-ipc/
 crates/natsume-print-client/
 crates/natsume-print-domjudge/
+crates/natsume-print-protocol/   # Print Source / Client 与 Server 共享的跨进程 HTTP wire 契约
 crates/natsume-photo-client/
 crates/natsume-photo-protocol/   # 首次授权初始化的双端 HTTP 数据契约
 crates/natsume-contest-domain/    # 实际多生产消费者需要时提取
@@ -1644,6 +1645,8 @@ crates/natsume-photo-package/     # 成果包契约随双端实现提取，不�
 `natsume-contest-domain` 只承载共同需要的稳定身份、非秘密基础资料和纯值约束， 不含 DB、网络、文件系统、GUI、输入格式或业务编排，不创建第二套队伍身份。 `natsume-photo-package` 只承载专用成果格式与签名／完整性契约，不接管名单、来源授权和审批。 域类型共享不共享 authority，也不把所有领域状态机、DTO 或错误码塞进全局 core。
 
 `natsume-photo-protocol` 承载当前 Server 和 Photo Client 都消费的首次初始化 HTTP 请求、响应、快照关系校验和协议值类型，不承载未来的照片成果包。`PhotoTeam` 是既有 Contest account/team 事实的七字段传输投影，沿用 `account_id`，不生成或维护另一套队伍身份；将来其他领域确实需要共同的身份约束时，再按上面的条件提取 `natsume-contest-domain`。本 PR 尚未发布的版本 1 契约允许双端同步修改；发布后的版本变更必须显式协调，不能通过手动重复校验掩盖漂移。
+
+`natsume-print-protocol` 承载 Server、`natsume-print-domjudge`（Source）和 `natsume-print-client`（Print Client）共享的跨进程 HTTP wire 契约（请求/响应 DTO、`/api/v2/print/...` 路径常量、规范 UUIDv7/SHA-256 校验、可空字段 `required_option` 约束及 `i64`/`u32` Job ID 显式转换），保持纯平台无关，通过可选 `typescript` feature 供 Server 导出 Web 类型；仅 Operator 管理页使用的 DTO 留在 `natsume-server` 内部，不承载数据库、HTTP 框架、Windows 队列或本地持久化状态逻辑。
 
 共享 crate准入条件：
 

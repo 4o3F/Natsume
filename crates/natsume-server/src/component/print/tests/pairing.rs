@@ -316,7 +316,7 @@ async fn print_migration_rollback_preserves_roster_and_document_files() {
         must(connection.run_pending_migrations(migrations())).len(),
         reverted
     );
-    assert!(must(f.database.read(db::printers::list).await).is_empty());
+    assert_eq!(must(f.database.read(db::printers::list).await), []);
     assert!(must(f.print.list_sources().await).is_empty());
     assert!(must(f.print.list_executions().await).is_empty());
 }
