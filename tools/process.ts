@@ -72,7 +72,7 @@ export const packageTargets = {
     platform: "windows",
     rustPlatforms: ["linux", "windows"],
     format: "zip",
-    crates: ["natsume-print-client"],
+    crates: ["natsume-print-client", "natsume-print-protocol"],
     binaries: ["natsume-print-client"],
     assets: [],
     web: false,
