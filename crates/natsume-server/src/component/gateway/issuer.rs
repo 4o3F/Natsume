@@ -325,7 +325,7 @@ mod tests {
     use base64::Engine as _;
     use rcgen::{
         BasicConstraints, CustomExtension, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-        KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
+        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
     };
     use snafu::Snafu;
     use time::{Duration, OffsetDateTime};
@@ -448,7 +448,7 @@ mod tests {
                 &[1, 3, 6, 1, 4, 1, 55555, 1],
                 vec![5, 0],
             ));
-        let subject_key = KeyPair::generate()
+        let subject_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
         let csr_der = csr(&requested, &subject_key)?;
         let credential_id = Uuid::now_v7();
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn malformed_tampered_and_non_p256_csrs_are_rejected() -> Result<(), TestError> {
         let params = CertificateParams::default();
-        let p256_key = KeyPair::generate()
+        let p256_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
         let valid = csr(&params, &p256_key)?;
 
@@ -629,7 +629,7 @@ mod tests {
         let (issuer, issue_count) = GatewayIssuer::for_test()
             .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
         let params = CertificateParams::default();
-        let key = KeyPair::generate()
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
         let csr_der = csr(&params, &key)?;
 

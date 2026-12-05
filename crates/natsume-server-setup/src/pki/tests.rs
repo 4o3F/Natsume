@@ -53,7 +53,7 @@ fn is_self_signed(certificate: &Certificate) -> Result<bool, TestError> {
 
 #[test]
 fn certificate_and_plaintext_pkcs8_format_matrix() -> Result<(), TestError> {
-    let key = KeyPair::generate()?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
     let params = CertificateParams::new(vec![Ipv4Addr::LOCALHOST.to_string()])?;
     let cert = params.self_signed(&key)?;
     let imported = import_certificate(cert.der())?;
