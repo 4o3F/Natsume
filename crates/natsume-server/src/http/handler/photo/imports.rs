@@ -31,14 +31,17 @@ pub(crate) fn routes() -> Routes<Arc<PhotoComponent>> {
     ]
 }
 
-async fn upload(State(photo): State<Arc<PhotoComponent>>, request: Request) -> Response {
+async fn upload(
+    State(photo): State<Arc<PhotoComponent>>,
+    request: Request,
+) -> Result<Response, ApiError> {
     if request
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         != Some("application/zip")
     {
-        return ApiError::invalid_request("photo_zip_content_type").into_response();
+        return Err(ApiError::invalid_request("photo_zip_content_type"));
     }
     if let Some(value) = request.headers().get(header::CONTENT_LENGTH) {
         let Some(length) = value
@@ -46,10 +49,10 @@ async fn upload(State(photo): State<Arc<PhotoComponent>>, request: Request) -> R
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
         else {
-            return ApiError::invalid_request("photo_upload_length").into_response();
+            return Err(ApiError::invalid_request("photo_upload_length"));
         };
         if length > natsume_photo_protocol::results::PACKAGE_LIMIT {
-            return super::map_error(ResultImportError::Limit).into_response();
+            return Err(ResultImportError::Limit.into());
         }
     }
     let audit = request.extensions().get::<RequestAudit>().cloned();
@@ -58,7 +61,7 @@ async fn upload(State(photo): State<Arc<PhotoComponent>>, request: Request) -> R
         .get::<crate::lifecycle::Admission>()
         .cloned()
     else {
-        return ApiError::unavailable("photo_upload_not_admitted").into_response();
+        return Err(ApiError::unavailable("photo_upload_not_admitted"));
     };
     let deadline = tokio::time::Instant::now() + crate::component::photo::limits::OPERATION_TIMEOUT;
     let stream = futures_util::stream::unfold(
@@ -78,29 +81,22 @@ async fn upload(State(photo): State<Arc<PhotoComponent>>, request: Request) -> R
         },
     );
     let input = tokio_util::io::StreamReader::new(Box::pin(stream));
-    match photo.upload_results(input).await {
-        Ok(job) => {
-            if let Some(audit) = audit {
-                audit.record_target(AuditTarget::PhotoImport(job.import_id));
-            }
-            (StatusCode::ACCEPTED, Json(job)).into_response()
-        }
-        Err(error) => super::map_error(error).into_response(),
+    let job = photo.upload_results(input).await?;
+    if let Some(audit) = audit {
+        audit.record_target(AuditTarget::PhotoImport(job.import_id));
     }
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
 async fn read(
     State(photo): State<Arc<PhotoComponent>>,
     path: Result<Path<String>, PathRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Path(raw)) = path else {
-        return ApiError::invalid_request("photo_import_id").into_response();
+        return Err(ApiError::invalid_request("photo_import_id"));
     };
     let Some(id) = canonical_uuid(&raw) else {
-        return ApiError::invalid_request("photo_import_id").into_response();
+        return Err(ApiError::invalid_request("photo_import_id"));
     };
-    match photo.read_import(id).await {
-        Ok(job) => Json(job).into_response(),
-        Err(error) => super::map_error(error).into_response(),
-    }
+    Ok(Json(photo.read_import(id).await?).into_response())
 }

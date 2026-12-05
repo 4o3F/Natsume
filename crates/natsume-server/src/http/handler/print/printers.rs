@@ -60,92 +60,72 @@ async fn pairing_limit(
     State(state): State<Arc<PrintComponent>>,
     request: Request,
     next: Next,
-) -> Response {
+) -> Result<Response, ApiError> {
     // Only the TLS listener's socket-observed IP is trusted, never forwarded headers.
     let Some(ConnectInfo(PeerAddress(peer))) =
         request.extensions().get::<ConnectInfo<PeerAddress>>()
     else {
-        return ApiError::unavailable("print_pairing_peer_unavailable").into_response();
+        return Err(ApiError::unavailable("print_pairing_peer_unavailable"));
     };
-    match state.admit_pairing(*peer) {
-        Ok(()) => next.run(request).await,
-        Err(error) => super::map_error(error).into_response(),
-    }
+    state.admit_pairing(*peer)?;
+    Ok(next.run(request).await)
 }
 
 async fn create(
     Extension(audit): Extension<RequestAudit>,
     State(state): State<Arc<PrintComponent>>,
     body: Result<Json<PrintPrinterCreate>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("print_printer_json").into_response();
+        return Err(ApiError::invalid_request("print_printer_json"));
     };
-    match state.create_printer(body.name).await {
-        Ok(printer) => {
-            if let Some(id) = canonical_uuid(&printer.printer_id) {
-                audit.record_target(crate::journal::event::types::AuditTarget::Printer(id));
-            }
-            Json(printer).into_response()
-        }
-        Err(error) => super::map_error(error).into_response(),
+    let printer = state.create_printer(body.name).await?;
+    if let Some(id) = canonical_uuid(&printer.printer_id) {
+        audit.record_target(crate::journal::event::types::AuditTarget::Printer(id));
     }
+    Ok(Json(printer).into_response())
 }
 
-async fn list(State(state): State<Arc<PrintComponent>>) -> Response {
-    match state.list_printers().await {
-        Ok(printers) => Json(printers).into_response(),
-        Err(error) => super::map_error(error).into_response(),
-    }
+async fn list(State(state): State<Arc<PrintComponent>>) -> Result<Response, ApiError> {
+    Ok(Json(state.list_printers().await?).into_response())
 }
 
 async fn issue_code(
     State(state): State<Arc<PrintComponent>>,
     PrintPathId(id): PrintPathId,
-) -> Response {
-    match state.issue_pairing_code(id).await {
-        Ok(code) => Json(code).into_response(),
-        Err(error) => super::map_error(error).into_response(),
-    }
+) -> Result<Response, ApiError> {
+    Ok(Json(state.issue_pairing_code(id).await?).into_response())
 }
 
 async fn clear_binding(
     State(state): State<Arc<PrintComponent>>,
     PrintPathId(id): PrintPathId,
-) -> Response {
-    match state.clear_printer_binding(id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => super::map_error(error).into_response(),
-    }
+) -> Result<StatusCode, ApiError> {
+    state.clear_printer_binding(id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn pair(
     State(state): State<Arc<PrintComponent>>,
     body: Result<Json<PrintClientPair>, JsonRejection>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Ok(Json(body)) = body else {
-        return ApiError::invalid_request("print_pairing_json").into_response();
+        return Err(ApiError::invalid_request("print_pairing_json"));
     };
-    match state.pair_client(&body.code).await {
-        Ok(client) => Json(client).into_response(),
-        Err(error) => super::map_error(error).into_response(),
-    }
+    Ok(Json(state.pair_client(&body.code).await?).into_response())
 }
 
 async fn confirm(
     State(state): State<Arc<PrintComponent>>,
     headers: axum::http::HeaderMap,
-) -> Response {
+) -> Result<Response, ApiError> {
     let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
     let token = authorization
         .next()
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     let Some(token) = token.filter(|_| authorization.next().is_none()) else {
-        return super::map_error(PrintError::Authentication).into_response();
+        return Err(PrintError::Authentication.into());
     };
-    match state.confirm_client(token).await {
-        Ok(printer) => Json(printer).into_response(),
-        Err(error) => super::map_error(error).into_response(),
-    }
+    Ok(Json(state.confirm_client(token).await?).into_response())
 }

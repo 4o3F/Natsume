@@ -33,18 +33,14 @@ impl From<SeatFacts> for SeatResponse {
     }
 }
 
-pub(crate) async fn list_seats(
+pub(in crate::http) async fn list_seats(
     State(state): State<Arc<ContestComponent>>,
     Extension(_identity): Extension<OperatorIdentity>,
-) -> Response {
-    match state.list_seats().await {
-        Ok(facts) => {
-            let response = facts
-                .into_iter()
-                .map(SeatResponse::from)
-                .collect::<Vec<_>>();
-            Json(response).into_response()
-        }
-        Err(error) => super::map_error(error).into_response(),
-    }
+) -> Result<Response, crate::http::error::ApiError> {
+    let facts = state.list_seats().await?;
+    let response = facts
+        .into_iter()
+        .map(SeatResponse::from)
+        .collect::<Vec<_>>();
+    Ok(Json(response).into_response())
 }

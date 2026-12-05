@@ -55,7 +55,7 @@ pub(in crate::http) async fn create_session(
         .await
     {
         Ok(signed_in) => signed_in,
-        Err(error) => return super::operator::map_error(error).into_response(),
+        Err(error) => return ApiError::from(error).into_response(),
     };
     audit.record_actor(signed_in.identity());
     let wire_credential = signed_in.wire_credential();
@@ -91,7 +91,7 @@ pub(in crate::http) async fn delete_session(
                 StatusCode::NO_CONTENT.into_response()
             }
             Ok(None) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => super::operator::map_error(error).into_response(),
+            Err(error) => ApiError::from(error).into_response(),
         },
         Err(()) => StatusCode::NO_CONTENT.into_response(),
     };
@@ -107,7 +107,7 @@ async fn identity_response(
 ) -> Response {
     let username = match state.session_username(identity).await {
         Ok(username) => username,
-        Err(error) => return super::operator::map_error(error).into_response(),
+        Err(error) => return ApiError::from(error).into_response(),
     };
     let body = SessionResponse {
         operator_id: identity.operator_id(),

@@ -43,18 +43,14 @@ impl From<BindingFacts> for BindingResponse {
     }
 }
 
-pub(crate) async fn list_bindings(
+pub(in crate::http) async fn list_bindings(
     State(state): State<Arc<ContestComponent>>,
     Extension(_identity): Extension<OperatorIdentity>,
-) -> Response {
-    match state.list_bindings().await {
-        Ok(facts) => {
-            let response = facts
-                .into_iter()
-                .map(BindingResponse::from)
-                .collect::<Vec<_>>();
-            Json(response).into_response()
-        }
-        Err(error) => super::map_error(error).into_response(),
-    }
+) -> Result<Response, crate::http::error::ApiError> {
+    let facts = state.list_bindings().await?;
+    let response = facts
+        .into_iter()
+        .map(BindingResponse::from)
+        .collect::<Vec<_>>();
+    Ok(Json(response).into_response())
 }
