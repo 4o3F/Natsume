@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock,
+        LazyLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -402,6 +402,9 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), LogoError> {
     Ok(())
 }
 
+/// System fonts for SVG text, loaded on the first text that needs them and shared.
+static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+
 fn render_svg(bytes: &[u8]) -> Result<tiny_skia::Pixmap, LogoError> {
     // Malformed image input is a domain rejection; text parser detail is irrelevant.
     let text = std::str::from_utf8(bytes).map_err(|_| LogoError::UnsupportedFormat)?;
@@ -430,15 +433,18 @@ fn render_svg(bytes: &[u8]) -> Result<tiny_skia::Pixmap, LogoError> {
         return Err(LogoError::UnsupportedFormat);
     }
     let invalid_resource = AtomicBool::new(false);
-    let missing_font = AtomicBool::new(false);
-    let mut options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
+    let fonts = MissingFontTracker {
+        inner: &*FONTS,
+        missing: AtomicBool::new(false),
+    };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
             // The default resolver reads local paths. Logos must be self-contained.
-            resolve_string: Box::new(|_, _| {
+            resolve_string: Box::new(|_, _, _| {
                 invalid_resource.store(true, Ordering::Relaxed);
                 None
             }),
-            resolve_data: Box::new(|_, data, _| {
+            resolve_data: Box::new(|_, data, _, _| {
                 let kind = image::guess_format(&data).ok().and_then(|format| {
                     if data.len() as u64 > MAX_LOGO_BYTES || decode_raster(&data, format).is_err() {
                         return None;
@@ -456,39 +462,14 @@ fn render_svg(bytes: &[u8]) -> Result<tiny_skia::Pixmap, LogoError> {
                 kind
             }),
         },
-        ..usvg::Options::default()
+        font: &fonts,
     };
-    if document
-        .descendants()
-        .any(|node| node.has_tag_name(("http://www.w3.org/2000/svg", "text")))
-    {
-        static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-            let mut fonts = usvg::fontdb::Database::new();
-            fonts.load_system_fonts();
-            Arc::new(fonts)
-        });
-        options.fontdb = Arc::clone(&FONTS);
-        let resolver = usvg::FontResolver::default();
-        let missing_font = &missing_font;
-        options.font_resolver = usvg::FontResolver {
-            select_font: Box::new(move |font, database| {
-                let selected = (resolver.select_font)(font, database);
-                missing_font.fetch_or(selected.is_none(), Ordering::Relaxed);
-                selected
-            }),
-            select_fallback: Box::new(move |character, used, database| {
-                let selected = (resolver.select_fallback)(character, used, database);
-                missing_font.fetch_or(selected.is_none(), Ordering::Relaxed);
-                selected
-            }),
-        };
-    }
-    let tree = usvg::Tree::from_xmltree(&document, &options)
+    let tree = usvg::Tree::from_xmltree(&document, &usvg::Options::default(), &resolvers)
         .map_err(|source| LogoError::Svg { source })?;
     if invalid_resource.load(Ordering::Relaxed) {
         return Err(LogoError::SvgResources);
     }
-    if missing_font.load(Ordering::Relaxed) {
+    if fonts.missing.load(Ordering::Relaxed) {
         return Err(LogoError::SvgFont);
     }
     let size = tree.size().to_int_size();
@@ -501,6 +482,40 @@ fn render_svg(bytes: &[u8]) -> Result<tiny_skia::Pixmap, LogoError> {
         &mut pixmap.as_mut(),
     );
     Ok(pixmap)
+}
+
+/// Delegates font resolution and records whether any requested font was unavailable.
+struct MissingFontTracker<'a> {
+    /// Resolver that actually selects and loads faces.
+    inner: &'a dyn usvg::FontResolver,
+    /// Set when a font or fallback could not be selected or loaded.
+    missing: AtomicBool,
+}
+
+impl MissingFontTracker<'_> {
+    fn track<T>(&self, value: Option<T>) -> Option<T> {
+        self.missing.fetch_or(value.is_none(), Ordering::Relaxed);
+        value
+    }
+}
+
+impl usvg::FontResolver for MissingFontTracker<'_> {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        self.track(self.inner.select_font(font))
+    }
+
+    fn select_fallback(
+        &self,
+        c: char,
+        font: &usvg::Font,
+        used: &[usvg::FontKey],
+    ) -> Option<usvg::FontKey> {
+        self.track(self.inner.select_fallback(c, font, used))
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        self.track(self.inner.load(key))
+    }
 }
 
 fn supported_extension(path: &Path) -> bool {
