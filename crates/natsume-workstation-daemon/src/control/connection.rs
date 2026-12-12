@@ -249,7 +249,7 @@ async fn run_active(
                     snapshot_error = Some(error);
                     break;
                 }
-                current = Some(start_plan(Arc::clone(&snapshots), PendingPlan { fence, target: target.clone() }, next_plan, &mut retry_wakes));
+                current = Some(start_plan(Arc::clone(&snapshots), PendingPlan { fence, target: target.clone(), queued_at: Instant::now() }, next_plan, &mut retry_wakes));
             }
             Ok(()) = retry_wakes.changed(), if idle && retry.deadline.is_some() => {
                 retry.wake(Instant::now());

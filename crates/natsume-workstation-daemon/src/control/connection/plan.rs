@@ -42,6 +42,7 @@ pub(super) struct CurrentPlan {
 
 /// Latest validated target waiting for the canceled running plan to stop.
 pub(super) struct PendingPlan {
+    pub(super) queued_at: Instant,
     pub(super) fence: tokio_util::sync::CancellationToken,
     pub(super) target: ObservedTarget,
 }
@@ -64,7 +65,11 @@ impl RetrySchedule {
 
     pub(super) fn wake(&mut self, now: Instant) {
         if let Some(deadline) = &mut self.deadline {
-            *deadline = (*deadline).min(now + Duration::from_millis(75));
+            let earlier = now + Duration::from_millis(75);
+            if earlier < *deadline {
+                *deadline = earlier;
+                tracing::debug!("session event advanced retry");
+            }
         }
     }
 
@@ -146,7 +151,11 @@ pub(super) fn queue_latest_plan(
     } else {
         snapshots.begin_plan(&fence)?;
     }
-    let latest = PendingPlan { fence, target };
+    let latest = PendingPlan {
+        fence,
+        target,
+        queued_at: received_at,
+    };
     if current.is_some() || observation_running {
         if let Some(current) = current.as_ref() {
             current.fence.cancel();
@@ -183,7 +192,11 @@ pub(super) fn start_plan(
     retry_wakes: &mut watch::Receiver<()>,
 ) -> CurrentPlan {
     drop(retry_wakes.borrow_and_update());
-    let PendingPlan { fence, target } = pending;
+    let PendingPlan {
+        fence,
+        target,
+        queued_at,
+    } = pending;
     let task_fence = fence.clone();
     *next_plan += 1;
     let context = PlanContext {
@@ -195,6 +208,11 @@ pub(super) fn start_plan(
     let task_target = Arc::clone(&target.state);
     let task = tokio::spawn(
         async move {
+            tracing::debug!(
+                plan = task_context.plan,
+                queue_us = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "reconcile started"
+            );
             snapshots
                 .reconcile(&task_target, task_fence, &task_context)
                 .await

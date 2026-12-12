@@ -1054,55 +1054,74 @@ async fn wake_shortens_only_pending_retry_without_resetting_backoff() {
 
 #[tokio::test]
 async fn running_plan_hint_survives_duplicate_target_and_wakes_retry() {
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let mut active = active_fixture(HelperState {
-        terminate_failures: 1,
-        termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
-        ..HelperState::default()
-    })
-    .await
-    .unwrap_or_else(|e| panic!("active fixture: {e}"));
-    let target = destructive_target();
-    active
-        .target(target.clone())
+    use crate::reconcile::observability::tests::{Capture, assert_text, subscriber_guard};
+    let _guard = subscriber_guard();
+    let capture = Capture::default();
+    async {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut active = active_fixture(HelperState {
+            terminate_failures: 1,
+            termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
+            ..HelperState::default()
+        })
         .await
-        .unwrap_or_else(|e| panic!("target: {e}"));
-    timeout(Duration::from_secs(2), entered.notified())
-        .await
-        .unwrap_or_else(|error| panic!("plan enters termination: {error}"));
-    active.resources.wake_retry();
-    active
-        .target(target)
-        .await
-        .unwrap_or_else(|e| panic!("duplicate: {e}"));
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    release.notify_one();
-    timeout(Duration::from_millis(450), async {
-        loop {
-            let snapshot = active
-                .next_snapshot()
-                .await
-                .unwrap_or_else(|e| panic!("snapshot: {e}"));
-            if snapshot
-                .actual
-                .and_then(|a| a.session_control)
-                .and_then(|s| s.completed_terminate_epoch)
-                == Some(7)
-            {
-                break;
+        .unwrap_or_else(|e| panic!("active fixture: {e}"));
+        let target = destructive_target();
+        active
+            .target(target.clone())
+            .await
+            .unwrap_or_else(|e| panic!("target: {e}"));
+        timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap_or_else(|error| panic!("plan enters termination: {error}"));
+        active.resources.wake_retry();
+        active
+            .target(target)
+            .await
+            .unwrap_or_else(|e| panic!("duplicate: {e}"));
+        timeout(Duration::from_secs(5), async {
+            while capture.records("target received").len() < 2 {
+                tokio::task::yield_now().await;
             }
-        }
-    })
-    .await
-    .unwrap_or_else(|error| panic!("hint retries before the minimum 500 ms backoff: {error}"));
-    let state = active
-        .resources
-        .helper
-        .lock()
-        .unwrap_or_else(|error| panic!("helper state: {error}"));
-    assert_eq!(state.termination_calls.len(), 2);
-    assert_eq!(state.termination_calls[0], state.termination_calls[1]);
+        })
+        .await
+        .unwrap_or_else(|error| panic!("duplicate target not processed: {error}"));
+        assert_text(
+            &capture.records("target received")[1],
+            "action",
+            "coalesced",
+        );
+        release.notify_one();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = active
+                    .next_snapshot()
+                    .await
+                    .unwrap_or_else(|e| panic!("snapshot: {e}"));
+                if snapshot
+                    .actual
+                    .and_then(|a| a.session_control)
+                    .and_then(|s| s.completed_terminate_epoch)
+                    == Some(7)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!("retry did not complete: {error}"));
+        let state = active
+            .resources
+            .helper
+            .lock()
+            .unwrap_or_else(|error| panic!("helper state: {error}"));
+        assert_eq!(state.termination_calls.len(), 2);
+        assert_eq!(state.termination_calls[0], state.termination_calls[1]);
+        assert_eq!(capture.records("session event advanced retry").len(), 1);
+    }
+    .with_subscriber(capture.subscriber())
+    .await;
 }
 
 #[tokio::test]
