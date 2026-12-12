@@ -63,7 +63,7 @@ clap = { version = "4", default-features = false, features = [
   "usage",
   "error-context"
 ] }
-cookie = { version = "=0.18.3", default-features = false }
+cookie = { version = "=0.18.4", default-features = false }
 diesel = { version = "2.4.1", default-features = false, features = [
   "sqlite",
   "r2d2",
