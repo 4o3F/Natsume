@@ -21,15 +21,15 @@ pub(crate) use self::account::{
 pub use self::compositor::probe_desktop;
 pub(crate) use self::drain::{drain_contest, drain_waiting, waiting_replacement_ready};
 pub(crate) use self::logind::{
-    activate_greeter, contest_absent, contest_user_absent, fresh_proxy, greeter, power_off,
-    terminate,
+    activate_session as activate_greeter, contest_absent, contest_user_absent, fresh_proxy,
+    greeter, power_off, terminate,
 };
 
 use self::{
-    compositor::desktop_ready,
+    compositor::ready_desktop_foreground,
     logind::{
-        LOGIN1_SERVICE, LOGIN1_SESSION_INTERFACE, active_session, local_graphical_sessions,
-        logind_error, observe_sessions, wait_for_foreground,
+        active_session, graphical_sessions_for_role, greeter_from_list, listed_sessions,
+        local_graphical_sessions, observe_sessions,
     },
 };
 
@@ -64,27 +64,46 @@ pub(crate) async fn observe(
         .map_err(|_| unavailable("graphical session observation timed out"))?
 }
 
+async fn probe_running_desktop(
+    connection: &Connection,
+    root: &Path,
+    role: SessionRole,
+    observation: &GraphicalSessionObservation,
+) -> Option<String> {
+    if observation.state != GraphicalSessionState::Running {
+        return None;
+    }
+    ready_desktop_foreground(connection, root, role, observation.session.as_ref()?).await
+}
+
 async fn observe_inner(
     connection: &Connection,
     root: &Path,
 ) -> Result<ManagedSessionsObservation, ResourceControlError> {
     let boot = read_boot_id(root)?;
-    let waiting = local_graphical_sessions(connection, root, SessionRole::Waiting).await?;
-    let contest = local_graphical_sessions(connection, root, SessionRole::Contest).await?;
+    let started = std::time::Instant::now();
+    let listed = listed_sessions(connection).await?;
+    let (waiting, contest) = tokio::try_join!(
+        graphical_sessions_for_role(connection, root, SessionRole::Waiting, &listed),
+        graphical_sessions_for_role(connection, root, SessionRole::Contest, &listed),
+    )?;
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "managed logind sessions read"
+    );
     let mut waiting = observe_sessions(&waiting, boot.clone());
     let mut contest = observe_sessions(&contest, boot);
-    for (role, observation) in [
-        (SessionRole::Waiting, &mut waiting),
-        (SessionRole::Contest, &mut contest),
-    ] {
-        if observation.state == GraphicalSessionState::Running
-            && let Some(session) = observation.session.as_ref()
-        {
-            observation.desktop_ready = desktop_ready(connection, root, role, session).await;
-        }
-    }
-    crate::waiting::observe(root, &mut waiting)?;
+    let (waiting_active, contest_active) = tokio::join!(
+        probe_running_desktop(connection, root, SessionRole::Waiting, &waiting),
+        probe_running_desktop(connection, root, SessionRole::Contest, &contest),
+    );
     let active = active_session(connection).await?;
+    (waiting.desktop_ready, contest.desktop_ready) = confirmed_readiness(
+        waiting_active.as_deref(),
+        contest_active.as_deref(),
+        &active,
+    );
+    crate::waiting::observe(root, &mut waiting)?;
     let foreground = if active.is_empty() {
         SessionForeground::None
     } else if waiting
@@ -100,7 +119,7 @@ async fn observe_inner(
     {
         SessionForeground::Contest
     } else {
-        let greeter = greeter(connection, root).await?;
+        let greeter = greeter_from_list(connection, root, &listed).await?;
         if greeter.as_ref().is_some_and(|(id, _)| *id == active) {
             SessionForeground::Greeter
         } else {
@@ -112,6 +131,14 @@ async fn observe_inner(
         contest,
         foreground,
     })
+}
+
+// A foreground change during either successful probe invalidates the pair.
+fn confirmed_readiness(waiting: Option<&str>, contest: Option<&str>, active: &str) -> (bool, bool) {
+    if waiting.is_some_and(|id| id != active) || contest.is_some_and(|id| id != active) {
+        return (false, false);
+    }
+    (waiting.is_some(), contest.is_some())
 }
 
 pub(crate) async fn activate(
@@ -133,34 +160,10 @@ pub(crate) async fn activate(
             "graphical activation target is stale, ambiguous or locked",
         ));
     }
-    if !desktop_ready(connection, root, role, target).await {
-        return Err(unavailable("graphical desktop is not ready"));
-    }
-    // The user-bus probe awaited external work. Recheck the role immediately
-    // before invoking logind, including a lock that appeared during the probe.
-    let sessions = local_graphical_sessions(connection, root, role).await?;
-    let observed = observe_sessions(&sessions, target.boot_id.clone());
-    if observed.state != GraphicalSessionState::Running
-        || observed.session.as_ref() != Some(target)
-        || observed.locked_hint
-    {
-        return Err(rejected(
-            "graphical activation target changed during observation",
-        ));
-    }
-    let path = &sessions[0].path;
-    fresh_proxy(
-        connection,
-        LOGIN1_SERVICE,
-        path.as_str(),
-        LOGIN1_SESSION_INTERFACE,
-    )
-    .await
-    .map_err(logind_error)?
-    .call::<_, _, ()>("Activate", &())
-    .await
-    .map_err(logind_error)?;
-    wait_for_foreground(connection, &target.logind_session_id).await?;
+    let active = ready_desktop_foreground(connection, root, role, target)
+        .await
+        .ok_or_else(|| unavailable("graphical desktop is not ready"))?;
+    activate_after_probe(connection, root, role, target, &active).await?;
     // logind activation precedes Mutter's asynchronous output/input resume.
     // Confirm the same session within the operation budget; never retarget it.
     timeout(Duration::from_secs(2), async {
@@ -186,4 +189,29 @@ pub(crate) async fn activate(
     })
     .await
     .map_err(|_| unavailable("graphical activation did not verify"))?
+}
+
+async fn activate_after_probe(
+    connection: &Connection,
+    root: &Path,
+    role: SessionRole,
+    target: &GraphicalSession,
+    active: &str,
+) -> Result<(), ResourceControlError> {
+    // The user-bus probe awaited external work. Recheck the role immediately
+    // before invoking logind, including a lock that appeared during the probe.
+    let sessions = local_graphical_sessions(connection, root, role).await?;
+    let observed = observe_sessions(&sessions, target.boot_id.clone());
+    if observed.state != GraphicalSessionState::Running
+        || observed.session.as_ref() != Some(target)
+        || observed.locked_hint
+    {
+        return Err(rejected(
+            "graphical activation target changed during observation",
+        ));
+    }
+    if active != target.logind_session_id {
+        logind::activate_session(connection, &target.logind_session_id, &sessions[0].path).await?;
+    }
+    Ok(())
 }

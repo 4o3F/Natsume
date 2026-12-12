@@ -79,10 +79,20 @@ pub(super) async fn local_graphical_sessions(
     root: &Path,
     role: SessionRole,
 ) -> Result<Vec<LocalGraphicalSession>, ResourceControlError> {
+    let listed = listed_sessions(connection).await?;
+    graphical_sessions_for_role(connection, root, role, &listed).await
+}
+
+pub(super) async fn graphical_sessions_for_role(
+    connection: &Connection,
+    root: &Path,
+    role: SessionRole,
+    listed: &[ListedSession],
+) -> Result<Vec<LocalGraphicalSession>, ResourceControlError> {
     let expected = account(root, account_name(role))?;
     let mut sessions = Vec::new();
-    for (id, uid, user, seat, path) in listed_sessions(connection).await? {
-        if uid != expected.uid && user != account_name(role) {
+    for (id, uid, user, seat, path) in listed {
+        if *uid != expected.uid && user != account_name(role) {
             continue;
         }
         let session = fresh_proxy(
@@ -111,12 +121,12 @@ pub(super) async fn local_graphical_sessions(
             _ => GraphicalSessionState::Error,
         };
         sessions.push(LocalGraphicalSession {
-            id,
-            path,
-            seat,
+            id: id.clone(),
+            path: path.clone(),
+            seat: seat.clone(),
             locked,
             state,
-            is_wayland: kind == "wayland" && uid == expected.uid && user == account_name(role),
+            is_wayland: kind == "wayland" && *uid == expected.uid && user == account_name(role),
         });
     }
     Ok(sessions)
@@ -197,10 +207,19 @@ pub(crate) async fn greeter(
     connection: &Connection,
     root: &Path,
 ) -> Result<Option<(String, OwnedObjectPath)>, ResourceControlError> {
+    let listed = listed_sessions(connection).await?;
+    greeter_from_list(connection, root, &listed).await
+}
+
+pub(super) async fn greeter_from_list(
+    connection: &Connection,
+    root: &Path,
+    listed: &[ListedSession],
+) -> Result<Option<(String, OwnedObjectPath)>, ResourceControlError> {
     let gdm = account(root, "gdm")?;
     let mut candidates = Vec::new();
-    for (id, uid, _, seat, path) in listed_sessions(connection).await? {
-        if uid != gdm.uid || seat != MANAGED_SEAT {
+    for (id, uid, _, seat, path) in listed {
+        if *uid != gdm.uid || seat != MANAGED_SEAT {
             continue;
         }
         let session = fresh_proxy(
@@ -215,7 +234,7 @@ pub(crate) async fn greeter(
         let state: String = session.get_property("State").await.map_err(logind_error)?;
         let remote: bool = session.get_property("Remote").await.map_err(logind_error)?;
         if class == "greeter" && state != "closing" && !remote {
-            candidates.push((id, path));
+            candidates.push((id.clone(), path.clone()));
         }
     }
     if candidates.len() > 1 {
@@ -224,7 +243,7 @@ pub(crate) async fn greeter(
     Ok(candidates.pop())
 }
 
-pub(crate) async fn activate_greeter(
+pub(crate) async fn activate_session(
     connection: &Connection,
     id: &str,
     path: &OwnedObjectPath,

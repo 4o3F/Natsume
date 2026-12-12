@@ -231,10 +231,54 @@ impl TestSeat {
     }
 }
 
-struct TestLogin;
+struct TestLogin {
+    lists: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    probes: tokio::sync::Barrier,
+    completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for TestLogin {
+    fn default() -> Self {
+        Self {
+            lists: std::sync::Arc::default(),
+            probes: tokio::sync::Barrier::new(2),
+            completed: std::sync::Arc::default(),
+        }
+    }
+}
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl TestLogin {
+    async fn get_user(&self, uid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
+        assert!(matches!(uid, 1001 | 1002));
+        // Release both calls before the client can time out the first probe.
+        tokio::time::timeout(std::time::Duration::from_secs(1), self.probes.wait())
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("probes did not overlap".to_owned()))?;
+        self.completed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(zbus::fdo::Error::Failed("probe unavailable".to_owned()))
+    }
+
+    fn list_sessions(&self) -> Vec<ListedSession> {
+        self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        [
+            ("c1", 1001, "teams", "/contest"),
+            ("c2", 1002, "waiting", "/waiting"),
+        ]
+        .into_iter()
+        .map(|(id, uid, name, path)| {
+            (
+                id.to_owned(),
+                uid,
+                name.to_owned(),
+                "seat0".to_owned(),
+                OwnedObjectPath::try_from(path).unwrap_or_else(|e| panic!("fixture path: {e}")),
+            )
+        })
+        .collect()
+    }
+
     #[allow(clippy::unused_self)]
     fn get_seat(&self, seat: &str) -> zbus::fdo::Result<OwnedObjectPath> {
         assert_eq!(seat, "seat0");
@@ -251,7 +295,7 @@ async fn activation_waits_for_the_observed_foreground_transition()
     let server = zbus::connection::Builder::unix_stream(server.into_std()?)
         .server(zbus::Guid::generate())
         .p2p()
-        .serve_at("/org/freedesktop/login1", TestLogin)
+        .serve_at("/org/freedesktop/login1", TestLogin::default())
         .serve_at("/seat", TestSeat(reads.clone()));
     let client = zbus::connection::Builder::unix_stream(client.into_std()?).p2p();
     let (_server, client) = tokio::try_join!(server.build(), client.build())?;
@@ -259,6 +303,103 @@ async fn activation_waits_for_the_observed_foreground_transition()
     assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     assert!(wait_for_foreground(&client, "never-active").await.is_err());
     Ok(())
+}
+
+#[derive(Debug, snafu::Snafu)]
+enum ObservationTestError {
+    #[snafu(context(false))]
+    Io { source: std::io::Error },
+    #[snafu(context(false))]
+    Bus { source: zbus::Error },
+    #[snafu(context(false))]
+    Control {
+        source: natsume_workstation_ipc::ResourceControlError,
+    },
+}
+
+#[tokio::test]
+async fn shared_listing_and_parallel_probes_recheck_the_final_foreground()
+-> Result<(), ObservationTestError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let root = TempDir::new()?;
+    let root = root.path();
+    let boot = "550e8400-e29b-41d4-a716-446655440000";
+    fs::create_dir_all(root.join("proc/sys/kernel/random"))?;
+    fs::create_dir(root.join("etc"))?;
+    fs::write(root.join(BOOT_ID_PATH), boot)?;
+    fs::write(
+        root.join("etc/passwd"),
+        "waiting:x:1002:1002::/home/waiting:/bin/bash\nteams:x:1001:1001::/home/teams:/bin/bash\n",
+    )?;
+
+    let login = TestLogin::default();
+    let lists = login.lists.clone();
+    let completed = login.completed.clone();
+    let (server, client) = tokio::net::UnixStream::pair()?;
+    let server = zbus::connection::Builder::unix_stream(server.into_std()?)
+        .server(zbus::Guid::generate())
+        .p2p()
+        .serve_at("/org/freedesktop/login1", login)
+        .serve_at("/seat", TestSeat(Arc::new(AtomicUsize::new(1))))
+        .serve_at(
+            "/contest",
+            ScopeSession {
+                case: Arc::default(),
+                old: false,
+            },
+        )
+        .serve_at(
+            "/waiting",
+            ScopeSession {
+                case: Arc::default(),
+                old: false,
+            },
+        );
+    let client = zbus::connection::Builder::unix_stream(client.into_std()?).p2p();
+    let (_server, client) = tokio::try_join!(server.build(), client.build())?;
+
+    let observed = super::observe(&client, root).await?;
+    assert_eq!(completed.load(Ordering::SeqCst), 2);
+    assert_eq!(lists.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        observed.foreground,
+        natsume_workstation_ipc::SessionForeground::Waiting
+    );
+    assert!(!observed.waiting.desktop_ready);
+    assert!(!observed.contest.desktop_ready);
+
+    // The fixture has no Activate method. The foreground target still requires a fresh identity check.
+    let waiting = GraphicalSession {
+        boot_id: boot.to_owned(),
+        logind_session_id: "c2".to_owned(),
+    };
+    super::activate_after_probe(&client, root, SessionRole::Waiting, &waiting, "c2").await?;
+    assert_eq!(lists.load(Ordering::SeqCst), 2);
+    assert!(
+        super::activate_after_probe(&client, root, SessionRole::Waiting, &waiting, "c1")
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn readiness_requires_a_consistent_foreground_for_all_successful_probes() {
+    use super::confirmed_readiness;
+    assert_eq!(confirmed_readiness(Some("a"), Some("a"), "a"), (true, true));
+    assert_eq!(confirmed_readiness(None, Some("a"), "a"), (false, true));
+    assert_eq!(
+        confirmed_readiness(Some("a"), Some("b"), "a"),
+        (false, false)
+    );
+    assert_eq!(
+        confirmed_readiness(Some("a"), Some("a"), "b"),
+        (false, false)
+    );
 }
 
 struct ScopeCase {

@@ -603,6 +603,8 @@ SessionControlTarget
 
 Helper 的 `QueryManagedSessions` 分别返回 waiting/contest 的精确会话、生命周期、`desktop_ready`、`locked_hint` 和实际前台。Daemon 结合这些系统事实与 Agent 的当前展示确认生成 readiness：比赛需唯一 Running、精确身份、桌面已就绪且未锁屏；waiting 还需当前 Agent lease 对当前 UI revision 的首帧及实际全屏尺寸确认。`ConfirmSessionPresentation` 的参数携带 lease ID、boot/session、revision、首帧标记和宽高；总线调用者连接由 Device1 验证，不能由参数自报。
 
+Helper 在一次完整观察中共用一份 logind 会话列表，并发检查两个角色的桌面。任一成功探针记录的前台与最终 seat0 前台不一致时，本轮两个桌面均不报告就绪。激活前复查精确会话；已在前台的目标跳过重复激活，仍需完成前台和桌面确认。
+
 Agent 在注册前订阅 Device1 的 `SessionUiChanged(ui_revision)` 信号并监视服务所有者变化。Daemon 将版本号定向发送给当前租约内的 Agent。Agent 收到比本地更新的版本时调用 `GetSessionUiSnapshot`，忽略已被快照覆盖的通知，每 5 秒补查一次。服务所有者改变时撤销旧租约对应的本地输入并重新注册。每秒的窗口尺寸检查独立于快照更新。
 
 Device1 的 Agent 鉴权使用 Helper 的 `ValidateWaitingSession` 实时核对 boot、唯一 Waiting 精确会话及 Running 生命周期，并保留恢复排空和 preparation 状态限制；该查询不执行桌面探针。每次调用仍验证总线调用者和适用的租约。绑定提交、维护、前台切换和周期安全观察继续使用完整桌面就绪检查。
