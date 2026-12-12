@@ -17,6 +17,7 @@ import { PrintSourcesPage } from "@/pages/print-sources-page";
 import { SeatsPage } from "@/pages/seats-page";
 import { TargetsPage } from "@/pages/targets-page";
 import { UsersPage } from "@/pages/users-page";
+import { WaitingPage } from "@/pages/waiting-page";
 import { OperatorLinkPage } from "@/pages/operator-link-page";
 import { ChangePasswordPage } from "@/pages/change-password-page";
 
@@ -42,6 +43,7 @@ export function App() {
           <Route path="/devices" element={<DevicesPage />} />
           <Route path="/enrollment" element={<EnrollmentPage />} />
           <Route path="/targets" element={<TargetsPage />} />
+          <Route path="/waiting" element={<WaitingPage />} />
           <Route path="/events" element={<EventsPage />} />
           <Route path="/print" element={<PrintQueuePage />} />
           <Route element={<RequireAdmin />}>

@@ -39,6 +39,144 @@ component ReadingText inherits ScrollView {
     }
 }
 
+// One paragraph cut into pages of whole lines. `step` is the page height: a whole number
+// of lines, so a page boundary never cuts a line in half. A page `index` shows the text
+// shifted up by `index * step`; the Rectangle clips the rest.
+component PagedText inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size;
+    in property <int> font-weight: 400;
+    in property <color> text-color;
+    // Height available for one page.
+    in property <length> region;
+    in property <int> index: 0;
+    private property <length> line: probe.preferred-height;
+    out property <length> step: max(1, floor(self.region / max(1px, self.line))) * self.line;
+    // The small subtraction keeps a float rounding error from adding an empty page.
+    // Height of the whole wrapped text, used to place two short paragraphs on one page.
+    out property <length> content: self.text == "" ? 0px : body.preferred-height;
+    out property <int> pages: self.text == "" ? 0 : max(1, ceil(body.preferred-height / self.step - 0.01));
+
+    height: self.step;
+    clip: true;
+    probe := Text {
+        text: "字";
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        visible: false;
+    }
+    body := Text {
+        x: 0px;
+        y: -root.index * root.step;
+        width: parent.width;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        wrap: word-wrap;
+    }
+}
+
+// Waiting announcement band. Layout rule: a contest name that fits on one line stays a
+// fixed header on every page; a longer name becomes its own page(s) first, so it is
+// never elided. The zh pages follow, then the en pages, each paragraph at the full text
+// width; two short paragraphs that fit together share one page.
+// The pages advance every `page-seconds` seconds and wrap to the first one.
+component AnnouncementBand inherits Rectangle {
+    in property <length> u;
+    in property <string> contest-name;
+    in property <string> announcement-zh;
+    in property <string> announcement-en;
+    // Current announcement page; reset to the first page whenever the content changes.
+    in-out property <int> announcement-page: 0;
+    in-out property <int> page: 0;
+
+    // Seconds each page stays on screen; the Web preview mirrors this value.
+    private property <duration> page-interval: 9s;
+    // Design pixels: text width, indicator column, header and page heights.
+    private property <length> text-width: 1560 * root.u;
+    private property <bool> name-header: root.contest-name != "" && name-probe.preferred-width <= root.text-width;
+    private property <length> body-y: (root.name-header ? 68 : 16) * root.u;
+    private property <length> region: root.height - root.body-y - 4 * root.u;
+    private property <int> name-pages: root.name-header ? 0 : name-text.pages;
+    // Two paragraphs that each fit one page and fit together share a single page.
+    private property <length> paragraph-gap: 8 * root.u;
+    private property <bool> together: zh-text.pages == 1 && en-text.pages == 1 && zh-text.content + root.paragraph-gap + en-text.content <= root.region;
+    private property <int> total: root.name-pages + (root.together ? 1 : zh-text.pages + en-text.pages);
+    private property <int> shown: min(root.page, max(0, root.total - 1));
+
+    clip: true;
+    Rectangle { y: 0px; width: parent.width; height: root.u; background: #333; }
+    name-probe := Text {
+        text: root.contest-name;
+        font-size: 32 * root.u;
+        font-weight: 700;
+        visible: false;
+    }
+    if root.name-header: Text {
+        x: 0px;
+        y: 16 * root.u;
+        width: root.text-width;
+        height: 44 * root.u;
+        text: root.contest-name;
+        color: #f5f5f3;
+        font-size: 32 * root.u;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+    name-text := PagedText {
+        x: 0px;
+        y: root.body-y;
+        width: root.text-width;
+        visible: !root.name-header && root.shown < self.pages;
+        text: root.name-header ? "" : root.contest-name;
+        font-size: 32 * root.u;
+        font-weight: 700;
+        text-color: #f5f5f3;
+        region: root.region;
+        index: root.shown;
+    }
+    zh-text := PagedText {
+        x: 0px;
+        y: root.body-y;
+        width: root.text-width;
+        visible: root.shown >= root.name-pages && (root.together || root.shown < root.name-pages + self.pages);
+        text: root.announcement-zh;
+        font-size: 28 * root.u;
+        text-color: #f5f5f3;
+        region: root.region;
+        index: root.shown - root.name-pages;
+    }
+    en-text := PagedText {
+        x: 0px;
+        y: root.together ? root.body-y + zh-text.content + root.paragraph-gap : root.body-y;
+        width: root.text-width;
+        visible: root.together ? root.shown >= root.name-pages : root.shown >= root.name-pages + zh-text.pages;
+        text: root.announcement-en;
+        font-size: 26 * root.u;
+        text-color: #999;
+        region: root.region;
+        index: root.together ? 0 : root.shown - root.name-pages - zh-text.pages;
+    }
+    if root.total > 1: Text {
+        x: parent.width - 100 * root.u;
+        y: 16 * root.u;
+        width: 100 * root.u;
+        height: 44 * root.u;
+        text: (root.shown + 1) + "/" + root.total;
+        color: #999;
+        font-size: 24 * root.u;
+        font-weight: 700;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    Timer {
+        interval: root.page-interval;
+        running: root.total > 1;
+        triggered => { root.page = Math.mod(root.shown + 1, root.total); }
+    }
+}
+
 export component SessionWindow inherits Window {
     in property <bool> waiting-visible: true;
     in property <image> waiting-logo;
@@ -59,6 +197,13 @@ export component SessionWindow inherits Window {
     in property <bool> long-team: false;
     in property <bool> long-seat: false;
     in property <bool> offline: true;
+    // Waiting-only manager text. Rust clears these on Binding, diagnostics and offline.
+    in property <bool> announcement-visible: false;
+    in property <string> contest-name;
+    in property <string> announcement-zh;
+    in property <string> announcement-en;
+    // Current announcement page; reset to the first page whenever the content changes.
+    in-out property <int> announcement-page: 0;
     in property <string> title-text: "Natsume";
     in property <string> message-text: "";
     in property <string> subtitle-text: "";
@@ -86,9 +231,19 @@ export component SessionWindow inherits Window {
 
     callback confirm-seat(string);
 
+    changed announcement-visible => { root.announcement-page = 0; }
+    changed contest-name => { root.announcement-page = 0; }
+    changed announcement-zh => { root.announcement-page = 0; }
+    changed announcement-en => { root.announcement-page = 0; }
+
     // Scale coordinates, fonts, and hit targets together without changing the native window.
     private property <bool> dark-page: !root.diagnostic-visible && (root.team-visible || root.waiting-visible);
     private property <float> design-height: root.dark-page ? 1080 : 1440;
+    // Design pixels. Name-only text sits in the free strip below the page; body text
+    // gets a fixed band and the team/seat/logo area above it shrinks to make room.
+    private property <bool> announcement-body: root.announcement-zh != "" || root.announcement-en != "";
+    private property <float> announcement-band: !root.dark-page || !root.announcement-visible ? 0 : root.announcement-body ? 248 : 72;
+    private property <float> content-shrink: max(0, 960 - (1056 - root.announcement-band - 24)) * (root.announcement-band > 0 ? 1 : 0);
     private property <length> u: min(root.width / 1920, root.height / root.design-height);
 
     title: root.title-text;
@@ -182,7 +337,7 @@ export component SessionWindow inherits Window {
             x: 120 * root.u;
             y: 248 * root.u;
             width: 1680 * root.u;
-            height: 712 * root.u;
+            height: (712 - root.content-shrink) * root.u;
             source: root.waiting-logo;
             image-fit: contain;
         }
@@ -223,7 +378,7 @@ export component SessionWindow inherits Window {
                 x: 0px;
                 y: 296 * root.u;
                 width: 1112 * root.u;
-                height: 416 * root.u;
+                height: (416 - root.content-shrink) * root.u;
                 content-width: self.visible-width;
                 VerticalBox {
                     padding: 0px;
@@ -236,7 +391,7 @@ export component SessionWindow inherits Window {
                     Text {
                         text: root.team-primary;
                         color: #f5f5f3;
-                        font-size: (root.long-team ? min(root.team-font-size, 80) : root.team-font-size) * root.u;
+                        font-size: (root.long-team ? min(root.team-font-size, 80) : min(root.team-font-size, root.content-shrink > 0 ? 120 : 168)) * root.u;
                         font-weight: 700;
                         wrap: word-wrap;
                         vertical-stretch: 0;
@@ -244,12 +399,12 @@ export component SessionWindow inherits Window {
                     Text { text: root.team-secondary; color: #999; font-size: 40 * root.u; wrap: word-wrap; vertical-stretch: 0; }
                 }
             }
-            Rectangle { x: 1136 * root.u; y: 248 * root.u; width: root.u; height: 464 * root.u; background: #333; }
+            Rectangle { x: 1136 * root.u; y: 248 * root.u; width: root.u; height: (464 - root.content-shrink) * root.u; background: #333; }
             seat-view := ScrollView {
                 x: 1184 * root.u;
                 y: 296 * root.u;
                 width: 496 * root.u;
-                height: 416 * root.u;
+                height: (416 - root.content-shrink) * root.u;
                 content-width: self.visible-width;
                 VerticalBox {
                     padding: 0px;
@@ -263,6 +418,21 @@ export component SessionWindow inherits Window {
                     Text { text: "座位 / SEAT"; color: #999; font-size: 20 * root.u; font-weight: 700; vertical-stretch: 0; }
                 }
             }
+        }
+
+        // Waiting announcement band. Text is never elided: every segment (a long contest
+        // name, the zh paragraph, the en paragraph) is cut into pages of whole text lines
+        // and the pages are shown one after another. See AnnouncementBand.
+        if root.dark-page && root.announcement-visible && root.announcement-band > 0: AnnouncementBand {
+            x: 120 * root.u;
+            y: (1056 - root.announcement-band) * root.u;
+            width: 1680 * root.u;
+            height: root.announcement-band * root.u;
+            u: root.u;
+            contest-name: root.contest-name;
+            announcement-zh: root.announcement-zh;
+            announcement-en: root.announcement-en;
+            page <=> root.announcement-page;
         }
 
         if !root.dark-page && !root.diagnostic-visible: binding-page := Rectangle {

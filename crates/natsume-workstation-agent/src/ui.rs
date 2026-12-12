@@ -153,6 +153,60 @@ pub fn seat_input_visible(snapshot: &SessionUiSnapshot) -> bool {
         && snapshot.submission_epoch.is_some_and(|epoch| epoch != 0)
 }
 
+/// Waiting-only text shown below the team area; empty when it must not appear.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AnnouncementView {
+    /// Whether the announcement band is shown at all.
+    visible: bool,
+    /// Contest name line; empty hides the line.
+    contest_name: String,
+    /// Chinese announcement paragraph; empty hides it.
+    announcement_zh: String,
+    /// English announcement paragraph; empty hides it.
+    announcement_en: String,
+}
+
+/// The announcement is visible only on an online Waiting page without diagnostics,
+/// so it can never cover Binding input or diagnostic evidence, nor outlive the connection.
+fn announcement_view(snapshot: &SessionUiSnapshot, diagnostic: bool) -> AnnouncementView {
+    match &snapshot.announcement {
+        Some(announcement)
+            if snapshot.screen == SessionScreenKind::Waiting
+                && !snapshot.offline
+                && !diagnostic =>
+        {
+            AnnouncementView {
+                visible: true,
+                contest_name: announcement.contest_name.clone(),
+                announcement_zh: announcement.announcement_zh.clone(),
+                announcement_en: announcement.announcement_en.clone(),
+            }
+        }
+        _ => AnnouncementView::default(),
+    }
+}
+
+fn current_announcement(window: &SessionWindow) -> AnnouncementView {
+    AnnouncementView {
+        visible: window.get_announcement_visible(),
+        contest_name: window.get_contest_name().into(),
+        announcement_zh: window.get_announcement_zh().into(),
+        announcement_en: window.get_announcement_en().into(),
+    }
+}
+
+/// Writes the announcement properties only when the content actually differs,
+/// so a repeated identical announcement leaves the window untouched.
+fn apply_announcement(window: &SessionWindow, view: AnnouncementView) {
+    if current_announcement(window) == view {
+        return;
+    }
+    window.set_announcement_visible(view.visible);
+    window.set_contest_name(view.contest_name.into());
+    window.set_announcement_zh(view.announcement_zh.into());
+    window.set_announcement_en(view.announcement_en.into());
+}
+
 fn snapshot_text(snapshot: &SessionUiSnapshot) -> (&'static str, &'static str, &'static str) {
     match snapshot.screen {
         SessionScreenKind::Waiting => ("", "", ""),
@@ -387,6 +441,7 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     window.set_message_text(message.into());
     let diagnostic = EVIDENCE.with(|evidence| diagnostics::visible(snapshot, &evidence.borrow()));
     window.set_diagnostic_visible(diagnostic);
+    apply_announcement(&window, announcement_view(snapshot, diagnostic));
     window.set_seat_input_visible(seat_input_visible(snapshot) && !diagnostic);
     // Revoke the old frame immediately, including view changes within one UI revision.
     publish_frame(frame_geometry(&window).map(|mut frame| {
@@ -485,7 +540,10 @@ fn display_names<'a>(primary: &'a str, secondary: &'a str) -> (&'a str, &'a str)
 mod tests {
     use natsume_workstation_ipc::{GraphicalSession, SessionScreenKind, SessionUiSnapshot};
 
-    use super::{binding_error_text, binding_submission, seat_input_visible, snapshot_text};
+    use super::{
+        AnnouncementView, announcement_view, binding_error_text, binding_submission,
+        seat_input_visible, snapshot_text,
+    };
 
     fn snapshot(screen: SessionScreenKind) -> SessionUiSnapshot {
         SessionUiSnapshot {
@@ -504,6 +562,78 @@ mod tests {
             negotiation_id: None,
             submission_epoch: None,
         }
+    }
+
+    fn announced(screen: SessionScreenKind) -> SessionUiSnapshot {
+        let mut value = snapshot(screen);
+        value.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+            contest_name: "Contest".into(),
+            announcement_zh: "公告".into(),
+            announcement_en: "Notice".into(),
+        });
+        value
+    }
+
+    #[test]
+    fn announcement_is_shown_only_on_online_waiting_without_diagnostics() {
+        let waiting = announced(SessionScreenKind::Waiting);
+        let shown = announcement_view(&waiting, false);
+        assert!(shown.visible);
+        assert_eq!(shown.contest_name, "Contest");
+        assert_eq!(shown.announcement_zh, "公告");
+        assert_eq!(shown.announcement_en, "Notice");
+        assert_eq!(
+            announcement_view(&waiting, true),
+            AnnouncementView::default()
+        );
+        assert_eq!(
+            announcement_view(&snapshot(SessionScreenKind::Waiting), false),
+            AnnouncementView::default()
+        );
+    }
+
+    #[test]
+    fn announcement_never_covers_binding_input_and_keeps_seat_focus_state() {
+        for screen in [
+            SessionScreenKind::BindingPrompt,
+            SessionScreenKind::BindingPending,
+        ] {
+            let mut value = announced(screen);
+            value.negotiation_id = Some("negotiation".into());
+            value.submission_epoch = Some(1);
+            assert_eq!(
+                announcement_view(&value, false),
+                AnnouncementView::default()
+            );
+            // The seat input state does not depend on the announcement.
+            let mut without = value.clone();
+            without.announcement = None;
+            assert_eq!(seat_input_visible(&value), seat_input_visible(&without));
+        }
+    }
+
+    #[test]
+    fn offline_hides_a_stale_announcement() {
+        let mut value = announced(SessionScreenKind::Waiting);
+        value.offline = true;
+        assert_eq!(
+            announcement_view(&value, false),
+            AnnouncementView::default()
+        );
+    }
+
+    #[test]
+    fn identical_announcements_produce_equal_views_and_new_ones_differ() {
+        let first = announcement_view(&announced(SessionScreenKind::Waiting), false);
+        let mut next = announced(SessionScreenKind::Waiting);
+        next.ui_revision += 1;
+        // Equal views make `apply_announcement` skip every property write; window
+        // show and fullscreen stay guarded by the existing visibility checks.
+        assert_eq!(announcement_view(&next, false), first);
+        if let Some(announcement) = &mut next.announcement {
+            announcement.announcement_en.push('!');
+        }
+        assert_ne!(announcement_view(&next, false), first);
     }
 
     #[test]

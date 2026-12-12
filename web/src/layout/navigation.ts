@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Target,
   Users,
+  MonitorPlay,
 } from "lucide-react";
 
 export interface NavItem {
@@ -53,6 +54,12 @@ export const navigation: NavGroup[] = [
         label: "Seats",
         icon: LayoutGrid,
         description: "Seat map and team assignments",
+      },
+      {
+        to: "/waiting",
+        label: "Waiting screen",
+        icon: MonitorPlay,
+        description: "Contest name and manual announcement on workstations",
       },
       {
         to: "/enrollment",

@@ -22,15 +22,31 @@ mod probe {
 
     fn parse_screen_kind(value: &str) -> Option<SessionScreenKind> {
         match value {
-            "waiting" | "waiting_team" | "waiting_offline" | "waiting_long" | "diagnostic" => {
-                Some(SessionScreenKind::Waiting)
-            }
+            "waiting"
+            | "waiting_team"
+            | "waiting_offline"
+            | "waiting_long"
+            | "waiting_announcement"
+            | "waiting_announcement_zh"
+            | "waiting_announcement_en"
+            | "waiting_announcement_name"
+            | "waiting_announcement_empty"
+            | "diagnostic" => Some(SessionScreenKind::Waiting),
             "binding_prompt" | "binding_error" | "binding_roundtrip" => {
                 Some(SessionScreenKind::BindingPrompt)
             }
             "binding_pending" => Some(SessionScreenKind::BindingPending),
             _ => None,
         }
+    }
+
+    /// Repeats `seed` up to `limit` characters in total, ending with `marker`, so the
+    /// last visible characters of a screenshot prove the text was not cut.
+    fn filled(seed: &str, limit: usize, marker: &str) -> String {
+        let keep = limit - marker.chars().count();
+        let mut text: String = seed.chars().cycle().take(keep).collect();
+        text.push_str(marker);
+        text
     }
 
     fn snapshot(screen: SessionScreenKind, mode: &str) -> SessionUiSnapshot {
@@ -58,7 +74,17 @@ mod probe {
         if mode == "binding_error" {
             snapshot.binding_error_code = Some("SEAT_OCCUPIED".into());
         }
-        if matches!(mode, "waiting_team" | "waiting_offline" | "waiting_long") {
+        if matches!(
+            mode,
+            "waiting_team"
+                | "waiting_offline"
+                | "waiting_long"
+                | "waiting_announcement"
+                | "waiting_announcement_zh"
+                | "waiting_announcement_en"
+                | "waiting_announcement_name"
+                | "waiting_announcement_empty"
+        ) {
             let long = mode == "waiting_long";
             snapshot.team = Some(natsume_workstation_ipc::WaitingTeam {
                 binding_id: "01900000-0000-7000-8000-000000000001".into(),
@@ -80,6 +106,48 @@ mod probe {
             });
             snapshot.logo_path = env::var("NATSUME_UI_PROBE_LOGO").ok();
             snapshot.offline = mode == "waiting_offline";
+        }
+        match mode {
+            "waiting_announcement"
+            | "waiting_announcement_zh"
+            | "waiting_announcement_en"
+            | "waiting_announcement_name" => {
+                let zh = mode != "waiting_announcement_en" && mode != "waiting_announcement_name";
+                let en = mode != "waiting_announcement_zh" && mode != "waiting_announcement_name";
+                snapshot.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+                    contest_name: filled(
+                        "第十七届三峡大学程序设计竞赛暨湖北省大学生程序设计竞赛选拔赛 The 17th Programming Contest ",
+                        128,
+                        "#NAME-END",
+                    ),
+                    announcement_zh: if zh {
+                        filled(
+                            "请各位选手保持安静，不要擅自离开座位。比赛开始前十分钟将开放题目下载与环境检查，如遇设备故障请举手示意现场工作人员。",
+                            500,
+                            "【END-ZH】",
+                        )
+                    } else {
+                        String::new()
+                    },
+                    announcement_en: if en {
+                        filled(
+                            "Please remain seated and keep quiet. Problem download and environment checks open ten minutes before the start; raise your hand if your machine fails. ",
+                            500,
+                            "[END-EN]",
+                        )
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+            "waiting_announcement_empty" => {
+                snapshot.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+                    contest_name: "三峡大学程序设计竞赛".into(),
+                    announcement_zh: String::new(),
+                    announcement_en: String::new(),
+                });
+            }
+            _ => {}
         }
         snapshot
     }
