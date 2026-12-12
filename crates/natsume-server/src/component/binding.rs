@@ -1,3 +1,5 @@
+mod spares;
+pub(crate) use spares::{Replacement, SpareProof};
 mod db;
 mod types;
 
@@ -343,7 +345,9 @@ fn ingest_submission(
     let Some(input) = input else {
         return Ok(IngestOutcome::Unchanged);
     };
-    if input.negotiation_id != negotiation.negotiation_id {
+    if input.negotiation_id != negotiation.negotiation_id
+        || db::spare_baseline(transaction, device_id)?.is_some()
+    {
         return Ok(IngestOutcome::Unchanged);
     }
     if let Some(rejected) = negotiation.rejected_submission.as_ref() {

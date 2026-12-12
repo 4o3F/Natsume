@@ -1412,6 +1412,7 @@ fn changed_actual_allows_the_same_idle_target_to_run_again() {
 fn target(foreground_target: ForegroundTarget) -> ValidatedSnapshot {
     let credential_id = "01900000-0000-7000-8000-000000000001".to_owned();
     validate_server_snapshot(ServerStateSnapshot {
+        waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {
                 credential_id: credential_id.clone(),

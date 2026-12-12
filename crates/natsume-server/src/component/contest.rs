@@ -10,6 +10,7 @@ use crate::{
 
 mod db;
 mod export;
+mod layout;
 mod logo_cache;
 mod logo_http_cache;
 mod logo_io;
@@ -18,6 +19,7 @@ mod photo;
 mod roster;
 
 pub(crate) use export::ExportError;
+pub(crate) use layout::{LayoutError, WorkstationLayout};
 pub(crate) use logos::{LogoObservation, LogoStatus};
 pub(crate) use photo::{PhotoLogoError, PhotoLogos, PhotoTeam};
 pub(crate) use roster::OrganizationDetails;

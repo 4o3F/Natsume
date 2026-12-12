@@ -193,7 +193,7 @@ The export uses the modern DOMjudge JSON/YAML contract, stable school IDs and fi
 
 Work is bounded to four image workers and one export worker; the in-memory ZIP is limited to 256 MiB. Source files have an 8 MiB limit and decoded images are limited to 4096 pixels per side / 4 Mi pixels total. Image IO and encoding run off the async control loop. File changes are independent of the database read snapshot. Back up both the database/vault and source logo directory.
 
-Bound control targets include required bilingual team/school presentation from the same binding transaction. Missing profiles fail closed; import the full roster before reconnecting migrated bound devices. Client waiting downloads logos from this Server with the pinned Control CA, retains display-only data offline, and clears it on unbind. The matching Server and Client use `natsume.control.v3`; the Daemon and Session Agent use local protocol 3. See the packaged [Session Agent runbook](../../packaging/client/rootfs/usr/share/doc/natsume-client/session-agent-gui-startup.md) for cache ownership, display and recovery behavior.
+Bound control targets include required bilingual team/school presentation from the same binding transaction. Missing profiles fail closed; import the full roster before reconnecting migrated bound devices. Client waiting downloads logos from this Server with the pinned Control CA, retains display-only data offline, and clears it on unbind. The matching Server and Client use `natsume.control.v3`; the Daemon and Session Agent use local protocol 4. See the packaged [Session Agent runbook](../../packaging/client/rootfs/usr/share/doc/natsume-client/session-agent-gui-startup.md) for cache ownership, display and recovery behavior.
 
 ## OpenTelemetry traces
 

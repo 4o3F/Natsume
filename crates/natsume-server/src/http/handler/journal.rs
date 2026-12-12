@@ -18,7 +18,7 @@ use axum::{
 };
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::codec::{BytesCodec, FramedRead};
-mod query;
+pub(super) mod query;
 
 pub(crate) fn operator_routes() -> Routes<JournalQuery> {
     vec![

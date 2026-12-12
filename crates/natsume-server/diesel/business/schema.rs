@@ -355,6 +355,68 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    workstation_batches (operation_id) {
+        operation_id -> Text,
+        operator_id -> Text,
+        submitted_at_unix_ms -> BigInt,
+        action -> Text,
+        expires_at_unix_ms -> Nullable<BigInt>,
+        versions_json -> Text,
+    }
+}
+
+diesel::table! {
+    workstation_environment (singleton) {
+        singleton -> Integer,
+        source_device_id -> Text,
+        saved_at_unix_ms -> BigInt,
+        client_version -> Text,
+        template_version -> Text,
+    }
+}
+
+diesel::table! {
+    workstation_foregrounds (device_id) {
+        device_id -> Text,
+        revision -> BigInt,
+    }
+}
+
+diesel::table! {
+    workstation_layout (singleton) {
+        singleton -> Integer,
+        layout_json -> Text,
+    }
+}
+
+diesel::table! {
+    workstation_replacements (previous_binding_id) {
+        previous_binding_id -> Text,
+        original_device_id -> Text,
+        replacement_device_id -> Text,
+        replacement_binding_id -> Text,
+        replaced_at_unix_ms -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    workstation_spares (device_id) {
+        device_id -> Text,
+        baseline_reset_epoch -> BigInt,
+    }
+}
+
+diesel::table! {
+    workstation_waiting (singleton) {
+        singleton -> Integer,
+        revision -> BigInt,
+        contest_name -> Text,
+        announcement_zh -> Text,
+        announcement_en -> Text,
+    }
+}
+
 diesel::joinable!(account_mappings -> accounts (account_id));
 diesel::joinable!(account_mappings -> seats (seat_id));
 diesel::joinable!(binding_negotiations -> devices (device_id));
@@ -378,6 +440,9 @@ diesel::joinable!(print_requests -> print_sources (source_id));
 diesel::joinable!(server_vault_records -> accounts (account_id));
 diesel::joinable!(teams -> accounts (account_id));
 diesel::joinable!(teams -> organizations (organization_id));
+diesel::joinable!(workstation_batches -> target_submission_receipts (operation_id));
+diesel::joinable!(workstation_foregrounds -> devices (device_id));
+diesel::joinable!(workstation_spares -> devices (device_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     account_mappings,
@@ -414,4 +479,11 @@ diesel::allow_tables_to_appear_in_same_query!(
     site_identity,
     target_submission_receipts,
     teams,
+    workstation_batches,
+    workstation_environment,
+    workstation_foregrounds,
+    workstation_layout,
+    workstation_replacements,
+    workstation_spares,
+    workstation_waiting,
 );

@@ -554,6 +554,7 @@ mod tests {
             ui_revision: 1,
             screen: SessionScreenKind::Waiting,
             team: None,
+            announcement: None,
             logo_path: None,
             offline: true,
             binding_error_code: None,

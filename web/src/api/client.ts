@@ -1,5 +1,7 @@
 import type {
   AccountResponse_Serialize as AccountResponse,
+  BatchDetailResponse_Serialize as BatchDetailResponse,
+  BatchSummary_Serialize as BatchSummary,
   BindingResponse,
   DeviceListState,
   DeviceResponse_Serialize as DeviceResponse,
@@ -7,6 +9,9 @@ import type {
   DeviceTimeline_Serialize as DeviceTimeline,
   DeviceUpdateRequest,
   EnrollmentReviewResponse,
+  EnvironmentBaseline,
+  EnvironmentBaselineRequest,
+  EnvironmentOverview_Serialize as EnvironmentOverview,
   EventPage_Serialize as EventPage,
   ImportPendingResponse_Serialize as ImportPendingResponse,
   ImportPreviewResponse_Serialize as ImportPreviewResponse,
@@ -40,13 +45,20 @@ import type {
   PrintSourceIssued,
   ProvisioningWindowRequest,
   ProvisioningWindowResponse,
+  ReplacementRequest,
+  ReplacementResponse,
   ResultImportJob_Serialize as ResultImportJob,
   ResultImportPreview_Serialize as ResultImportPreview,
   SeatResponse,
   SessionRequest,
   SessionResponse,
+  SpareRequest,
+  SpareResponse,
   TargetSubmissionBody,
   TargetSubmissionResponse,
+  WorkstationLayout,
+  WorkstationReport_Serialize as WorkstationReport,
+  WorkstationWaiting,
 } from "./generated/types";
 
 export interface ApiResult<T> {
@@ -322,11 +334,88 @@ export function createApiClient(
         `/api/v2/devices/${encodeURIComponent(id)}/binding`,
         options,
       ),
+    listSpares: (options?: RequestOptions) =>
+      request<SpareResponse[]>("GET", "/api/v2/spares", options),
+    setSpare: (id: string, body: SpareRequest, options?: RequestOptions) =>
+      json<void>(
+        "PUT",
+        `/api/v2/devices/${encodeURIComponent(id)}/spare`,
+        body,
+        options,
+      ),
+    replaceDevice: (
+      originalId: string,
+      body: ReplacementRequest,
+      options?: RequestOptions,
+    ) =>
+      json<ReplacementResponse>(
+        "POST",
+        `/api/v2/devices/${encodeURIComponent(originalId)}/replacement`,
+        body,
+        options,
+      ),
     submitTargets: (body: TargetSubmissionBody, options?: RequestOptions) =>
       json<TargetSubmissionResponse>(
         "POST",
         "/api/v2/target-submissions",
         body,
+        options,
+      ),
+    listTargetSubmissions: (options?: RequestOptions) =>
+      request<BatchSummary[]>("GET", "/api/v2/target-submissions", options),
+    getTargetSubmission: (operationId: string, options?: RequestOptions) =>
+      request<BatchDetailResponse>(
+        "GET",
+        `/api/v2/target-submissions/${encodeURIComponent(operationId)}`,
+        options,
+      ),
+    listWorkstationEnvironments: (options?: RequestOptions) =>
+      request<EnvironmentOverview>(
+        "GET",
+        "/api/v2/workstation-environments",
+        options,
+      ),
+    setEnvironmentBaseline: (
+      id: string,
+      body: EnvironmentBaselineRequest,
+      options?: RequestOptions,
+    ) =>
+      json<EnvironmentBaseline>(
+        "PUT",
+        `/api/v2/devices/${encodeURIComponent(id)}/environment-baseline`,
+        body,
+        options,
+      ),
+    getWorkstationWaiting: (options?: RequestOptions) =>
+      request<WorkstationWaiting>(
+        "GET",
+        "/api/v2/workstation-waiting",
+        options,
+      ),
+    setWorkstationWaiting: (
+      body: WorkstationWaiting,
+      options?: RequestOptions,
+    ) =>
+      json<WorkstationWaiting>(
+        "PUT",
+        "/api/v2/workstation-waiting",
+        body,
+        options,
+      ),
+    getWorkstationLayout: (options?: RequestOptions) =>
+      request<WorkstationLayout>("GET", "/api/v2/workstation-layout", options),
+    setWorkstationLayout: (body: WorkstationLayout, options?: RequestOptions) =>
+      json<void>("PUT", "/api/v2/workstation-layout", body, options),
+    getWorkstationReport: (
+      range: { from: number; to: number },
+      options?: RequestOptions,
+    ) =>
+      request<WorkstationReport>(
+        "GET",
+        `/api/v2/workstation-report?${new URLSearchParams({
+          from: String(range.from),
+          to: String(range.to),
+        })}`,
         options,
       ),
     listJournalEvents: (query: URLSearchParams, options?: RequestOptions) => {

@@ -131,6 +131,8 @@ export type AuditCause =
   string;
 
 export type AuditRoute =
+  | "workstation_waiting"
+  | "workstation_layout"
   | "session"
   | "device"
   | "device_binding"
@@ -395,6 +397,73 @@ export type AuthSucceeded = Record<string, never>;
 /**  Closed writer availability classification exposed to operators. */
 export type Availability = "ready" | "paused" | "degraded";
 
+export type BatchAction =
+  "waiting" | "contest" | "terminate_session" | "reset_home" | "power_off";
+
+export type BatchDetailResponse =
+  BatchDetailResponse_Serialize | BatchDetailResponse_Deserialize;
+
+export type BatchDetailResponse_Deserialize = {
+  summary?: BatchSummary_Deserialize | null;
+  receipt: TargetSubmissionResponse;
+  versions: BatchVersionResponse_Deserialize[];
+};
+
+export type BatchDetailResponse_Serialize = {
+  summary: BatchSummary_Serialize | null;
+  receipt: TargetSubmissionResponse;
+  versions: BatchVersionResponse_Serialize[];
+};
+
+export type BatchReport = BatchReport_Serialize | BatchReport_Deserialize;
+
+export type BatchReport_Deserialize = {
+  operation_id: string;
+  action: string;
+  submitted_at_unix_ms: number;
+  /**  Completion time is absent because no durable completion timestamp is recorded. */
+  completed_at_unix_ms?: number | null;
+};
+
+export type BatchReport_Serialize = {
+  operation_id: string;
+  action: string;
+  submitted_at_unix_ms: number;
+  /**  Completion time is absent because no durable completion timestamp is recorded. */
+  completed_at_unix_ms: number | null;
+};
+
+export type BatchSummary = BatchSummary_Serialize | BatchSummary_Deserialize;
+
+export type BatchSummary_Deserialize = {
+  operation_id: string;
+  action: BatchAction;
+  submitted_at_unix_ms: number;
+  expires_at_unix_ms?: number | null;
+};
+
+export type BatchSummary_Serialize = {
+  operation_id: string;
+  action: BatchAction;
+  submitted_at_unix_ms: number;
+  expires_at_unix_ms: number | null;
+};
+
+export type BatchVersionResponse =
+  BatchVersionResponse_Serialize | BatchVersionResponse_Deserialize;
+
+export type BatchVersionResponse_Deserialize = {
+  device_id: string;
+  submitted_version: string;
+  current_version?: string | null;
+};
+
+export type BatchVersionResponse_Serialize = {
+  device_id: string;
+  submitted_version: string;
+  current_version: string | null;
+};
+
 /**  Latest validated Binding artifact Actual reported by the current lease. */
 export type BindingActualResponse =
   BindingActualResponse_Serialize | BindingActualResponse_Deserialize;
@@ -594,8 +663,28 @@ export type DeviceConvergenceResponse_Serialize = {
   home: HomeConvergenceResponse_Serialize;
 };
 
+export type DeviceEnvironment =
+  DeviceEnvironment_Serialize | DeviceEnvironment_Deserialize;
+
+export type DeviceEnvironment_Deserialize = {
+  device_id: string;
+  sample?: EnvironmentSample_Deserialize | null;
+  comparison: EnvironmentComparison;
+};
+
+export type DeviceEnvironment_Serialize = {
+  device_id: string;
+  sample: EnvironmentSample_Serialize | null;
+  comparison: EnvironmentComparison;
+};
+
 /**  Closed Device Enrollment evidence-quality vocabulary exposed by the API. */
 export type DeviceEvidenceQualityResponse = "medium" | "strong";
+
+export type DeviceGroup = {
+  name: string;
+  device_ids: string[];
+};
 
 /**  Canonical, lowercase, hyphenated `UUIDv7` identifier for a Device. */
 export type DeviceId = string;
@@ -624,6 +713,15 @@ export type DeviceNetworkResponse_Serialize = {
   server_observed_ip: string;
   /**  Server address-recording time, not a last-heartbeat timestamp. */
   observed_at_unix_ms: number;
+};
+
+export type DeviceReport = {
+  device_id: string;
+  observed: boolean;
+  disconnections: number;
+  home_reset_started: number;
+  home_reset_confirmed: number;
+  home_reset_failed: number;
 };
 
 /**  Durable Device identity and lifecycle with its current complete convergence view. */
@@ -793,6 +891,49 @@ export type EnrollmentReviewResponse = {
   evidence_quality: EvidenceQualityResponse;
   daemon_version: string;
   agent_version: string;
+};
+
+export type EnvironmentBaseline = {
+  source_device_id: string;
+  saved_at_unix_ms: number;
+  client_version: string;
+  template_version: string;
+};
+
+export type EnvironmentBaselineRequest = {
+  client_version: string;
+  template_version: string;
+};
+
+export type EnvironmentComparison =
+  "no_baseline" | "unknown" | "matches" | "different";
+
+export type EnvironmentOverview =
+  EnvironmentOverview_Serialize | EnvironmentOverview_Deserialize;
+
+export type EnvironmentOverview_Deserialize = {
+  baseline?: EnvironmentBaseline | null;
+  devices: DeviceEnvironment_Deserialize[];
+};
+
+export type EnvironmentOverview_Serialize = {
+  baseline: EnvironmentBaseline | null;
+  devices: DeviceEnvironment_Serialize[];
+};
+
+export type EnvironmentSample =
+  EnvironmentSample_Serialize | EnvironmentSample_Deserialize;
+
+export type EnvironmentSample_Deserialize = {
+  client_version: string;
+  template_version?: string | null;
+  sampled_at_unix_ms: number;
+};
+
+export type EnvironmentSample_Serialize = {
+  client_version: string;
+  template_version: string | null;
+  sampled_at_unix_ms: number;
 };
 
 export type ErrorClass =
@@ -1534,6 +1675,12 @@ export type JournalStatus_Serialize = {
   free_bytes: number | null;
 };
 
+export type LayoutArea = {
+  name: string;
+  rows: number;
+  columns: number;
+};
+
 export type LeaseAttached = {
   session_id: SessionId;
 };
@@ -2248,6 +2395,23 @@ export type RecordHeader_Serialize = {
   seat_code: SeatCode | null;
 };
 
+export type ReplacementReport = {
+  original_device_id: string;
+  replacement_device_id: string;
+  replaced_at_unix_ms: number;
+};
+
+export type ReplacementRequest = {
+  previous_binding_id: string;
+  spare_device_id: string;
+  original_isolated: boolean;
+};
+
+export type ReplacementResponse = {
+  replacement_binding_id: string;
+  replayed: boolean;
+};
+
 export type RequestId =
   /**  Request correlation UUID supplied explicitly by the producer. */
   string;
@@ -2364,6 +2528,13 @@ export type RuntimeConfigConvergenceResponse_Serialize = {
 export type RuntimeConfigStateResponse = "absent" | "applied" | "failed";
 
 export type SeatCode = string;
+
+export type SeatPosition = {
+  seat_id: string;
+  area: string;
+  row: number;
+  column: number;
+};
 
 export type SeatResponse = {
   seat_id: string;
@@ -2527,6 +2698,28 @@ export type SigningPublicKey = string;
 /**  Source lifecycle; authority remains entirely on Server. */
 export type SourceState = "enabled" | "disabled" | "revoked";
 
+export type SpareRequest = {
+  reserved: boolean;
+};
+
+export type SpareResponse = {
+  device_id: string;
+  status: SpareStatus;
+};
+
+export type SpareStatus =
+  | "disabled"
+  | "offline"
+  | "awaiting_state"
+  | "shutdown_pending"
+  | "binding_unavailable"
+  | "reset_required"
+  | "home_not_ready"
+  | "desktop_not_ready"
+  | "gateway_not_ready"
+  | "runtime_not_ready"
+  | "ready";
+
 export type SubmissionState =
   "active" | "pending_review" | "needs_association" | "rejected" | "superseded";
 
@@ -2659,4 +2852,46 @@ export type TimelineSession_Serialize = {
   imprecise: boolean;
   /**  Last committed binding snapshot observed for this lease; never current business state. */
   seat_code: SeatCode | null;
+};
+
+export type WorkstationLayout = {
+  areas: LayoutArea[];
+  positions: SeatPosition[];
+  device_groups: DeviceGroup[];
+};
+
+export type WorkstationReport =
+  WorkstationReport_Serialize | WorkstationReport_Deserialize;
+
+export type WorkstationReport_Deserialize = {
+  from: number;
+  to: number;
+  observed_from?: number | null;
+  observed_to?: number | null;
+  journal: JournalHealth_Deserialize;
+  missing: string[];
+  devices: DeviceReport[];
+  replacements: ReplacementReport[];
+  batches: BatchReport_Deserialize[];
+  replacements_without_timestamp: number;
+};
+
+export type WorkstationReport_Serialize = {
+  from: number;
+  to: number;
+  observed_from: number | null;
+  observed_to: number | null;
+  journal: JournalHealth_Serialize;
+  missing: string[];
+  devices: DeviceReport[];
+  replacements: ReplacementReport[];
+  batches: BatchReport_Serialize[];
+  replacements_without_timestamp: number;
+};
+
+export type WorkstationWaiting = {
+  revision: number;
+  contest_name: string;
+  announcement_zh: string;
+  announcement_en: string;
 };

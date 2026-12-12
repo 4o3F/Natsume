@@ -656,6 +656,7 @@ async fn actor_rejects_stale_and_invalid_frames_before_component_writes() {
             .enqueue_client_state(
                 third_session,
                 ClientStateSnapshot {
+                    environment: None,
                     input: None,
                     actual: None,
                 },
@@ -1336,6 +1337,55 @@ async fn await_query_failure(failures: &Notify) {
 }
 
 #[tokio::test]
+async fn publishing_and_withdrawing_waiting_text_preserves_the_control_target() {
+    let fixture = Fixture::new().await;
+    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x61; 32])).await;
+    let control = fixture.runtime.device_control();
+    let (outbound, mut outgoing) = mpsc::channel(1);
+    let (session_id, handle) = replace_current_lease(control, device_id, outbound).await;
+    assert!(
+        handle
+            .enqueue_client_state(session_id, valid_snapshot())
+            .await
+            .is_ok()
+    );
+    let mut next = async || {
+        let packet = timeout(Duration::from_secs(5), outgoing.recv())
+            .await
+            .unwrap_or_else(|_| panic!("target timeout"))
+            .unwrap_or_else(|| panic!("lease closed"));
+        let Some(server_active_envelope::Body::ServerState(snapshot)) = packet.envelope.body else {
+            panic!("expected complete server state");
+        };
+        snapshot
+    };
+    let initial = next().await;
+    assert!(initial.waiting.is_none());
+    let mut config = control
+        .waiting()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    config.announcement_zh = " 请稍候 ".into();
+    let mut saved = control
+        .replace_waiting(config)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut published = next().await;
+    assert_eq!(
+        published
+            .waiting
+            .take()
+            .map(|notice| notice.announcement_zh)
+            .as_deref(),
+        Some("请稍候")
+    );
+    assert_eq!(published, initial);
+    saved.announcement_zh.clear();
+    assert!(control.replace_waiting(saved).await.is_ok());
+    assert_eq!(next().await, initial);
+}
+
+#[tokio::test]
 async fn dirty_refreshes_the_complete_target_after_commit() {
     let fixture = Fixture::new().await;
     let device_id = fixture.activate(&SigningKey::from_bytes(&[0x63; 32])).await;
@@ -1465,6 +1515,7 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
             .enqueue_client_state(
                 session_id,
                 ClientStateSnapshot {
+                    environment: None,
                     input: Some(ClientInputState {
                         gateway_credential: None,
                         binding: None,
@@ -2958,6 +3009,7 @@ async fn replace_current_lease(
 
 fn valid_snapshot() -> ClientStateSnapshot {
     ClientStateSnapshot {
+        environment: None,
         input: Some(ClientInputState {
             gateway_credential: None,
             binding: None,
@@ -3741,4 +3793,65 @@ async fn automatic_approval_failure_is_reported_once_when_activation_wins() {
     )));
     drop(socket);
     server.abort();
+}
+
+#[tokio::test]
+async fn environment_baseline_requires_a_live_complete_sample_and_survives_reconnect() {
+    let fixture = Fixture::new().await;
+    let id = fixture.activate(&SigningKey::from_bytes(&[0x64; 32])).await;
+    let control = fixture.runtime.device_control();
+    let (outbound, mut outgoing) = mpsc::channel(2);
+    let (session, handle) = replace_current_lease(control, id, outbound).await;
+    let template = format!("sha256-{}", "a".repeat(64));
+    let mut state = valid_snapshot();
+    state.environment = Some(
+        natsume_workstation_protocol::generated::WorkstationEnvironment {
+            client_version: "2.13.1".into(),
+            template_version: Some(template.clone()),
+            sampled_at_unix_ms: 1234,
+        },
+    );
+    assert!(handle.enqueue_client_state(session, state).await.is_ok());
+    assert!(matches!(
+        timeout(Duration::from_secs(5), outgoing.recv()).await,
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        control
+            .set_environment_baseline(id, "old".into(), template.clone())
+            .await,
+        Ok(None)
+    ));
+    let saved = control
+        .set_environment_baseline(id, "2.13.1".into(), template.clone())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("baseline"));
+    assert_eq!(saved.template_version, template);
+    let overview = serde_json::to_value(
+        control
+            .environments()
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(overview["devices"][0]["comparison"], "matches");
+    let (next, _outgoing) = mpsc::channel(1);
+    let _lease = replace_current_lease(control, id, next).await;
+    let overview = serde_json::to_value(
+        control
+            .environments()
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(overview["devices"][0]["comparison"], "unknown");
+    assert_eq!(overview["baseline"]["template_version"], template);
+    assert!(matches!(
+        control
+            .set_environment_baseline(id, "2.13.1".into(), template)
+            .await,
+        Ok(None)
+    ));
 }

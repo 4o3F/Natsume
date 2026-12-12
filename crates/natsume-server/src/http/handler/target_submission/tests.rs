@@ -134,6 +134,7 @@ async fn batch_endpoint_is_admin_only_replayable_and_replaces_old_write_routes()
     let replay = drive(&application, make_request(&body())?).await?;
     assert_eq!(replay.status, StatusCode::OK);
     assert_eq!(replay.body, first.body);
+    check_history(&application, path, &cookie, value).await?;
     let mut changed = body();
     changed["action"] = json!({"kind":"terminate_session"});
     assert_eq!(
@@ -242,5 +243,35 @@ async fn submission_infrastructure_failure_reports_its_chain_with_the_same_respo
     assert!(logs.contains("the persistence query failed"));
     assert_eq!(logs.matches("HTTP request failed").count(), 1);
     assert!(!logs.contains(&cookie));
+    Ok(())
+}
+
+async fn check_history(
+    application: &axum::Router,
+    path: &str,
+    cookie: &str,
+    value: Value,
+) -> TestResult {
+    let list = drive(
+        application,
+        crate::http::tests::cookie_request(Method::GET, path, cookie)?,
+    )
+    .await?;
+    assert_eq!(list.status, StatusCode::OK);
+    let recent: Value = serde_json::from_slice(&list.body)?;
+    assert_eq!(recent[0]["action"], "reset_home");
+    let operation_id = value["operation_id"]
+        .as_str()
+        .ok_or(crate::test_error::TestError::missing("operation id"))?;
+    let detail = drive(
+        application,
+        crate::http::tests::cookie_request(Method::GET, &format!("{path}/{operation_id}"), cookie)?,
+    )
+    .await?;
+    assert_eq!(detail.status, StatusCode::OK);
+    let batch: Value = serde_json::from_slice(&detail.body)?;
+    assert_eq!(batch["receipt"], value);
+    assert_eq!(batch["versions"][0]["submitted_version"], "1");
+    assert_eq!(batch["versions"][0]["current_version"], "1");
     Ok(())
 }

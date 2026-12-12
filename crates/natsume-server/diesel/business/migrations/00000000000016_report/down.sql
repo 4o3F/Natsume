@@ -1,0 +1,1 @@
+ALTER TABLE workstation_replacements DROP COLUMN replaced_at_unix_ms;

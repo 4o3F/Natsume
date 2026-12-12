@@ -99,6 +99,7 @@ fn canonical_outbound(device_id: DeviceId, session: Uuid) -> OutboundSnapshot {
             session_id: session.as_bytes().to_vec(),
             body: Some(server_active_envelope::Body::ServerState(
                 natsume_workstation_protocol::generated::ServerStateSnapshot {
+                    waiting: None,
                     intent: Some(natsume_workstation_protocol::generated::ServerIntentState {
                         gateway_credential: Some(
                             natsume_workstation_protocol::generated::GatewayCredentialIntent {

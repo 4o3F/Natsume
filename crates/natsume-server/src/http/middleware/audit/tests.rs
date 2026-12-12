@@ -916,3 +916,69 @@ async fn photo_client_enrollment_is_excluded_from_operator_audit() -> TestResult
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn spare_management_respects_roles_and_requires_isolation_before_replacement() -> TestResult {
+    use crate::{db::PersistenceError, diesel_schema::devices};
+    use diesel::{ExpressionMethods as _, RunQueryDsl as _};
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let mut f = Fixture::new().await?;
+    let id = Uuid::now_v7();
+    f.database
+        .database
+        .write(move |tx| {
+            diesel::insert_into(devices::table)
+                .values((
+                    devices::device_id.eq(id.to_string()),
+                    devices::machine_hardware_id.eq(Uuid::new_v5(
+                        &Uuid::NAMESPACE_OID,
+                        id.as_bytes(),
+                    )
+                    .to_string()),
+                    devices::evidence_quality.eq("strong"),
+                    devices::state.eq("enabled"),
+                    devices::created_at_unix_ms.eq(1_i64),
+                ))
+                .execute(tx.connection())
+                .map_err(PersistenceError::from)
+        })
+        .await
+        .map_err(TestError::from)?;
+    let path = format!("/api/v2/devices/{id}/spare");
+    for (cookie, expected) in [
+        (&f.viewer_cookie, StatusCode::FORBIDDEN),
+        (&f.admin_cookie, StatusCode::NO_CONTENT),
+    ] {
+        let response = f
+            .request(Method::PUT, &path, Some(cookie), r#"{"reserved":true}"#)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    let response = f
+        .request(Method::GET, "/api/v2/spares", Some(&f.viewer_cookie), "")
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let rows: Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(
+        rows,
+        json!([{"device_id":id.to_string(),"status":"offline"}])
+    );
+    let _events = f.records();
+    let request = json!({"previous_binding_id":Uuid::now_v7().to_string(),"spare_device_id":id.to_string(),"original_isolated":false});
+    let response = f
+        .request(
+            Method::POST,
+            &format!("/api/v2/devices/{}/replacement", Uuid::now_v7()),
+            Some(&f.admin_cookie),
+            &request.to_string(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    request_record(
+        &f.records(),
+        AuditRoute::DeviceBinding,
+        StatusCode::CONFLICT,
+    );
+    Ok(())
+}

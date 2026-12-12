@@ -171,6 +171,14 @@ pub struct WaitingTeam {
     pub school_name_en: String,
 }
 
+/// Online-only text for the Waiting screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct WaitingAnnouncement {
+    pub contest_name: String,
+    pub announcement_zh: String,
+    pub announcement_en: String,
+}
+
 /// Complete Session Agent presentation for one exact graphical session.
 ///
 /// A Binding prompt is actionable only when both `negotiation_id` and
@@ -183,6 +191,7 @@ pub struct SessionUiSnapshot {
     pub ui_revision: u64,
     pub screen: SessionScreenKind,
     pub team: Option<WaitingTeam>,
+    pub announcement: Option<WaitingAnnouncement>,
     pub logo_path: Option<String>,
     pub offline: bool,
     pub binding_error_code: Option<String>,
@@ -250,7 +259,7 @@ pub struct HomeResetProgress {
 pub const SESSION_AGENT_SINGLETON_RELATIVE_PATH: &str = "natsume/session-agent.lock";
 
 /// Breaking Session Agent registration contract. Both peers must match.
-pub const SESSION_AGENT_PROTOCOL_VERSION: u32 = 3;
+pub const SESSION_AGENT_PROTOCOL_VERSION: u32 = 4;
 
 pub const DEVICE1_SERVICE: &str = "org.natsume.Device1";
 pub const DEVICE1_PATH: &str = "/org/natsume/Device1";
@@ -435,7 +444,7 @@ mod tests {
     fn local_control_types_have_stable_dbus_signatures() {
         assert_eq!(
             <SessionUiSnapshot as Type>::SIGNATURE,
-            "(s(ss)tua(ssssssss)asbasasat)"
+            "(s(ss)tua(ssssssss)a(sss)asbasasat)"
         );
         assert_eq!(
             <GraphicalSessionObservation as Type>::SIGNATURE,

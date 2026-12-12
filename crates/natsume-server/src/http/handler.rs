@@ -12,3 +12,5 @@ pub(crate) mod session;
 pub(crate) mod target_submission;
 
 pub(crate) mod journal;
+
+pub(crate) mod workstation_report;

@@ -1,3 +1,5 @@
+mod environment;
+pub(crate) use environment::{EnvironmentBaseline, EnvironmentSample};
 mod authority;
 mod db;
 mod enrollment;
@@ -65,6 +67,18 @@ impl EnrollmentApprovalMode {
 }
 
 impl DeviceComponent {
+    pub(in crate::component) fn disable_replaced(
+        tx: &mut Transaction<'_>,
+        id: &DeviceId,
+    ) -> Result<usize, crate::db::PersistenceError> {
+        db::update_state(tx, id, DeviceState::Disabled)
+    }
+    pub(in crate::component) fn now_ms(
+        tx: &mut Transaction<'_>,
+    ) -> Result<i64, crate::db::PersistenceError> {
+        db::current_unix_ms(tx)
+    }
+
     /// Records one authenticated connection's complete address pair. The actor
     /// serializes leases; this transaction also fences lifecycle/key replacement.
     pub(crate) async fn record_network_addresses(
@@ -301,6 +315,15 @@ impl DeviceComponent {
         Ok(outcome)
     }
 
+    pub(crate) fn record_disabled(&self, device_id: DeviceId, context: JournalContext) {
+        self.journal.emit(
+            Event::LifecycleChanged(LifecycleChanged {
+                to: LifecycleState::Disabled,
+            }),
+            context.with_device(device_id),
+        );
+    }
+
     pub(crate) async fn disable(
         &self,
         device_id: DeviceId,
@@ -308,12 +331,7 @@ impl DeviceComponent {
     ) -> Result<LifecycleOutcome, DeviceError> {
         let outcome = lifecycle::disable(&self.database, device_id).await?;
         if outcome == LifecycleOutcome::Changed {
-            self.journal.emit(
-                Event::LifecycleChanged(LifecycleChanged {
-                    to: LifecycleState::Disabled,
-                }),
-                context.with_device(device_id),
-            );
+            self.record_disabled(device_id, context);
         }
         Ok(outcome)
     }

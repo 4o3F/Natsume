@@ -337,6 +337,7 @@ mod application {
             ui_revision: 0,
             screen: SessionScreenKind::Waiting,
             team: None,
+            announcement: None,
             logo_path: None,
             offline: true,
             binding_error_code: None,

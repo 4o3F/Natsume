@@ -188,6 +188,7 @@ struct BindingInputState {
     current_intent: Option<ValidatedBindingIntent>,
     ui_revision: watch::Sender<u64>,
     team: Option<natsume_workstation_ipc::WaitingTeam>,
+    announcement: Option<natsume_workstation_ipc::WaitingAnnouncement>,
     logo_path: Option<String>,
     offline: bool,
 }
@@ -211,6 +212,7 @@ impl BindingInputProvider {
                 current_intent: None,
                 ui_revision: watch::Sender::new(1),
                 team: None,
+                announcement: None,
                 logo_path: None,
                 offline: true,
             }),
@@ -483,8 +485,11 @@ impl BindingInputProvider {
         logo_path: Option<String>,
         offline: bool,
         logo_repaired: bool,
+        announcement: Option<natsume_workstation_ipc::WaitingAnnouncement>,
     ) -> Result<(), SnapshotError> {
         let mut state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
+        let notice_changed = state.announcement != announcement;
+        state.announcement = announcement;
         if logo_repaired
             || state.team != team
             || state.logo_path != logo_path
@@ -495,6 +500,8 @@ impl BindingInputProvider {
             state.offline = offline;
             state.advance_ui_revision();
             self.changed.notify_one();
+        } else if notice_changed && !state.eligible {
+            state.advance_ui_revision();
         }
         Ok(())
     }
@@ -513,6 +520,7 @@ impl BindingInputProvider {
                 session,
                 ui_revision: *state.ui_revision.borrow(),
                 screen: SessionScreenKind::Waiting,
+                announcement: state.announcement.clone(),
                 team: state.team.clone(),
                 logo_path: state.logo_path.clone(),
                 offline: state.offline,
@@ -537,6 +545,7 @@ impl BindingInputProvider {
             team: state.team.clone(),
             logo_path: state.logo_path.clone(),
             offline: state.offline,
+            announcement: None,
             screen: if pending {
                 SessionScreenKind::BindingPending
             } else {
@@ -813,6 +822,7 @@ pub(super) mod tests {
                 current_intent: None,
                 ui_revision: watch::Sender::new(1),
                 team: None,
+                announcement: None,
                 logo_path: None,
                 offline: true,
             }),
@@ -997,6 +1007,32 @@ pub(super) mod tests {
         frame.fullscreen_width = 0;
         assert!(registration.confirm(frame, 2).is_err());
         assert!(registration.presentation.is_none());
+    }
+
+    #[test]
+    fn announcement_does_not_invalidate_a_binding_prompt() -> Result<(), SnapshotError> {
+        let directory = tempdir();
+        let provider = input_provider(&directory);
+        let plan = begin_plan(&provider);
+        let session = GraphicalSession {
+            logind_session_id: "w1".into(),
+            boot_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        };
+        provider.set_display(None, None, false, false, None)?;
+        provider.current_input(&plan, validated_intent(Uuid::now_v7().to_string()))?;
+        provider.set_eligible(&plan, true)?;
+        let prompt = provider.ui_snapshot(session.clone())?;
+        assert_eq!(prompt.screen, SessionScreenKind::BindingPrompt);
+        let notice = natsume_workstation_ipc::WaitingAnnouncement {
+            contest_name: "Final".into(),
+            announcement_zh: String::new(),
+            announcement_en: String::new(),
+        };
+        provider.set_display(None, None, false, false, Some(notice.clone()))?;
+        assert_eq!(provider.ui_snapshot(session.clone())?, prompt);
+        provider.set_eligible(&plan, false)?;
+        assert_eq!(provider.ui_snapshot(session)?.announcement, Some(notice));
+        Ok(())
     }
 
     #[test]
@@ -1211,7 +1247,7 @@ pub(super) mod tests {
         // No yield between changes: the publisher should see only the newest revision.
         for offline in [false, false, true] {
             provider
-                .set_display(None, None, offline, false)
+                .set_display(None, None, offline, false, None)
                 .unwrap_or_else(|error| panic!("display: {error}"));
         }
         let Ok(Some(signal)) = timeout(Duration::from_secs(2), changes.next()).await else {

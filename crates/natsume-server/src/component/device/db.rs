@@ -1,5 +1,6 @@
 mod control_keys;
 mod devices;
+pub(super) mod environment;
 
 use diesel::{RunQueryDsl, dsl::sql, sql_types::BigInt};
 

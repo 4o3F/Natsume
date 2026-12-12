@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::delete,
+    routing::{delete, get, post, put},
 };
 
 use crate::{
@@ -18,10 +18,21 @@ use super::super::super::error::ApiError;
 use super::{DevicePath, invalid_device_id, parse_device_id};
 
 pub(crate) fn operator_routes() -> Routes<DeviceBindingState> {
-    vec![(
-        "/devices/{device_id}/binding",
-        middleware::require_admin(delete(delete_device_binding)),
-    )]
+    vec![
+        ("/spares", get(super::spares::list)),
+        (
+            "/devices/{device_id}/spare",
+            middleware::require_admin(put(super::spares::set)),
+        ),
+        (
+            "/devices/{device_id}/replacement",
+            middleware::require_admin(post(super::spares::replace)),
+        ),
+        (
+            "/devices/{device_id}/binding",
+            middleware::require_admin(delete(delete_device_binding)),
+        ),
+    ]
 }
 
 #[derive(Clone)]

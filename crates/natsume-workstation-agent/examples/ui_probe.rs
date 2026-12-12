@@ -48,6 +48,7 @@ mod probe {
             ui_revision: 1,
             screen,
             team: None,
+            announcement: None,
             logo_path: None,
             offline: false,
             binding_error_code: None,

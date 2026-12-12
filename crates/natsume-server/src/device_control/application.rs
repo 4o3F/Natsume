@@ -10,6 +10,7 @@ use crate::component::device::{
     EnrollmentApprovalMode, EnrollmentReviewId, LifecycleOutcome, MachineHardwareId,
 };
 
+use crate::component::runtime::{WaitingError, WorkstationWaiting};
 use crate::journal::{JournalContext, event::types::DisconnectReason};
 
 use super::{
@@ -19,6 +20,22 @@ use super::{
 };
 
 impl DeviceControl {
+    pub(crate) async fn waiting(&self) -> Result<WorkstationWaiting, WaitingError> {
+        self.runtime.waiting().await
+    }
+
+    pub(crate) async fn replace_waiting(
+        &self,
+        next: WorkstationWaiting,
+    ) -> Result<WorkstationWaiting, WaitingError> {
+        let (saved, changed) = self.runtime.replace_waiting(next).await?;
+        if changed {
+            self.publish(crate::component::TargetChange::all_connected())
+                .await;
+        }
+        Ok(saved)
+    }
+
     pub(crate) async fn active_device_ids(&self) -> Vec<DeviceId> {
         self.registry.active_device_ids().await
     }
@@ -85,6 +102,13 @@ impl DeviceControl {
             .list_devices(filter)
             .await
             .map_err(|source| DeviceConvergenceError::Device { source })?;
+        self.statuses_for(devices).await
+    }
+
+    pub(super) async fn statuses_for(
+        &self,
+        devices: Vec<crate::component::device::DeviceProjection>,
+    ) -> Result<Vec<DeviceStatus>, DeviceConvergenceError> {
         if devices.is_empty() {
             return Ok(Vec::new());
         }
@@ -465,7 +489,7 @@ impl DeviceControl {
     }
 }
 
-fn lifecycle_task_failure(source: impl Into<crate::task::TaskFailure>) -> DeviceError {
+pub(super) fn lifecycle_task_failure(source: impl Into<crate::task::TaskFailure>) -> DeviceError {
     DeviceError::PersistenceFailed {
         source: crate::db::PersistenceError::Executor {
             source: source.into(),

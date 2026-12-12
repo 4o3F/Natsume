@@ -1,4 +1,6 @@
 mod db;
+mod waiting;
+pub(crate) use waiting::{WaitingError, WorkstationWaiting};
 
 use snafu::Snafu;
 use url::Url;
@@ -31,24 +33,37 @@ impl RuntimeConfigComponent {
     /// Reads the durable `DOMjudge` origin without requiring it to be configured.
     pub(crate) async fn read_current(&self) -> Result<Option<String>, RuntimeConfigError> {
         self.database
-            .read(|transaction| {
-                let rows = db::read_all(transaction)?;
-                match rows.as_slice() {
-                    [] => Ok(None),
-                    [(1, origin)] if is_canonical_https_origin(origin) => Ok(Some(origin.clone())),
-                    _ => Err(RuntimeConfigError::InvalidPersistedFacts {
-                        source: crate::db::PersistenceError::invalid("persisted facts"),
-                    }),
-                }
+            .read(Self::origin)
+            .await
+            .map_err(TransactionError::into_error)
+    }
+
+    fn origin(transaction: &mut Transaction<'_>) -> Result<Option<String>, RuntimeConfigError> {
+        let rows = db::read_all(transaction)?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [(1, origin)] if is_canonical_https_origin(origin) => Ok(Some(origin.clone())),
+            _ => Err(RuntimeConfigError::InvalidPersistedFacts {
+                source: crate::db::PersistenceError::invalid("persisted facts"),
+            }),
+        }
+    }
+
+    pub(crate) async fn workstation(
+        &self,
+    ) -> Result<(String, WorkstationWaiting), RuntimeConfigError> {
+        self.database
+            .read(|tx| {
+                let origin = Self::origin(tx)?.ok_or(RuntimeConfigError::MissingConfiguration)?;
+                Ok((origin, db::read_waiting(tx)?))
             })
             .await
             .map_err(TransactionError::into_error)
     }
 
+    #[cfg(test)]
     pub(crate) async fn materialize(&self) -> Result<String, RuntimeConfigError> {
-        self.read_current()
-            .await?
-            .ok_or(RuntimeConfigError::MissingConfiguration)
+        self.workstation().await.map(|(origin, _)| origin)
     }
 }
 

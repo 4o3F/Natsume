@@ -340,6 +340,7 @@ Client 完整快照：
 ClientStateSnapshot
   input: ClientInputState
   actual: ActualState
+  environment: optional WorkstationEnvironment
 ```
 
 规则：
@@ -563,6 +564,16 @@ BindingAccessActualState { assignment_state, credential_state, context? }
 - Actual 的 `FAILED` 或 context mismatch 只表示 drift，不自动修改 authoritative Binding；
 - 显式 Unbind 删除 occupancy 并建立全新 negotiation；
 - Import 不创建或删除 Binding。
+
+#### 备用机与座位转移
+
+管理员通过 `PUT /api/v2/devices/{device_id}/spare` 的 `reserved` 字段指定或移除备用机。只有启用且未绑定的设备可以指定。首次指定记录当前 Home 重置目标编号，重复指定保留原编号。指定本身不清理文件。备用期间 Server 忽略本机座位输入，移除指定时更新已有 negotiation，使之前的输入失效。备用标记与设备生命周期独立，既有全体启用设备操作仍包含已启用的备用机。
+
+管理员和查看员通过 `GET /api/v2/spares` 读取备用机设备编号和当前候选状态。备用机须在指定后由管理员明确发起 Home 重置并确认完成。当前连接必须已上报有效状态，绑定凭据已清除，运行配置已生效，Waiting 位于前台且两个桌面均就绪。未绑定时网关应处于 Blocked，凭据编号和叶证书摘要须匹配目标。关机请求有效期内不可换入。
+
+管理员向 `POST /api/v2/devices/{device_id}/replacement` 提交原绑定编号 `previous_binding_id`、备用机编号 `spare_device_id` 及已现场隔离原机的确认 `original_isolated`。原机可离线，现场人员负责隔离仍可操作的旧会话。服务端先读取备用机当前观测，再在一个写事务中复核双方启用状态、原绑定、座位映射、备用资格、negotiation、Home 和 Session 目标以及关机期限。事务将原机禁用并解绑，为原机生成新的 negotiation，消费备用机标记和 negotiation，将原座位以新绑定编号分配给备用机并保存回执。提交后断开原机当前连接，通知新机读取目标。原机文件保留，新机继续显示 Waiting。操作不迁移本地文件。
+
+同一原绑定编号只能成功转移一次。两台设备及原绑定编号相同的重试返回原 `replacement_binding_id` 和 `replayed=true`，冲突请求拒绝。回执确认数据库中发生过这次转移，当前桌面和凭据状态由最新连接观测确认。
 
 ### 9.3 Runtime Config
 
@@ -1090,11 +1101,16 @@ Database 使用私有 `TransactionTimings` 独立采集三段等待时长，并�
 | `gateway_credentials` | Gateway | 每Device一个current generation及其accepted CSR/grant |
 | `binding_negotiations` | Binding | 每UNBOUND Device一个current negotiation及最新拒绝元组 |
 | `device_bindings` | Binding | Binding/Seat/Device唯一occupancy |
+| `workstation_spares` | Binding | 备用机编号及首次指定时的 Home 重置目标编号 |
+| `workstation_replacements` | Binding | 按原绑定编号保存原设备、新设备和新绑定编号 |
 | `runtime_config` | Runtime | singleton canonical HTTPS origin |
 | `device_session_targets` | Session | 每 Device foreground target/terminate epoch |
 | `device_home_targets` | Home | 每Device reset epoch |
 | `device_power_targets` | Power | 每Device shutdown epoch 与服务器绝对 deadline |
 | `target_submission_receipts` | TargetSubmission | operation ID 全局唯一；操作者、规范化请求、逐设备结果 |
+| `workstation_batches` | TargetSubmission | 提交时间、动作、关机期限和本次受理设备的目标版本 |
+| `workstation_foregrounds` | Session | 各设备前台目标发生变化时递增的版本 |
+| `workstation_environment` | Device | 管理员确认的客户端版本和 Home 模板基准快照 |
 | `print_sources` | Print | 独立 source token hash 与撤销状态 |
 | `print_requests` | Print | source/request ID 联合主键，受理快照与生成失败状态 |
 | `print_documents` | Print | durable ready sequence、PDF hash/大小/页数及初始队列快照；无 PDF bytes |
@@ -1467,7 +1483,7 @@ Daemon 独立处理展示：完整目标验证成功后立即发布文字，后�
 
 启动从匹配归属的缓存恢复并标离线；有效控制握手后仍须完整当前快照才能取消离线。断线保留画面；解绑先原子持久化空记录，再清除文字与图片选择；换绑立即显示新资料和默认图。HTTP/解码完成时重新验证展示代次、归属、Binding 和学校，旧下载不能覆盖新展示。缓存损坏降级为默认图或通用 waiting；缓存写入失败明确报错并关闭当前控制连接，不能声称已保存新状态。缓存不授予访问、不产生 Binding 输入，也不恢复控制 lease。
 
-SessionUiSnapshot 携带非秘密 WaitingTeam、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留展示并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 3，WSS 只接受 `natsume.control.v3`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
+SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 4，WSS 只接受 `natsume.control.v3`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
 
 客户端全屏内容采用平面黑白网格：Binding 和诊断使用 1920×1440 浅色设计画布，Waiting 使用 1920×1080 深色画布，按实际窗口等比缩放并居中，不改变原生全屏尺寸确认。统一横向页头显示 Project Natsume、圆形头像和作者 ID 4o3F，离线文字与方形标记位于右上角。已绑定 Waiting 左侧展示学校 Logo、双语校名及大字号双语队名，右侧突出座位号；单一语言不重复显示，长名称可缩小字体、换行和滚动完整阅读，座位号保持独立可见。通用等待仍支持随包占位图。打包阶段从公开 Gravatar 资料拉取 512×512 头像，作为 Client Deb 的只读文件交付，Agent 仅在窗口创建时本地加载，不依赖运行时联网。保留原始头像像素，按当前设计画布缩放和窗口 DPI 对应的物理直径使用 Lanczos3 下采样；尺寸变化从原图重新生成，尺寸未变复用缓存，不累计缩小，不固定预缩为 56×56。页头竖向分隔线保持 32 个设计单位高，在 56 单位页头内垂直居中，不随布局拉伸。
 
@@ -1496,6 +1512,36 @@ HTTP 方法表达资源语义，不为动词机械创建伪资源，也不把实
 
 Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP任务通过`DeviceControl::publish`通知已有Actor。receipt重放也只触发从当前数据库重新读取，不恢复旧Target。HTTP请求取消不影响该提交与通知序列；周期刷新和重连仍为独立反熵路径。通知不在数据库事务内，也不等待终端执行。HTTP handler不直接访问组件表。
 
+#### 批次回看
+
+管理员通过 `GET /api/v2/target-submissions` 查询本人最近 50 次有历史摘要的提交，通过 `GET /api/v2/target-submissions/{operation_id}` 查询本人原始回执、摘要和逐机版本。其他操作者的记录与不存在的记录均返回 404。旧回执缺少摘要时按编号返回原结果、空版本列表和 null 摘要。查询只读，不触发通知或重新执行。
+
+新提交在同一写事务中保存固定名单、服务端提交时间、动作、每台受理设备的目标版本及适用的关机期限。拒绝项只保留在回执中。前台版本从 0 开始，只有目标发生改变才递增。终止会话、重置目录、关机分别使用各自的 epoch。版本在 HTTP 中以十进制字符串传递。相同请求重放不创建新版本或批次。
+
+回看时从同一读事务取得原始版本与当前版本。目标被覆盖时无法据此追溯旧目标是否曾经完成。目标仍有效时还需结合当前连接的实际观测，断线本身不能证明关机完成。
+
+#### 工作站环境基准
+
+工作站 Daemon 在每次建立控制连接时采集客户端构建版本和 Home 模板选择文件 `/usr/lib/natsume/home-templates/current/version` 的编号，并在本次连接的完整快照中复用。采样时间来自工作站。模板编号只表示镜像选择，实际挂载验证仍由 Helper 负责。可选环境字段缺失或无效时保留未知状态，不影响控制权限和换机资格。服务端仅在当前连接保留设备样本，断开或更换连接即清除。
+
+管理员和查看员可通过 `GET /api/v2/workstation-environments` 查询基准和各设备样本。管理员通过 `PUT /api/v2/devices/{device_id}/environment-baseline` 回传确认过的客户端和模板版本。服务端校验当前连接样本完整、版本匹配且设备启用后，持久化固定基准。来源设备之后变化不会修改基准。无基准显示 no_baseline，有明确差异显示 different，未发现差异但信息不足显示 unknown，完整一致才显示 matches。
+
+#### Waiting 赛事名称和手动公告
+
+管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name` 和两种语言的纯文本 `announcement_zh`、`announcement_en`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝控制字符，去掉首尾空白。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
+
+配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项均为空时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。Daemon 与 Agent 必须同步升级到本地协议版本 4。
+
+#### 物理布局和设备分组
+
+管理员和查看员可通过 `GET /api/v2/workstation-layout` 读取区域、座位坐标和设备分组。管理员通过 `PUT` 完整替换，成功返回 204。初始为三个空数组。服务端在同一写事务中核对已有座位、设备及布局约束，将通过校验的配置保存到 `workstation_layout`。区域名和组名各自唯一。行列从 1 开始，同一座位只能放置一次，同一格位只能放一个座位。设备可跨组，同组内不得重复。布局独立于绑定关系和设备控制。
+
+#### 赛事技术报告
+
+管理员通过 `GET /api/v2/workstation-report?from=…&to=…` 查询包含两端的 Unix 毫秒区间。服务端固定日志读取上界并分页扫描，返回可读设备事件的最早和最晚时间、日志健康状态、时区和缺失原因。设备按断连事件计数。Home 从 Resetting 转为 Steady 才计一次重置确认，转为 RecoveryRequired 计一次失败。快速重置可能在一次执行中完成，未上报中间状态时无法从日志计入确认次数。设备缺少事件时标记 `observed=false`。
+
+换机事务在 `workstation_replacements` 中保存服务端时间。旧记录缺少时间时仅返回全库缺失数量。批次按提交时间筛选，缺少持久化完成时间时 `completed_at_unix_ms` 为 null。日志不可用返回 503。
+
 ### 15.4 Panel状态
 
 Panel展示：
@@ -1520,7 +1566,7 @@ Devices 将搜索与筛选分开，Lifecycle、Connection 和 Binding 分别使�
 
 Devices在行内详情展示双方IP和记录时间，支持复制；离线设备明确标为最近记录。 双方地址均存在且不一致时，在现有Device单元格的标识右侧显示琥珀色警告图标；悬停或聚焦 说明差异，点击展开该行详情，不新增IP列，也不覆盖连接状态的图标或行背景。 Devices 标题右侧提供紧凑的 Emergency 工具入口，与刷新状态并列；点击后展开含 IP 统计、 范围说明和导出操作的小面板，默认不占筛选区或表格区高度，支持键盘、Escape 和外部点击关闭。 导出结果在面板内显示，不因选择导出操作立即关闭。导出独立读取完整 Enabled/Disabled 名单，包含 离线设备，排除Revoked，不受页面筛选和搜索影响；使用持久化的Server观测IP，去重、固定排序， 生成UTF-8纯文本，每行一个IP，无表头。展示唯一IP、离线、差异和缺失记录数量；缺失地址跳过， 读取失败不生成文件，无地址时明确提示。双方IP不一致仅提示，不把两个地址同时加入批量操作名单。
 
-Web 每个页面/浏览器 tab 只允许一个未确认提交；请求发送前按 Operator 身份在 sessionStorage 保存原 operation ID 和完整非秘密请求。刷新后先确认登录身份再恢复，旧 scope 的回调不能 清除新 scope 的请求。存储失败不发送；网络/5xx 等结果不明时保留原请求，提供同 ID 手动重试， 不自动重试。收到明确结果即可发起下一次操作，不等待设备收敛；期间仍可浏览和切换设备。 “仅重试失败设备”创建新 ID，只包含上次明确拒绝的设备，并重新检查 Enabled 资格。 提交结果与 Target/Actual/convergence 分别展示，确认后的结果仅保留在当前页面，不增加 Server 后台任务、执行队列或独立批次进度。已有请求失败、轮询失败和陈旧状态均明确展示。
+Web 每个页面/浏览器 tab 只允许一个未确认提交；请求发送前按 Operator 身份在 sessionStorage 保存原 operation ID 和完整非秘密请求。刷新后先确认登录身份再恢复，旧 scope 的回调不能 清除新 scope 的请求。存储失败不发送；网络/5xx 等结果不明时保留原请求，提供同 ID 手动重试， 不自动重试。收到明确结果即可发起下一次操作，不等待设备收敛；期间仍可浏览和切换设备。 “仅重试失败设备”创建新 ID，只包含上次明确拒绝的设备，并重新检查 Enabled 资格。 提交结果与 Target/Actual/convergence 分别展示，确认后的结果可按操作编号回看。已有请求失败、轮询失败和陈旧状态均明确展示。
 
 `DeviceActor`只在ClientState入口完成一次完整Actual校验并保留typed observation， 不缓存target或convergence。`DeviceControl`读取各组件当前durable target与内部Registry返回的 current-lease observation，通过`device_control/convergence`的共享纯builder即时比较。 该模块只定义transport-neutral observation、查询模型与比较规则，不引用HTTP、Serde或Specta； `convergence`及其资源子模块保持私有，仅由`device_control`根模块显式重导出HTTP需要的 查询结果类型和枚举；HTTP不依赖内部模块路径，observation与比较函数不对外导出。 HTTP的`convergence.rs`及资源子文件拥有原DTO、字段表示和schema，纯`From`转换不查询、 校验或重新计算convergence，也不引入秘密材料。HTTP handler只处理请求、错误映射和序列化。单Device 详情保留直接读取路径；Device collection先筛选Device，再为匹配集合执行固定批量读取：Device、Gateway、 Runtime Config、Session Control和Home各一条查询，Binding以negotiation和bound public context两条查询完成，并在内存中按`device_id`组装。Registry只在一次短锁内复制已有handle， 释放锁后并发查询Actor；从未连接的Device直接视为offline，不为查询创建Actor。非空集合的数据库业务 查询固定为七条，Actor查询和内存计算仍随Device数量线性增长。离线Device、进程重启后尚未创建 Actor的Device以及周期刷新前尚未收到新Target的Device仍以数据库当前target为准。该Panel投影不是 跨组件事务快照；不增加跨组件缓存、持久化read model或通用batch abstraction。
 

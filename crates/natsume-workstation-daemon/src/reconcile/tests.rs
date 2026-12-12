@@ -871,6 +871,7 @@ pub(super) async fn ready_fixture()
 pub(crate) fn snapshot() -> ServerStateSnapshot {
     let credential_id = Uuid::now_v7().hyphenated().to_string();
     ServerStateSnapshot {
+        waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {
                 credential_id: credential_id.clone(),
@@ -2289,7 +2290,7 @@ async fn old_local_agent_contract_is_rejected_before_registration()
     .await?;
     let proxy = Device1Proxy::new(&fixture.service).await?;
     let error = proxy
-        .register_session_agent(2, &waiting_session())
+        .register_session_agent(3, &waiting_session())
         .await
         .err()
         .ok_or("old version was accepted")?;
@@ -2333,9 +2334,8 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
     );
     let context = &target.binding_target.bound.as_ref().ok_or("bound")?.context;
     for name in ["第一队名", "更新队名"] {
-        fixture
-            .snapshots
-            .accept_presentation(Some(natsume_workstation_ipc::WaitingTeam {
+        fixture.snapshots.accept_presentation(
+            Some(natsume_workstation_ipc::WaitingTeam {
                 binding_id: context.binding_id.clone(),
                 account_id: context.account_id.clone(),
                 seat_code: context.seat_code.clone(),
@@ -2344,7 +2344,9 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
                 team_name_en: String::new(),
                 school_name_zh: "大学".into(),
                 school_name_en: String::new(),
-            }))?;
+            }),
+            None,
+        )?;
         fixture.snapshots.observe(Some(&target)).await?;
         let display =
             binding::tests::fixture_snapshot(&fixture.snapshots.binding_input, waiting_session())?;

@@ -371,6 +371,8 @@ impl JournalField for TargetResult {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuditRoute {
+    WorkstationWaiting,
+    WorkstationLayout,
     Session,
     Device,
     DeviceBinding,

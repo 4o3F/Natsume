@@ -107,9 +107,10 @@ impl DeviceService {
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<(SessionAgentLease, SessionUiSnapshot)> {
         if protocol_version != natsume_workstation_ipc::SESSION_AGENT_PROTOCOL_VERSION {
-            return Err(zbus::fdo::Error::InvalidArgs(
-                "incompatible Session Agent protocol: expected version 3".into(),
-            ));
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "incompatible Session Agent protocol: expected version {}",
+                natsume_workstation_ipc::SESSION_AGENT_PROTOCOL_VERSION
+            )));
         }
         let caller = self.authenticated(&header, &session).await?;
         // A change after this snapshot must target the new registration.

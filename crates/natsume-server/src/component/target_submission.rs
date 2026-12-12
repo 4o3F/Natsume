@@ -1,4 +1,6 @@
 mod db;
+mod history;
+pub(crate) use history::{BatchAction, BatchDetail, BatchSummary};
 
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
@@ -132,6 +134,7 @@ impl TargetSubmissionComponent {
                 })?;
                 // Even zero devices or all rejected results must reserve this ID.
                 db::insert(transaction, &operation_id, &owner, &canonical, &stored)?;
+                history::record(transaction, &operation_id, &owner, request.action, &results)?;
                 Ok(TargetSubmissionOutcome::committed(
                     TargetSubmissionResult {
                         operation_id: request.operation_id,

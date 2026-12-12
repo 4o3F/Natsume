@@ -14,6 +14,15 @@ pub(crate) struct HomeComponent {
 }
 
 impl HomeComponent {
+    pub(in crate::component) fn reset_baseline(
+        tx: &mut Transaction<'_>,
+        id: &DeviceId,
+    ) -> Result<i64, PersistenceError> {
+        Ok(db::find_reset_epoch(tx, id)?
+            .and_then(|(_, epoch)| epoch)
+            .unwrap_or(0))
+    }
+
     pub(crate) const fn new(database: Database) -> Self {
         Self { database }
     }

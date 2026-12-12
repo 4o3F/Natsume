@@ -19,6 +19,10 @@ mod actor;
 pub(crate) use actor::LiveLeaseView;
 mod admission;
 mod application;
+mod environment;
+mod spares;
+
+pub(crate) use spares::SpareStatus;
 mod convergence;
 mod state;
 

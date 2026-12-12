@@ -29,7 +29,7 @@ fn migrations() -> Result<FileBasedMigrations, TestError> {
 fn database() -> Result<SqliteConnection, TestError> {
     let mut connection = SqliteConnection::establish(":memory:")?;
     connection.batch_execute("PRAGMA foreign_keys = ON;")?;
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 10);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 16);
     Ok(connection)
 }
 
@@ -47,17 +47,17 @@ fn migrations_round_trip() -> Result<(), TestError> {
         AND name NOT LIKE 'sqlite_%' AND name != '__diesel_schema_migrations'";
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
-        34
+        41
     );
-    assert_eq!(connection.revert_all_migrations(migrations()?)?.len(), 10);
+    assert_eq!(connection.revert_all_migrations(migrations()?)?.len(), 16);
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
         0
     );
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 10);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 16);
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
-        34
+        41
     );
     Ok(())
 }
@@ -237,7 +237,7 @@ fn operator_links_and_print_migrations_preserve_existing_deployment_data() -> Re
     connection.batch_execute("INSERT INTO operator_invitations VALUES ('i1', 'viewer', 'o1', x'11', 1, 2); INSERT INTO operator_password_resets VALUES ('o2', 'reset1', 'o1', x'12', 1, 2);")?;
     let baseline = snapshot_existing_tables(&mut connection)?;
     connection.run_next_migration(migrations()?)?;
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 3);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 9);
     assert_eq!(snapshot_existing_tables(&mut connection)?, baseline);
     for table in [
         "print_sources",
@@ -397,7 +397,7 @@ fn strict_tables_enforce_storage_types_and_nullability() -> Result<(), TestError
         AND name NOT LIKE 'sqlite_%' AND name != '__diesel_schema_migrations' AND strict = 1"
         )
         .get_result::<i64>(&mut connection)?,
-        34
+        41
     );
     connection.batch_execute("INSERT INTO accounts VALUES ('a1', 'team-1', 1);")?;
     rejects(
@@ -635,7 +635,7 @@ fn roster_migration_preserves_deployment_data_and_invalidates_only_old_previews(
         "SELECT count(*) FROM device_home_targets WHERE device_id = 'd1' AND reset_epoch = 10",
         "SELECT count(*) FROM runtime_config WHERE singleton = 1 AND domjudge_origin = 'https://judge.example'",
     ];
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 9);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 15);
     for statement in checks {
         assert_eq!(
             sql::<BigInt>(statement).get_result::<i64>(&mut connection)?,
@@ -720,7 +720,7 @@ fn snapshot_existing_tables(
         #[diesel(sql_type = Nullable<Text>)]
         rows: Option<String>,
     }
-    let tables = sql_query("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '__diesel_schema_migrations' AND name NOT LIKE 'print_%' AND name NOT LIKE 'photo_%' ORDER BY name").load::<Table>(connection)?;
+    let tables = sql_query("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '__diesel_schema_migrations' AND name NOT LIKE 'print_%' AND name NOT LIKE 'photo_%' AND name NOT LIKE 'workstation_%' ORDER BY name").load::<Table>(connection)?;
     let mut snapshot = Vec::new();
     for table in tables {
         let columns =

@@ -19,6 +19,7 @@ use crate::{
 
 use super::{ControlIdentity, ControlLoopError, enrollment::HandshakeOutcome};
 
+mod environment;
 mod framing;
 mod plan;
 #[cfg(test)]
@@ -201,6 +202,7 @@ async fn run_active(
     let stable_at = Instant::now() + STABLE_ACTIVE_DURATION;
     let mut stable = false;
     let mut last_sent = None::<ClientStateSnapshot>;
+    let environment = environment::sample().await;
     let (mut current, mut queued) = (None::<CurrentPlan>, None::<PendingPlan>);
     let mut observation = Some(match initial_local_task {
         Some(task) => ObservationTask {
@@ -310,7 +312,9 @@ async fn run_active(
                     observation = Some(start_observation(Arc::clone(&snapshots), retry.target.clone()));
                     continue;
                 }
-                let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, outcome.actual, SnapshotSource::Plan(&finished.context)).await else {
+                let mut snapshot=outcome.actual;
+                snapshot.environment=Some(environment.clone());
+                let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, snapshot, SnapshotSource::Plan(&finished.context)).await else {
                     break;
                 };
                 awaiting_target |= sent;
@@ -321,7 +325,7 @@ async fn run_active(
                     current = Some(start_plan(Arc::clone(&snapshots), next, next_plan, &mut retry_wakes));
                     continue;
                 }
-                let snapshot = match result {
+                let mut snapshot = match result {
                     Ok(Ok(snapshot)) => snapshot,
                     Ok(Err(error)) => {
                         snapshot_error = Some(error);
@@ -337,6 +341,7 @@ async fn run_active(
                     observation = Some(start_observation(Arc::clone(&snapshots), retry.target.clone()));
                     continue;
                 }
+                snapshot.environment=Some(environment.clone());
                 let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, snapshot, SnapshotSource::Observation(metadata.as_ref())).await else {
                     break;
                 };

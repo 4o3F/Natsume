@@ -52,13 +52,30 @@ pub(in crate::component::session) fn update_foreground_target(
     device_id: &DeviceId,
     foreground_target: &str,
 ) -> Result<usize, PersistenceError> {
-    diesel::update(
+    use crate::diesel_schema::workstation_foregrounds as revisions;
+    let changed = diesel::update(
         device_session_targets::table
             .filter(device_session_targets::device_id.eq(device_id.as_text())),
     )
     .set(device_session_targets::foreground_target.eq(foreground_target))
     .execute(transaction.connection())
-    .map_err(PersistenceError::from)
+    .map_err(PersistenceError::from)?;
+    if changed == 1 {
+        let count = diesel::insert_into(revisions::table)
+            .values((
+                revisions::device_id.eq(device_id.as_text()),
+                revisions::revision.eq(1_i64),
+            ))
+            .on_conflict(revisions::device_id)
+            .do_update()
+            .set(revisions::revision.eq(revisions::revision + 1_i64))
+            .execute(transaction.connection())
+            .map_err(PersistenceError::from)?;
+        if count != 1 {
+            return Err(PersistenceError::unexpected_row_count(1, count));
+        }
+    }
+    Ok(changed)
 }
 
 pub(in crate::component::session) fn update_terminate_epoch(

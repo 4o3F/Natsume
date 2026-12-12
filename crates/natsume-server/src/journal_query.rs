@@ -20,6 +20,7 @@ use crate::{
 
 pub(crate) mod dto;
 mod export;
+pub(crate) mod report;
 mod timeline;
 
 use self::dto::{

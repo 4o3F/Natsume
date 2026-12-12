@@ -8,7 +8,7 @@ use axum::{
     },
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch, put},
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,16 @@ use super::{
 pub(crate) fn operator_routes() -> Routes<DeviceRecordState> {
     vec![
         ("/devices", get(list_devices)),
+        ("/workstation-environments", get(super::environment::list)),
+        (
+            "/workstation-waiting",
+            get(super::waiting::read)
+                .merge(middleware::require_admin(put(super::waiting::replace))),
+        ),
+        (
+            "/devices/{device_id}/environment-baseline",
+            middleware::require_admin(put(super::environment::save)),
+        ),
         (
             "/devices/{device_id}",
             get(get_device).merge(middleware::require_admin(patch(update_device))),

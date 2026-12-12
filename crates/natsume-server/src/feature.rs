@@ -203,6 +203,7 @@ fn assemble<R>(
         Arc::clone(device_feature.device_control()),
     );
     let journal_feature = JournalFeature::load(
+        database.clone(),
         journal.reader(),
         Arc::clone(operator_feature.component()),
         device_feature.device_control().live_lease_view(),

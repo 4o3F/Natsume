@@ -54,8 +54,12 @@ pub(super) async fn reconcile(
         Some(input) => Some(parse_binding_input(input).context(InvalidSnapshotSnafu)?),
         None => None,
     };
-    let (gateway_actual, observed) =
+    let (gateway_actual, mut observed) =
         convergence::parse_actual(actual.clone()).context(InvalidSnapshotSnafu)?;
+    observed.environment = snapshot
+        .environment
+        .as_ref()
+        .and_then(crate::component::device::EnvironmentSample::parse);
 
     control
         .gateway
@@ -91,9 +95,9 @@ pub(super) async fn materialize(
         .materialize(device_id)
         .await
         .context(BindingMaterializeSnafu)?;
-    let runtime = control
+    let (runtime, waiting) = control
         .runtime
-        .materialize()
+        .workstation()
         .await
         .context(RuntimeMaterializeSnafu)?;
     let session = control
@@ -113,6 +117,16 @@ pub(super) async fn materialize(
         .context(PowerMaterializeSnafu)?;
 
     let snapshot = ServerStateSnapshot {
+        waiting: (!waiting.contest_name.is_empty()
+            || !waiting.announcement_zh.is_empty()
+            || !waiting.announcement_en.is_empty())
+        .then_some(
+            natsume_workstation_protocol::generated::WaitingAnnouncement {
+                contest_name: waiting.contest_name,
+                announcement_zh: waiting.announcement_zh,
+                announcement_en: waiting.announcement_en,
+            },
+        ),
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {
                 credential_id: gateway.intent().credential_id().as_text(),
