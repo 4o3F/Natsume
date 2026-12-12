@@ -69,6 +69,7 @@ test("seat refresh tracks all three sources and preserves sorting and filters", 
           })
         : route.fulfill({ json: responses[path] });
     }
+    if (path === "/api/v2/devices") return route.fulfill({ json: [] });
     return route.fulfill({ status: 404, json: {} });
   });
   await page.goto("/seats");
@@ -87,7 +88,8 @@ test("seat refresh tracks all three sources and preserves sorting and filters", 
   const table = page.getByRole("table");
   await expect(table.locator("tbody tr")).toHaveCount(2);
   const timerBounds = (await timer.boundingBox())!;
-  const tableBounds = (await table.boundingBox())!;
+  // The wide health columns scroll inside the table's wrapper.
+  const tableBounds = (await table.locator("xpath=..").boundingBox())!;
   expect(timerBounds.y + timerBounds.height).toBeLessThan(tableBounds.y);
   expect(
     Math.abs(
@@ -177,6 +179,8 @@ test("seat refresh tracks all three sources and preserves sorting and filters", 
   await expect(unbound).not.toBeChecked();
   await expect(page.getByRole("table")).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 900 });
+  // The toolbar grew taller; the earlier clicks left the page scrolled down.
+  await page.evaluate(() => window.scrollTo(0, 0));
   await expect(timer).toBeInViewport();
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),

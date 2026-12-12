@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { closeNavigation, openNavigation } from "./fixtures/ui";
+import { emptyApiBody } from "./fixtures/devices";
 
 const operator = {
   operator_id: "01912345-6789-7abc-8def-0123456789ab",
@@ -162,7 +163,7 @@ async function mockPreparationApi(
 
     if (pathname.startsWith("/api/v2/journal/"))
       return fulfillJson(route, 404, {});
-    return fulfillJson(route, 200, []);
+    return fulfillJson(route, 200, emptyApiBody(pathname));
   });
 }
 

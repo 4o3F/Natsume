@@ -25,6 +25,7 @@ export function ConfirmDialog({
   disabled,
   icon,
   returnFocusRef,
+  children,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -36,11 +37,14 @@ export function ConfirmDialog({
   disabled?: boolean;
   icon?: ReactNode;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Extra content between the header and the buttons. */
+  children?: ReactNode;
 }) {
   const opener = useRef<HTMLElement | null>(null);
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
         onOpenAutoFocus={() => {
           opener.current =
             returnFocusRef?.current ??
@@ -62,6 +66,7 @@ export function ConfirmDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        {children}
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogAction

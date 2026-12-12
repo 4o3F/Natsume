@@ -998,10 +998,14 @@ test("revoking a selected device removes it from the default view but retains th
   await expect(actions.getByRole("menuitem")).toHaveText([
     "Enable",
     "Unbind seat",
+    "Mark as spare",
     "Revoke…",
   ]);
   await expect(
     actions.getByRole("menuitem", { name: "Enable", exact: true }),
+  ).toBeDisabled();
+  await expect(
+    actions.getByRole("menuitem", { name: "Mark as spare", exact: true }),
   ).toBeDisabled();
   await expect(
     actions.getByRole("menuitem", { name: "Revoke…", exact: true }),

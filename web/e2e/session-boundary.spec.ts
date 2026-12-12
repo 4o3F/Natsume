@@ -4,6 +4,7 @@ import type {
   ImportPendingSummary_Serialize as ImportPendingSummary,
   ImportPreviewResponse_Serialize as ImportPreviewResponse,
 } from "../src/api/generated/types";
+import { emptyApiBody } from "./fixtures/devices";
 
 const admin = {
   operator_id: "01912345-6789-7abc-8def-0123456789ab",
@@ -110,7 +111,7 @@ async function mockPreparationSession(page: Page) {
       state.pending = null;
       return route.fulfill({ status: 204 });
     }
-    return json(route, 200, []);
+    return json(route, 200, emptyApiBody(path));
   });
   return state;
 }
@@ -168,7 +169,7 @@ test("a new login does not display the expired operator's cached rows", async ({
         { seat_id: "seat-1", seat_code: "OLD-PRIVATE-ROW" },
       ]);
     }
-    return json(route, 200, []);
+    return json(route, 200, emptyApiBody(path));
   });
   await page.clock.install();
   await page.goto("/seats");
