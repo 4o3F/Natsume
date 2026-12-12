@@ -32,6 +32,7 @@ pub mod school_logo;
 thread_local! {
     static WINDOW: RefCell<Option<SessionWindow>> = const { RefCell::new(None) };
     static CURRENT_SNAPSHOT: RefCell<Option<SessionUiSnapshot>> = const { RefCell::new(None) };
+    static SAVED_DEFAULT_LOGO: RefCell<Option<slint::Image>> = const { RefCell::new(None) };
     static VIEW_GENERATION: Cell<u64> = const { Cell::new(0) };
     static EVIDENCE: RefCell<crate::diagnostics::DiagnosticEvidence> = const { RefCell::new(crate::diagnostics::DiagnosticEvidence {
         latest: Err(crate::diagnostics::ReportReadError::Missing),
@@ -53,7 +54,7 @@ pub fn presentation_receiver() -> watch::Receiver<Option<SessionPresentation>> {
 }
 
 /// Revalidates native geometry and retries after monitor/window events settle.
-/// Healthy static pages do not redraw on the periodic Device1 refresh.
+/// Healthy static pages do not redraw on geometry checks.
 pub fn retry_presentation() {
     let _queued = slint::invoke_from_event_loop(|| {
         WINDOW.with(|window| {
@@ -303,7 +304,7 @@ fn load_author_avatar(window: &SessionWindow) {
 /// Returns a platform error when window creation, visibility, or presentation fails.
 pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     VIEW_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
-    CURRENT_SNAPSHOT.with(|current| *current.borrow_mut() = Some(snapshot.clone()));
+    let previous = CURRENT_SNAPSHOT.replace(Some(snapshot.clone()));
     PRESENTED.send_replace(None);
     let existing =
         WINDOW.with_borrow(|slot| slot.as_ref().map(slint::ComponentHandle::clone_strong));
@@ -371,11 +372,13 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
         window
     };
 
-    apply_team(&window, snapshot)?;
+    apply_team(&window, snapshot, previous.as_ref());
     window.set_offline(snapshot.offline);
     let (title, subtitle, message) = snapshot_text(snapshot);
     window.set_waiting_visible(snapshot.screen == SessionScreenKind::Waiting);
-    window.window().set_fullscreen(true);
+    if !window.window().is_fullscreen() {
+        window.window().set_fullscreen(true);
+    }
     window.set_binding_pending(snapshot.screen == SessionScreenKind::BindingPending);
     window
         .set_binding_error_text(binding_error_text(snapshot.binding_error_code.as_deref()).into());
@@ -395,19 +398,26 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     if diagnostic {
         EVIDENCE.with(|evidence| diagnostics::apply(&window, snapshot, &evidence.borrow()));
     }
-    window.show()?;
+    if !window.window().is_visible() {
+        window.show()?;
+    }
     window.window().request_redraw();
     Ok(())
+}
+
+fn same_logo(previous: &SessionUiSnapshot, snapshot: &SessionUiSnapshot) -> bool {
+    // The daemon names each image by its content digest.
+    previous.session == snapshot.session
+        && previous.team == snapshot.team
+        && previous.logo_path == snapshot.logo_path
 }
 
 fn apply_team(
     window: &SessionWindow,
     snapshot: &SessionUiSnapshot,
-) -> Result<(), slint::PlatformError> {
+    previous: Option<&SessionUiSnapshot>,
+) {
     window.set_team_visible(snapshot.team.is_some());
-    // Reset the logo before resolving a new binding; a previous school is never a fallback.
-    let logo = slint::Image::load_from_svg_data(include_bytes!("../ui/school.svg"))
-        .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
     if let Some(team) = &snapshot.team {
         let (school, school_secondary) = display_names(&team.school_name_zh, &team.school_name_en);
         let (name, name_secondary) = display_names(&team.team_name_zh, &team.team_name_en);
@@ -420,10 +430,18 @@ fn apply_team(
         window.set_team_secondary(name_secondary.into());
         window.set_assigned_seat(team.seat_code.as_str().into());
         if let Some(path) = &snapshot.logo_path {
+            let custom = SAVED_DEFAULT_LOGO.with_borrow(Option::is_some);
+            if custom && previous.is_some_and(|old| same_logo(old, snapshot)) {
+                return;
+            }
             match slint::Image::load_from_path(std::path::Path::new(path)) {
                 Ok(image) => {
+                    let default = (!custom).then(|| window.get_school_logo());
                     if school_logo::install(window, &image).is_ok() {
-                        return Ok(());
+                        if let Some(default) = default {
+                            SAVED_DEFAULT_LOGO.set(Some(default));
+                        }
+                        return;
                     }
                     tracing::warn!("School logo pixels unavailable; displaying default icon");
                 }
@@ -433,8 +451,9 @@ fn apply_team(
             }
         }
     }
-    school_logo::reset(window, logo);
-    Ok(())
+    if let Some(default) = SAVED_DEFAULT_LOGO.take() {
+        school_logo::reset(window, default);
+    }
 }
 
 fn team_font_size(name: &str) -> f32 {
@@ -484,6 +503,38 @@ mod tests {
             negotiation_id: None,
             submission_epoch: None,
         }
+    }
+
+    #[test]
+    fn logo_reuse_requires_matching_session_team_and_content() {
+        let mut previous = snapshot(SessionScreenKind::Waiting);
+        previous.team = Some(natsume_workstation_ipc::WaitingTeam {
+            binding_id: "binding".into(),
+            account_id: "team".into(),
+            organization_id: "school".into(),
+            seat_code: "B-12".into(),
+            team_name_zh: String::new(),
+            team_name_en: "Stars".into(),
+            school_name_zh: String::new(),
+            school_name_en: "University".into(),
+        });
+        previous.logo_path = Some("image.png".into());
+        let mut next = previous.clone();
+        next.offline = true;
+        next.ui_revision += 1;
+        assert!(super::same_logo(&previous, &next));
+        next.logo_path = Some("updated.png".into());
+        assert!(!super::same_logo(&previous, &next));
+        next.logo_path.clone_from(&previous.logo_path);
+        next.session.logind_session_id.push('2');
+        assert!(!super::same_logo(&previous, &next));
+        next.session.clone_from(&previous.session);
+        if let Some(team) = &mut next.team {
+            team.binding_id.push('2');
+        }
+        assert!(!super::same_logo(&previous, &next));
+        next.team = None;
+        assert!(!super::same_logo(&previous, &next));
     }
 
     #[test]

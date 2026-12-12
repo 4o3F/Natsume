@@ -175,6 +175,13 @@ impl Diagnostics {
         self.publish(true);
     }
 
+    pub(crate) fn connected(&mut self, duration_ms: u64, local_ip: Option<std::net::IpAddr>) {
+        self.report.connection.attempt_duration_ms = Some(duration_ms);
+        self.report.connection.local_ip = local_ip.map(|ip| ip.to_string());
+        self.report.failure = None;
+        self.complete(DiagnosticStage::Connecting);
+    }
+
     pub(crate) fn sample_network(&mut self, endpoint: std::net::IpAddr) {
         let mut evidence = network::sample(Path::new("/"), endpoint);
         evidence.sampled_at_boot_ms = boot_millis();
@@ -329,6 +336,28 @@ mod tests {
             diagnostics.report.last_completed_stage,
             Some(DiagnosticStage::Active)
         );
+    }
+
+    #[test]
+    fn successful_connection_publishes_one_complete_report_and_retains_failure_history() {
+        let directory = fixture();
+        let mut diagnostics = Diagnostics::new(Some(directory.path().to_owned()));
+        diagnostics.failure(
+            DiagnosticCode::TcpConnectionRefused,
+            DiagnosticStatus::Retrying,
+        );
+        let failure = read(directory.path(), DIAGNOSTIC_FAILURE_NAME);
+        diagnostics.connected(42, Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        let report = read(directory.path(), DIAGNOSTIC_REPORT_NAME);
+        assert_eq!(report.sequence, failure.sequence + 1);
+        assert_eq!(report.connection.attempt_duration_ms, Some(42));
+        assert_eq!(report.connection.local_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            report.last_completed_stage,
+            Some(DiagnosticStage::Connecting)
+        );
+        assert!(report.failure.is_none());
+        assert_eq!(read(directory.path(), DIAGNOSTIC_FAILURE_NAME), failure);
     }
 
     #[test]

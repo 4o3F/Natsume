@@ -10,7 +10,7 @@ use natsume_workstation_protocol::{CONTROL_SUBPROTOCOL, is_valid_error_code_toke
 use qrcode::{Color, EcLevel, QrCode};
 use rustix::{
     fd::{AsFd, OwnedFd},
-    fs::{FileType, Mode, OFlags, fstat, open, openat},
+    fs::{FileType, Mode, OFlags, Stat, fstat, open, openat},
     io::Errno,
 };
 use slint::{Rgb8Pixel, SharedPixelBuffer};
@@ -68,26 +68,87 @@ impl DiagnosticEvidence {
     }
 }
 
-/// Read only the fixed reports, not configuration, credentials, or live authority.
-#[must_use]
-pub fn read_evidence(boot_id: &str) -> DiagnosticEvidence {
-    let directory = (|| {
-        let owner = production_owner()?;
-        let run = trusted_directory(Path::new("/run"), 0, None)?;
-        let name = Path::new(DIAGNOSTIC_DIRECTORY)
-            .file_name()
-            .ok_or(ReportReadError::Untrusted)?;
-        let directory = openat(&run, name, directory_flags(), Mode::empty()).map_err(open_error)?;
-        check_handle(&directory, FileType::Directory, owner, Some(0o755))?;
-        Ok((directory, owner))
-    })();
-    match directory {
-        Ok((directory, owner)) => read_from_directory(&directory, owner, boot_id),
-        Err(error) => DiagnosticEvidence {
-            latest: Err(error),
-            last_failure: Err(error),
-        },
+type ReportBytes = Result<Vec<u8>, ReportReadError>;
+
+/// Reuse decoded reports only for identical bytes from freshly checked descriptors.
+pub struct DiagnosticReader {
+    boot_id: String,
+    latest: CachedReport,
+    last_failure: CachedReport,
+}
+
+struct CachedReport {
+    bytes: Option<ReportBytes>,
+    result: Result<DiagnosticReport, ReportReadError>,
+}
+
+impl CachedReport {
+    fn new() -> Self {
+        Self {
+            bytes: None,
+            result: Err(ReportReadError::Missing),
+        }
     }
+
+    fn update(&mut self, bytes: ReportBytes, boot_id: &str) -> bool {
+        if self.bytes.as_ref() == Some(&bytes) {
+            return false;
+        }
+        let result = match &bytes {
+            Ok(bytes) => decode_report(bytes, boot_id),
+            Err(error) => Err(*error),
+        };
+        let changed = self.bytes.is_none() || self.result != result;
+        self.bytes = Some(bytes);
+        self.result = result;
+        changed
+    }
+}
+
+impl DiagnosticReader {
+    #[must_use]
+    pub fn new(boot_id: String) -> Self {
+        Self {
+            boot_id,
+            latest: CachedReport::new(),
+            last_failure: CachedReport::new(),
+        }
+    }
+
+    /// Read the fixed reports and return evidence when either result changes.
+    pub fn read_if_changed(&mut self) -> Option<DiagnosticEvidence> {
+        self.update(report_directory())
+    }
+
+    fn update(
+        &mut self,
+        directory: Result<(OwnedFd, u32), ReportReadError>,
+    ) -> Option<DiagnosticEvidence> {
+        let (latest, failure) = match directory {
+            Ok((directory, owner)) => (
+                read_report(&directory, DIAGNOSTIC_REPORT_NAME, owner),
+                read_report(&directory, DIAGNOSTIC_FAILURE_NAME, owner),
+            ),
+            Err(error) => (Err(error), Err(error)),
+        };
+        let latest_changed = self.latest.update(latest, &self.boot_id);
+        let failure_changed = self.last_failure.update(failure, &self.boot_id);
+        (latest_changed || failure_changed).then(|| DiagnosticEvidence {
+            latest: self.latest.result.clone(),
+            last_failure: self.last_failure.result.clone(),
+        })
+    }
+}
+
+fn report_directory() -> Result<(OwnedFd, u32), ReportReadError> {
+    let owner = production_owner()?;
+    let run = trusted_directory(Path::new("/run"), 0, None)?;
+    let name = Path::new(DIAGNOSTIC_DIRECTORY)
+        .file_name()
+        .ok_or(ReportReadError::Untrusted)?;
+    let directory = openat(&run, name, directory_flags(), Mode::empty()).map_err(open_error)?;
+    check_handle(&directory, FileType::Directory, owner, Some(0o755))?;
+    Ok((directory, owner))
 }
 
 fn directory_flags() -> OFlags {
@@ -111,7 +172,7 @@ fn check_handle(
     kind: FileType,
     owner: u32,
     permissions: Option<u32>,
-) -> Result<(), ReportReadError> {
+) -> Result<Stat, ReportReadError> {
     let stat = fstat(handle).map_err(|_| ReportReadError::Unavailable)?;
     if FileType::from_raw_mode(stat.st_mode) != kind
         || stat.st_uid != owner
@@ -121,7 +182,7 @@ fn check_handle(
     {
         return Err(ReportReadError::Untrusted);
     }
-    Ok(())
+    Ok(stat)
 }
 
 fn trusted_directory(
@@ -150,12 +211,12 @@ fn passwd_owner(bytes: &[u8]) -> Result<u32, ReportReadError> {
         if fields.next() != Some("natsume") {
             continue;
         }
-        let fields: Vec<_> = fields.collect();
-        if fields.len() != 6 || owner.is_some() {
-            return Err(ReportReadError::Untrusted);
-        }
-        let uid = fields[1];
-        if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        let uid = fields.nth(1).ok_or(ReportReadError::Untrusted)?;
+        if fields.count() != 4
+            || owner.is_some()
+            || uid.is_empty()
+            || !uid.bytes().all(|byte| byte.is_ascii_digit())
+        {
             return Err(ReportReadError::Untrusted);
         }
         owner = Some(uid.parse().map_err(|_| ReportReadError::Untrusted)?);
@@ -163,28 +224,14 @@ fn passwd_owner(bytes: &[u8]) -> Result<u32, ReportReadError> {
     owner.ok_or(ReportReadError::Unavailable)
 }
 
-fn read_from_directory(directory: &impl AsFd, owner: u32, boot_id: &str) -> DiagnosticEvidence {
-    DiagnosticEvidence {
-        latest: read_report(directory, DIAGNOSTIC_REPORT_NAME, owner, boot_id),
-        last_failure: read_report(directory, DIAGNOSTIC_FAILURE_NAME, owner, boot_id),
-    }
-}
-
-fn read_report(
-    directory: &impl AsFd,
-    name: &str,
-    owner: u32,
-    boot_id: &str,
-) -> Result<DiagnosticReport, ReportReadError> {
+fn read_report(directory: &impl AsFd, name: &str, owner: u32) -> ReportBytes {
     let handle = openat(directory, name, file_flags(), Mode::empty()).map_err(open_error)?;
-    check_handle(&handle, FileType::RegularFile, owner, Some(0o644))?;
-    let stat = fstat(&handle).map_err(|_| ReportReadError::Unavailable)?;
+    let stat = check_handle(&handle, FileType::RegularFile, owner, Some(0o644))?;
     if usize::try_from(stat.st_size).map_or(true, |size| size > MAX_DIAGNOSTIC_REPORT_BYTES) {
         return Err(ReportReadError::TooLarge);
     }
     // The descriptor pins the inode; take also bounds reads if the file grows.
-    let bytes = bounded_read(File::from(handle), MAX_DIAGNOSTIC_REPORT_BYTES)?;
-    decode_report(&bytes, boot_id)
+    bounded_read(File::from(handle), MAX_DIAGNOSTIC_REPORT_BYTES)
 }
 
 fn bounded_read(reader: impl Read, maximum: usize) -> Result<Vec<u8>, ReportReadError> {
@@ -460,13 +507,47 @@ mod tests {
     }
 
     fn read_fixture(directory: &Path, owner: u32) -> DiagnosticEvidence {
-        match trusted_directory(directory, owner, Some(0o755)) {
-            Ok(handle) => read_from_directory(&handle, owner, BOOT),
-            Err(error) => DiagnosticEvidence {
-                latest: Err(error),
-                last_failure: Err(error),
-            },
-        }
+        DiagnosticReader::new(BOOT.into())
+            .update(trusted_directory(directory, owner, Some(0o755)).map(|handle| (handle, owner)))
+            .unwrap_or_else(|| panic!("first read must report evidence"))
+    }
+
+    #[test]
+    fn repeated_reads_recheck_permissions_and_detect_same_size_changes() {
+        let (directory, owner) = fixture();
+        let mut reader = DiagnosticReader::new(BOOT.into());
+        let mut poll = || {
+            reader.update(
+                trusted_directory(directory.path(), owner, Some(0o755))
+                    .map(|handle| (handle, owner)),
+            )
+        };
+        let mut latest = populated_report();
+        write_report(directory.path(), DIAGNOSTIC_REPORT_NAME, &latest);
+        write_report(directory.path(), DIAGNOSTIC_FAILURE_NAME, &report());
+        assert_eq!(poll().map(|e| e.latest), Some(Ok(latest.clone())));
+        assert_eq!(poll(), None);
+        latest.sequence += 1;
+        write_report(directory.path(), DIAGNOSTIC_REPORT_NAME, &latest);
+        assert_eq!(
+            poll(),
+            Some(DiagnosticEvidence {
+                latest: Ok(latest.clone()),
+                last_failure: Ok(report())
+            })
+        );
+        fs::set_permissions(
+            directory.path().join(DIAGNOSTIC_REPORT_NAME),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap_or_else(|error| panic!("permissions: {error}"));
+        assert_eq!(
+            poll().map(|e| e.latest),
+            Some(Err(ReportReadError::Untrusted))
+        );
+        write_report(directory.path(), DIAGNOSTIC_REPORT_NAME, &latest);
+        assert_eq!(poll().map(|e| e.latest), Some(Ok(latest)));
+        assert_eq!(poll(), None);
     }
 
     #[test]
@@ -550,7 +631,7 @@ mod tests {
         let handle = trusted_directory(directory.path(), owner, Some(0o755))
             .unwrap_or_else(|error| panic!("directory: {error:?}"));
         assert_eq!(
-            read_report(&handle, DIAGNOSTIC_REPORT_NAME, owner.wrapping_add(1), BOOT),
+            read_report(&handle, DIAGNOSTIC_REPORT_NAME, owner.wrapping_add(1)),
             Err(ReportReadError::Untrusted)
         );
         assert_eq!(
@@ -591,7 +672,7 @@ mod tests {
         let device = open("/dev/null", file_flags(), Mode::empty())
             .unwrap_or_else(|error| panic!("device: {error}"));
         assert_eq!(
-            check_handle(&device, FileType::RegularFile, owner, None),
+            check_handle(&device, FileType::RegularFile, owner, None).map(|_| ()),
             Err(ReportReadError::Untrusted)
         );
     }
@@ -663,7 +744,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("read: {error:?}"));
         assert_eq!(decode_report(&bytes, BOOT), Ok(original));
         assert_eq!(
-            read_from_directory(&handle, owner, BOOT).latest,
+            read_report(&handle, DIAGNOSTIC_REPORT_NAME, owner),
             Err(ReportReadError::Untrusted)
         );
         let moved = directory.path().with_extension("moved");
@@ -671,7 +752,7 @@ mod tests {
         fs::create_dir(directory.path()).unwrap_or_else(|error| panic!("replacement: {error}"));
         write_report(directory.path(), DIAGNOSTIC_REPORT_NAME, &report());
         assert_eq!(
-            read_from_directory(&handle, owner, BOOT).latest,
+            read_report(&handle, DIAGNOSTIC_REPORT_NAME, owner),
             Err(ReportReadError::Untrusted)
         );
         fs::remove_dir_all(moved).unwrap_or_else(|error| panic!("cleanup: {error}"));

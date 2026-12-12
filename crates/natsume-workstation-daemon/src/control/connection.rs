@@ -100,14 +100,14 @@ pub(crate) async fn run(
             diagnostics.sample_network(settings.endpoint.ip);
             let started = Instant::now();
             let connected = settings.connect().await;
-            diagnostics.update(|report| {
-                report.connection.attempt_duration_ms = Some(duration_millis(started.elapsed()));
-            });
+            let duration_ms = duration_millis(started.elapsed());
             let mut socket = match connected {
                 Ok(socket) => socket,
                 Err(failure) => {
-                    diagnostics
-                        .update(|report| report.connection.http_status = failure.http_status);
+                    diagnostics.update(|report| {
+                        report.connection.attempt_duration_ms = Some(duration_ms);
+                        report.connection.http_status = failure.http_status;
+                    });
                     diagnostics.failure(failure.code, DiagnosticStatus::Retrying);
                     tracing::warn!(
                         expected_subprotocol = CONTROL_SUBPROTOCOL,
@@ -116,16 +116,13 @@ pub(crate) async fn run(
                     return Ok(None);
                 }
             };
-            diagnostics.clear_failure();
-            diagnostics.complete(DiagnosticStage::Connecting);
-            diagnostics.update(|report| {
-                report.connection.local_ip = socket
-                    .get_ref()
-                    .get_ref()
-                    .local_addr()
-                    .ok()
-                    .map(|address| address.ip().to_canonical().to_string());
-            });
+            let local_ip = socket
+                .get_ref()
+                .get_ref()
+                .local_addr()
+                .ok()
+                .map(|address| address.ip().to_canonical());
+            diagnostics.connected(duration_ms, local_ip);
             match super::enrollment::handshake(
                 &mut socket,
                 &mut identity,

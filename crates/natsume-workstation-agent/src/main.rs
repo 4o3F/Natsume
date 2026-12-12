@@ -568,26 +568,29 @@ mod application {
     }
 
     async fn diagnostics_loop(boot_id: String, mut shutdown: watch::Receiver<bool>) {
-        let mut previous = None;
+        use natsume_workstation_agent::diagnostics::DiagnosticReader;
+
+        let mut reader = DiagnosticReader::new(boot_id.clone());
         let mut refresh = tokio::time::interval(Duration::from_secs(2));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = refresh.tick() => {
-                    let boot_id = boot_id.clone();
                     let read = tokio::task::spawn_blocking(move || {
-                        natsume_workstation_agent::diagnostics::read_evidence(&boot_id)
+                        let evidence = reader.read_if_changed();
+                        (reader, evidence)
                     });
                     let result = tokio::select! {
                         result = read => result,
                         _ = shutdown.changed() => return,
                     };
-                    let Ok(evidence) = result else {
+                    let Ok((next, evidence)) = result else {
+                        reader = DiagnosticReader::new(boot_id.clone());
                         tracing::warn!("Diagnostic evidence reader unavailable");
                         continue;
                     };
-                    if previous.as_ref() != Some(&evidence) {
-                        previous = Some(evidence.clone());
+                    reader = next;
+                    if let Some(evidence) = evidence {
                         ui::queue_diagnostics(evidence);
                     }
                 }
