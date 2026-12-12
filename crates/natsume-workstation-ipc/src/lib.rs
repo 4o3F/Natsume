@@ -264,6 +264,10 @@ pub const PRIVILEGED1_PATH: &str = "/org/natsume/Privileged1";
     default_path = "/org/natsume/Device1"
 )]
 pub trait Device1 {
+    /// A hint for the registered Agent to fetch an authenticated snapshot.
+    #[zbus(signal)]
+    fn session_ui_changed(&self, ui_revision: u64) -> zbus::Result<()>;
+
     #[zbus(name = "RegisterSessionAgent")]
     fn register_session_agent(
         &self,

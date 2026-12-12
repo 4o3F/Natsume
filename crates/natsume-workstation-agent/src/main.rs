@@ -25,10 +25,12 @@ mod application {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
+    use futures_util::{Stream, StreamExt as _};
     use natsume_workstation_agent::ui;
     use natsume_workstation_ipc::{
         BindingSubmission, Device1Proxy, GraphicalSession, SESSION_AGENT_SINGLETON_RELATIVE_PATH,
-        SessionAgentLease, SessionPresentation, SessionScreenKind, SessionUiSnapshot,
+        SessionAgentLease, SessionPresentation, SessionScreenKind, SessionUiChanged,
+        SessionUiSnapshot,
     };
     use rustix::fs::{FlockOperation, flock};
     use slint::winit_030::winit::platform::wayland::EventLoopBuilderExtWayland as _;
@@ -196,13 +198,20 @@ mod application {
         operation_name: &'static str,
         operation: impl std::future::Future<Output = zbus::Result<T>>,
     ) -> Result<T, ConnectionEnd> {
-        tokio::time::timeout_at(deadline, operation)
+        if Instant::now() >= deadline {
+            return Err(operation_expired(operation_name));
+        }
+        let response = tokio::time::timeout_at(deadline, operation)
             .await
             .map_err(|_| operation_expired(operation_name))?
             .map_err(|error| {
                 log_rpc_failure(operation_name, &error);
                 ConnectionEnd::Disconnected("Device1 operation failed")
-            })
+            })?;
+        if Instant::now() >= deadline {
+            return Err(operation_expired(operation_name));
+        }
+        Ok(response)
     }
 
     struct PresentationTiming {
@@ -300,19 +309,8 @@ mod application {
         {
             return Err(ConnectionEnd::Disconnected("Device1 operation failed"));
         }
-        let snapshot = lease_call(
-            deadline,
-            "GetSessionUiSnapshot",
-            proxy.get_session_ui_snapshot(&lease.lease_id, &lease.session),
-        )
-        .await?;
-        if Instant::now() >= deadline {
-            return Err(operation_expired("GetSessionUiSnapshot"));
-        }
-        if snapshot.session != lease.session
-            || snapshot.agent_lease_id != lease.lease_id
-            || snapshot.ui_revision <= frame.ui_revision
-        {
+        let snapshot = fetch_snapshot(proxy, lease, deadline).await?;
+        if snapshot.ui_revision <= frame.ui_revision {
             return Err(ConnectionEnd::Disconnected(
                 "Device1 did not return a superseding snapshot on the same lease",
             ));
@@ -350,12 +348,77 @@ mod application {
     fn offline_snapshot(
         session: &GraphicalSession,
         previous: &SessionUiSnapshot,
-    ) -> SessionUiSnapshot {
-        SessionUiSnapshot {
+    ) -> Option<SessionUiSnapshot> {
+        let offline = SessionUiSnapshot {
             team: previous.team.clone(),
             logo_path: previous.logo_path.clone(),
             ..waiting_snapshot(session)
+        };
+        (offline != *previous).then_some(offline)
+    }
+
+    async fn fetch_snapshot(
+        proxy: &Device1Proxy<'_>,
+        lease: &SessionAgentLease,
+        deadline: Instant,
+    ) -> Result<SessionUiSnapshot, ConnectionEnd> {
+        let snapshot = lease_call(
+            deadline,
+            "GetSessionUiSnapshot",
+            proxy.get_session_ui_snapshot(&lease.lease_id, &lease.session),
+        )
+        .await?;
+        if snapshot.session != lease.session || snapshot.agent_lease_id != lease.lease_id {
+            return Err(ConnectionEnd::Disconnected(
+                "Device1 returned a different Agent lease or session",
+            ));
         }
+        Ok(snapshot)
+    }
+
+    async fn next_refresh(
+        signals: &mut (impl Stream<Item = SessionUiChanged> + Unpin),
+        fallback: &mut tokio::time::Interval,
+        revision: u64,
+    ) -> Result<(), ConnectionEnd> {
+        loop {
+            tokio::select! {
+                _ = fallback.tick() => return Ok(()),
+                signal = signals.next() => {
+                    let signal = signal.ok_or(ConnectionEnd::Disconnected("Device1 notification stream closed"))?;
+                    // A single pull covers all queued hints up to the returned revision.
+                    if let Ok(args) = signal.args() && args.ui_revision > revision {
+                        tracing::info!(ui_revision = args.ui_revision, "session UI notification received");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn register(
+        proxy: &Device1Proxy<'_>,
+        session: &GraphicalSession,
+    ) -> Result<(SessionAgentLease, SessionUiSnapshot), ConnectionEnd> {
+        let (lease, initial) = proxy
+            .register_session_agent(
+                natsume_workstation_ipc::SESSION_AGENT_PROTOCOL_VERSION,
+                session,
+            )
+            .await
+            .map_err(|error| {
+                log_rpc_failure("RegisterSessionAgent", &error);
+                ConnectionEnd::Disconnected("Session Agent registration failed")
+            })?;
+        if lease.session != *session
+            || initial.session != *session
+            || initial.agent_lease_id != lease.lease_id
+        {
+            return Err(ConnectionEnd::Disconnected(
+                "Device1 returned a different graphical session",
+            ));
+        }
+        Ok((lease, initial))
     }
 
     async fn connected(
@@ -376,59 +439,62 @@ mod application {
         let proxy = Device1Proxy::new(&connection)
             .await
             .map_err(|_| ConnectionEnd::Disconnected("Device1 is unavailable"))?;
-        let (mut lease, initial) = proxy
-            .register_session_agent(
-                natsume_workstation_ipc::SESSION_AGENT_PROTOCOL_VERSION,
-                session,
-            )
+        let mut owners = proxy
+            .inner()
+            .receive_owner_changed()
             .await
-            .map_err(|error| {
-                log_rpc_failure("RegisterSessionAgent", &error);
-                ConnectionEnd::Disconnected("Session Agent registration failed")
-            })?;
-        if lease.session != *session
-            || initial.session != *session
-            || initial.agent_lease_id != lease.lease_id
-        {
-            return Err(ConnectionEnd::Disconnected(
-                "Device1 returned a different graphical session",
-            ));
-        }
+            .map_err(|_| ConnectionEnd::Disconnected("Device1 owner watch failed"))?;
+        let mut signals = proxy
+            .receive_session_ui_changed()
+            .await
+            .map_err(|_| ConnectionEnd::Disconnected("Device1 notification subscription failed"))?;
+        let (mut lease, initial) = register(&proxy, session).await?;
         let mut revision = initial.ui_revision;
         let mut timing = PresentationTiming::new(revision, Instant::now());
         let mut presentations = ui::presentation_receiver();
         let mut deadline = lease_deadline(&lease);
+        if Instant::now() >= deadline {
+            return Err(operation_expired("RegisterSessionAgent"));
+        }
         last.clone_from(&initial);
         timing.queued(revision, Instant::now());
         ui::queue(initial);
 
-        let mut refresh = tokio::time::interval(Duration::from_secs(1));
-        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut geometry = tokio::time::interval(Duration::from_secs(1));
+        geometry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut fallback = tokio::time::interval(Duration::from_secs(5));
+        fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        fallback.reset();
         let renewal = tokio::time::sleep(renew_after(&lease));
         tokio::pin!(renewal);
 
         loop {
             tokio::select! {
                 () = &mut renewal => {
-                    lease = lease_call(deadline, "RenewSessionAgentLease", proxy.renew_session_agent_lease(&lease.lease_id, session)).await?;
-                    if lease.session != *session {
-                        return Err(ConnectionEnd::Disconnected("Device1 renewed a different graphical session"));
+                    let renewed = lease_call(deadline, "RenewSessionAgentLease", proxy.renew_session_agent_lease(&lease.lease_id, session)).await?;
+                    if renewed.session != *session || renewed.lease_id != lease.lease_id {
+                        return Err(ConnectionEnd::Disconnected("Device1 renewed a different Agent lease or session"));
                     }
+                    lease = renewed;
                     deadline = lease_deadline(&lease);
+                    if Instant::now() >= deadline {
+                        return Err(operation_expired("RenewSessionAgentLease"));
+                    }
                     renewal.as_mut().reset(Instant::now() + renew_after(&lease));
                 }
-                _ = refresh.tick() => {
-                    let snapshot = lease_call(deadline, "GetSessionUiSnapshot", proxy.get_session_ui_snapshot(&lease.lease_id, session)).await?;
-                    if snapshot.session != *session || snapshot.agent_lease_id != lease.lease_id {
-                        return Err(ConnectionEnd::Disconnected("Device1 returned a different graphical session"));
-                    }
+                _ = owners.next() => return Err(ConnectionEnd::Disconnected("Device1 owner changed")),
+                _ = geometry.tick() => ui::retry_presentation(),
+                trigger = next_refresh(&mut signals, &mut fallback, revision) => {
+                    trigger?;
+                    let started = Instant::now();
+                    let snapshot = fetch_snapshot(&proxy, &lease, deadline).await?;
+                    fallback.reset();
                     if snapshot.ui_revision > revision {
                         revision = snapshot.ui_revision;
                         last.clone_from(&snapshot);
                         timing.queued(revision, Instant::now());
+                        tracing::info!(ui_revision = revision, fetch_us = started.elapsed().as_micros(), "session UI snapshot queued");
                         ui::queue(snapshot);
-                    } else {
-                        ui::retry_presentation();
                     }
                 }
                 submission = submissions.recv() => {
@@ -482,8 +548,10 @@ mod application {
             match result {
                 Err(ConnectionEnd::Disconnected(reason)) => {
                     tracing::warn!(reason, "Session Agent disconnected from Device1");
-                    last = offline_snapshot(&session, &last);
-                    ui::queue(last.clone());
+                    if let Some(offline) = offline_snapshot(&session, &last) {
+                        last = offline;
+                        ui::queue(last.clone());
+                    }
                 }
                 Err(ConnectionEnd::Shutdown) => return,
                 Ok(()) => {}
@@ -673,7 +741,9 @@ mod application {
                 school_name_zh: "大学".into(),
                 school_name_en: String::new(),
             });
-            let offline = super::offline_snapshot(&session, &previous);
+            let offline = super::offline_snapshot(&session, &previous)
+                .unwrap_or_else(|| panic!("disconnect must revoke the active lease"));
+            assert_eq!(super::offline_snapshot(&session, &offline), None);
             assert!(offline.offline);
             assert_eq!(offline.team, previous.team);
             assert_eq!(offline.logo_path, previous.logo_path);

@@ -5,7 +5,7 @@ use natsume_workstation_ipc::{
     Privileged1Proxy, SessionAgentLease, SessionPresentation, SessionUiSnapshot,
 };
 use uuid::Uuid;
-use zbus::message::Header;
+use zbus::{message::Header, object_server::SignalEmitter};
 
 use super::{
     BindingInputProvider, Registration, SnapshotError, caller, service_error, unix_time_ms,
@@ -21,12 +21,20 @@ impl DeviceService {
         connection: &zbus::Connection,
         provider: Arc<BindingInputProvider>,
     ) -> Result<(), SnapshotError> {
+        let mut revisions = provider
+            .state
+            .lock()
+            .map_err(|_| SnapshotError::Artifact)?
+            .ui_revision
+            .subscribe();
+        let emitter = SignalEmitter::new(connection, DEVICE1_PATH)
+            .map_err(|_| SnapshotError::LocalControl)?;
         connection
             .object_server()
             .at(
                 DEVICE1_PATH,
                 Self {
-                    provider,
+                    provider: Arc::clone(&provider),
                     privileged_connection: connection.clone(),
                 },
             )
@@ -36,6 +44,31 @@ impl DeviceService {
             .request_name(DEVICE1_SERVICE)
             .await
             .map_err(|_| SnapshotError::LocalControl)?;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = emitter.connection().closed() => break,
+                    changed = revisions.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                }
+                let revision = *revisions.borrow_and_update();
+                let destination = provider.registered.lock().ok().and_then(|registered| {
+                    registered
+                        .as_ref()
+                        .filter(|r| r.lease.expires_at_unix_ms > unix_time_ms())
+                        .and_then(|r| {
+                            zbus::names::UniqueName::try_from(r.caller.sender.clone()).ok()
+                        })
+                });
+                if let Some(destination) = destination {
+                    let target = emitter.clone().set_destination(destination.into());
+                    if Self::session_ui_changed(&target, revision).await.is_err() {
+                        tracing::warn!(ui_revision = revision, "session UI notification failed");
+                    }
+                }
+            }
+        });
         Ok(())
     }
 
@@ -63,6 +96,9 @@ impl DeviceService {
 
 #[zbus::interface(name = "org.natsume.Device1")]
 impl DeviceService {
+    #[zbus(signal)]
+    async fn session_ui_changed(emitter: &SignalEmitter<'_>, ui_revision: u64) -> zbus::Result<()>;
+
     #[zbus(name = "RegisterSessionAgent")]
     async fn register_session_agent(
         &self,
@@ -76,6 +112,12 @@ impl DeviceService {
             ));
         }
         let caller = self.authenticated(&header, &session).await?;
+        // A change after this snapshot must target the new registration.
+        let mut registered = self
+            .provider
+            .registered
+            .lock()
+            .map_err(|_| service_error("Session Agent state is unavailable"))?;
         let mut snapshot = self
             .provider
             .ui_snapshot(session.clone())
@@ -85,11 +127,6 @@ impl DeviceService {
             session,
             expires_at_unix_ms: unix_time_ms().saturating_add(15_000),
         };
-        let mut registered = self
-            .provider
-            .registered
-            .lock()
-            .map_err(|_| service_error("Session Agent state is unavailable"))?;
         snapshot.agent_lease_id.clone_from(&lease.lease_id);
         *registered = Some(Registration {
             lease: lease.clone(),

@@ -4274,6 +4274,7 @@ dependencies = [
 name = "natsume-workstation-agent"
 version = "2.13.1"
 dependencies = [
+ "futures-util",
  "image",
  "natsume-workstation-ipc",
  "natsume-workstation-protocol",

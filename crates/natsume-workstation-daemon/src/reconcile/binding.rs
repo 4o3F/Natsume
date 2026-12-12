@@ -14,7 +14,7 @@ use natsume_workstation_protocol::generated::{
 };
 use natsume_workstation_protocol::is_valid_domjudge_username;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 mod caller;
 mod service;
@@ -186,7 +186,7 @@ struct BindingInputState {
     plan_context: Option<PlanContext>,
     eligible: bool,
     current_intent: Option<ValidatedBindingIntent>,
-    ui_revision: u64,
+    ui_revision: watch::Sender<u64>,
     team: Option<natsume_workstation_ipc::WaitingTeam>,
     logo_path: Option<String>,
     offline: bool,
@@ -194,7 +194,9 @@ struct BindingInputState {
 
 impl BindingInputState {
     fn advance_ui_revision(&mut self) {
-        self.ui_revision = self.ui_revision.saturating_add(1);
+        let ui_revision = (*self.ui_revision.borrow()).saturating_add(1);
+        self.ui_revision.send_replace(ui_revision);
+        tracing::info!(ui_revision, "session UI revision advanced");
     }
 }
 
@@ -207,7 +209,7 @@ impl BindingInputProvider {
                 plan_context: None,
                 eligible: false,
                 current_intent: None,
-                ui_revision: 1,
+                ui_revision: watch::Sender::new(1),
                 team: None,
                 logo_path: None,
                 offline: true,
@@ -509,7 +511,7 @@ impl BindingInputProvider {
             return Ok(SessionUiSnapshot {
                 agent_lease_id: String::new(),
                 session,
-                ui_revision: state.ui_revision,
+                ui_revision: *state.ui_revision.borrow(),
                 screen: SessionScreenKind::Waiting,
                 team: state.team.clone(),
                 logo_path: state.logo_path.clone(),
@@ -531,7 +533,7 @@ impl BindingInputProvider {
         Ok(SessionUiSnapshot {
             agent_lease_id: String::new(),
             session,
-            ui_revision: state.ui_revision,
+            ui_revision: *state.ui_revision.borrow(),
             team: state.team.clone(),
             logo_path: state.logo_path.clone(),
             offline: state.offline,
@@ -809,7 +811,7 @@ pub(super) mod tests {
                 plan_context: None,
                 eligible: false,
                 current_intent: None,
-                ui_revision: 1,
+                ui_revision: watch::Sender::new(1),
                 team: None,
                 logo_path: None,
                 offline: true,
@@ -1166,6 +1168,71 @@ pub(super) mod tests {
         assert_eq!(
             read_input_artifact(&provider.input_path).map(|input| input.submission_epoch),
             Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_changes_send_only_the_latest_revision_to_the_registered_agent() {
+        use futures_util::StreamExt as _;
+        use natsume_workstation_ipc::Device1Proxy;
+        use tokio::time::{Duration, timeout};
+
+        let directory = tempdir();
+        let (_bus, address) = super::super::tests::private_bus(&directory)
+            .await
+            .unwrap_or_else(|error| panic!("private bus: {error}"));
+        let server = zbus::connection::Builder::address(address.as_str())
+            .build()
+            .await
+            .unwrap_or_else(|error| panic!("server: {error}"));
+        let client = zbus::connection::Builder::address(address.as_str())
+            .build()
+            .await
+            .unwrap_or_else(|error| panic!("client: {error}"));
+        let provider = Arc::new(input_provider(&directory));
+        DeviceService::start(&server, Arc::clone(&provider))
+            .await
+            .unwrap_or_else(|error| panic!("Device1: {error}"));
+        let proxy = Device1Proxy::new(&client)
+            .await
+            .unwrap_or_else(|error| panic!("proxy: {error}"));
+        let mut changes = proxy
+            .receive_session_ui_changed()
+            .await
+            .unwrap_or_else(|error| panic!("subscription: {error}"));
+        let owner = client
+            .unique_name()
+            .unwrap_or_else(|| panic!("client unique name"));
+        let session = GraphicalSession {
+            logind_session_id: "w1".into(),
+            boot_id: Uuid::now_v7().to_string(),
+        };
+        confirm_fixture_frame(&provider, owner.as_str(), session.clone());
+        // No yield between changes: the publisher should see only the newest revision.
+        for offline in [false, false, true] {
+            provider
+                .set_display(None, None, offline, false)
+                .unwrap_or_else(|error| panic!("display: {error}"));
+        }
+        let Ok(Some(signal)) = timeout(Duration::from_secs(2), changes.next()).await else {
+            panic!("missing UI change signal");
+        };
+        let header = signal.message().header();
+        assert_eq!(
+            header.destination().map(zbus::names::BusName::as_str),
+            Some(owner.as_str())
+        );
+        let revision = signal
+            .args()
+            .unwrap_or_else(|error| panic!("revision: {error}"))
+            .ui_revision;
+        assert_eq!(revision, 3);
+        assert_eq!(
+            revision,
+            provider
+                .ui_snapshot(session)
+                .unwrap_or_else(|error| panic!("snapshot: {error}"))
+                .ui_revision
         );
     }
 
