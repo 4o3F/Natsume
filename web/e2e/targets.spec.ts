@@ -130,8 +130,8 @@ for (const [name, label, action] of [
     await expect(dialog).toHaveAccessibleName(
       `${name} on all enabled devices?`,
     );
-    await expect(dialog).toContainText("Estimated scope: 3 devices");
-    await expect(dialog).toContainText("1 offline devices");
+    await expect(dialog.getByText("3 devices", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("1 device", { exact: true })).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     expect(api.writes).toHaveLength(0);
     await confirmAll(page, name);
@@ -224,9 +224,9 @@ test("the Server determines the enabled device set after the preview", async ({
   await fleetActions(page)
     .getByRole("button", { name: "Reset home", exact: true })
     .click();
-  await expect(page.getByRole("alertdialog")).toContainText(
-    "Estimated scope: 2 devices",
-  );
+  await expect(
+    page.getByRole("alertdialog").getByText("2 devices", { exact: true }),
+  ).toBeVisible();
   fleet[2].state = "enabled";
   await page
     .getByRole("alertdialog")
