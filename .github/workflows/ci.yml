@@ -147,7 +147,7 @@ jobs:
       - name: Unit tests
         run: pnpm --dir web test
       - name: GNOME system status tests
-        run: node --test packaging/client/tests/system-status/system_status.test.mjs
+        run: pnpm --dir web exec node --test ../packaging/client/tests/system-status/system_status.test.mjs
       - name: Install pinned Chromium
         run: pnpm --dir web exec playwright install --with-deps chromium
       - name: Playwright smoke
