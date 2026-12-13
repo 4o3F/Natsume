@@ -1,0 +1,8 @@
+{
+  "uuid": "system-status@natsume",
+  "name": "Natsume System Status",
+  "description": "Shows contest workstation incident status in the top bar.",
+  "shell-version": ["46"],
+  "session-modes": ["user"],
+  "version": 1
+}

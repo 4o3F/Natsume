@@ -1,0 +1,14 @@
+.natsume-ss-box { spacing: 6px; }
+.natsume-ss-dot { width: 8px; height: 8px; border-radius: 4px; background-color: #8d8d8d; }
+.natsume-ss-text { font-weight: bold; }
+.natsume-ss-content { spacing: 8px; padding: 4px; }
+.natsume-ss-notice { font-weight: bold; }
+.natsume-ss-empty { font-style: italic; }
+.natsume-ss-heading { font-weight: bold; padding-top: 4px; }
+.natsume-ss-incident { spacing: 4px; padding: 8px; border: 1px solid rgba(128, 128, 128, 0.5); border-radius: 6px; }
+.natsume-ss-title { font-weight: bold; }
+.natsume-ss-status { font-weight: bold; }
+.natsume-ss-status-row { spacing: 6px; }
+.natsume-ss-time { font-size: 0.9em; }
+.natsume-ss-update-head { padding-top: 4px; }
+.natsume-ss-update-body { font-size: 0.95em; }

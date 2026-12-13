@@ -6,6 +6,8 @@
 
 - 当前部署基线是 Ubuntu 24.04 amd64、systemd 253+、官方 GDM、GNOME Shell 和 GNOME Kiosk，使用原生 Wayland；运行库以 Deb 的 `Depends` 为准。
 - GDM 必须能管理两个独立原生会话：waiting 使用 `gnome-kiosk-script-wayland`，比赛桌面使用 `ubuntu-wayland`。每个会话具有自身的 compositor、用户总线和 Wayland socket。
+- Client Deb 提供 GNOME Shell 46 扩展 `/usr/share/gnome-shell/extensions/system-status@natsume/`。镜像项目在 Ubuntu 会话模式的 `enabledExtensions` 列表加入 `system-status@natsume`，保留已有扩展。扩展只在 `teams` 的正常比赛桌面显示。使用锁定的扩展名单时，安装 Deb 后还须更新名单并重新进入比赛会话。
+- 比赛桌面通过系统总线的 `org.natsume.SystemStatus1.GetStatus` 读取公开事件通报。保留包内的 `org.natsume.Device1.conf` 策略，确保 `teams` 能读取通报，Agent 注册和控制方法仍受限。
 - 官方 Kiosk Script 用户服务是 Session Agent 的唯一启动和重启所有者。Client 已提供对应 drop-in；不能另起第二个 Agent、keeper 或全局自启动入口。
 - 必须具有可用的显示输出、键盘和指针，保留中文字体与 US 英文键盘。普通前台切换保留比赛会话和应用；不能用锁屏、注销或重启桌面代替切换。
 - 禁止受管用户自动锁屏、挂起及绕过受控前台切换。GDM 必须先于 session scope 完成关闭，避免 worker 与 VT 退出互相等待；不能让自动 getty 抢占图形会话使用的 VT。
