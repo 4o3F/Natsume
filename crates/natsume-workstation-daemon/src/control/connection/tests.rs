@@ -20,7 +20,7 @@ use natsume_workstation_protocol::generated::{
     client_active_envelope, server_active_envelope,
 };
 use prost::Message as _;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::RootCertStore;
 use tokio::{
     net::TcpStream,
     task::JoinHandle,
@@ -166,12 +166,7 @@ async fn tls_connect_fixture(
     if trusted {
         roots.add(certificate.cert.der().clone())?;
     }
-    let client = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = ConnectionSettings::client_tls(roots)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let settings = ConnectionSettings {
@@ -206,6 +201,49 @@ async fn real_tls_certificate_rejection_is_classified_without_relaxing_trust()
     ));
     assert!(peer.await?.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn control_socket_uses_hybrid_tls_and_sends_small_frames_immediately() {
+    use natsume_workstation_protocol::CONTROL_SUBPROTOCOL;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let (settings, listener, acceptor) = tls_connect_fixture(true)
+        .await
+        .unwrap_or_else(|error| panic!("TLS fixture: {error}"));
+    let peer = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await?;
+        let tls = acceptor.accept(tcp).await?;
+        tokio_tungstenite::accept_hdr_async(tls, |_: &Request, mut response: Response| {
+            response.headers_mut().insert(
+                "sec-websocket-protocol",
+                tokio_tungstenite::tungstenite::http::HeaderValue::from_static(CONTROL_SUBPROTOCOL),
+            );
+            Ok(response)
+        })
+        .await
+        .map_err(io::Error::other)
+    });
+    let socket = settings
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("control connect: {error:?}"));
+    let MaybeTlsStream::Rustls(tls) = socket.get_ref() else {
+        panic!("control requires TLS");
+    };
+    let (tcp, connection) = tls.get_ref();
+    assert!(matches!(tcp.nodelay(), Ok(true)));
+    assert_eq!(
+        connection.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        connection
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert!(matches!(peer.await, Ok(Ok(_))));
 }
 
 #[tokio::test]
@@ -345,12 +383,7 @@ async fn connect_keeps_one_deadline_for_a_silent_tls_peer() -> Result<(), Box<dy
 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let tls = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(RootCertStore::empty())
-    .with_no_client_auth();
+    let tls = ConnectionSettings::client_tls(RootCertStore::empty())?;
     let settings = ConnectionSettings {
         endpoint: CanonicalEndpoint {
             ip: address.ip(),

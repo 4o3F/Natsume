@@ -107,6 +107,15 @@ impl ConnectionSettings {
         roots
             .add(trust_root)
             .map_err(|_| ControlLoopError::TrustRootConfiguration)?;
+        let tls = Self::client_tls(roots)?;
+        Ok(Self {
+            endpoint,
+            tls: Arc::new(tls),
+            trust_fingerprint,
+        })
+    }
+
+    pub(super) fn client_tls(roots: RootCertStore) -> Result<ClientConfig, ControlLoopError> {
         let mut tls = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -115,11 +124,7 @@ impl ConnectionSettings {
         .with_root_certificates(roots)
         .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Self {
-            endpoint,
-            tls: Arc::new(tls),
-            trust_fingerprint,
-        })
+        Ok(tls)
     }
 
     pub(super) fn origin(&self) -> String {
@@ -158,7 +163,8 @@ impl ConnectionSettings {
             connect_async_tls_with_config(
                 request,
                 Some(config),
-                false,
+                // Send each control handshake message immediately (TCP_NODELAY).
+                true,
                 Some(Connector::Rustls(Arc::clone(&self.tls))),
             ),
         )
