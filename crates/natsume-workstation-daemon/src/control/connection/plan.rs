@@ -115,15 +115,7 @@ pub(super) fn queue_latest_plan(
     );
     let presentation = crate::reconcile::snapshot_presentation(&target);
     let mut target = target;
-    let announcement =
-        target
-            .waiting
-            .take()
-            .map(|text| natsume_workstation_ipc::WaitingAnnouncement {
-                contest_name: text.contest_name,
-                announcement_zh: text.announcement_zh,
-                announcement_en: text.announcement_en,
-            });
+    let announcement = target.waiting.take();
     let target = Arc::new(validate_server_snapshot(target)?);
     snapshots.accept_presentation(presentation, announcement)?;
     let redundant = target_is_redundant(

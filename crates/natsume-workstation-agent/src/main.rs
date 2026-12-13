@@ -338,6 +338,7 @@ mod application {
             screen: SessionScreenKind::Waiting,
             team: None,
             announcement: None,
+            rotation: natsume_workstation_ipc::WaitingRotation::default(),
             logo_path: None,
             offline: true,
             binding_error_code: None,
@@ -352,6 +353,7 @@ mod application {
     ) -> Option<SessionUiSnapshot> {
         let offline = SessionUiSnapshot {
             team: previous.team.clone(),
+            rotation: previous.rotation.clone(),
             logo_path: previous.logo_path.clone(),
             ..waiting_snapshot(session)
         };

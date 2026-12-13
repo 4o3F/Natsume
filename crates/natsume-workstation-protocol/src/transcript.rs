@@ -142,6 +142,52 @@ fn transcript(
     .concat())
 }
 
+/// A Waiting preview is selected entirely by the current device binding on the Server.
+pub struct WaitingPreview<'a> {
+    pub session: &'a [u8; 16],
+    pub device: &'a str,
+    pub binding: &'a str,
+    pub account: &'a str,
+    pub digest: &'a str,
+}
+
+impl WaitingPreview<'_> {
+    fn message(&self) -> Vec<u8> {
+        let mut bytes = b"NATSUME-WAITING-PREVIEW-V1\0GET /api/v2/photo/waiting-preview\0".to_vec();
+        bytes.extend_from_slice(self.session);
+        for field in [self.device, self.binding, self.account, self.digest] {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        bytes
+    }
+
+    #[must_use]
+    pub fn signature_len() -> usize {
+        ML_DSA_65_SIGNING.signature_len()
+    }
+
+    /// Signs a preview request with the enrolled device key.
+    ///
+    /// # Errors
+    /// Returns an error if ML-DSA-65 signing fails.
+    pub fn sign(&self, key: &ControlSigningKey) -> Result<Vec<u8>, ControlProofError> {
+        let mut signature = vec![0; Self::signature_len()];
+        key.0
+            .sign(&self.message(), &mut signature)
+            .context(SigningSnafu)?;
+        Ok(signature)
+    }
+
+    #[must_use]
+    pub fn verifies(&self, public_key: &[u8], signature: &[u8]) -> bool {
+        signature.len() == Self::signature_len()
+            && UnparsedPublicKey::new(&ML_DSA_65, public_key)
+                .verify(&self.message(), signature)
+                .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +195,51 @@ mod tests {
         EnrollmentAttempt, EnrollmentEvidenceQuality, ResumeSession, client_proof::Purpose,
     };
     use sha2::{Digest as _, Sha256};
+
+    #[test]
+    fn preview_signature_is_scoped_to_the_current_lease_and_selected_photo()
+    -> Result<(), ControlProofError> {
+        let key = ControlSigningKey::from_seed(&[17; 32])?;
+        let request = WaitingPreview {
+            session: &[5; 16],
+            device: "workstation",
+            binding: "binding",
+            account: "team",
+            digest: "digest",
+        };
+        let signature = request.sign(&key)?;
+        let public = key.public_key();
+        assert!(request.verifies(public, &signature));
+        assert!(!request.verifies(
+            ControlSigningKey::from_seed(&[12; 32])?.public_key(),
+            &signature
+        ));
+        for changed in [
+            WaitingPreview {
+                session: &[6; 16],
+                ..request
+            },
+            WaitingPreview {
+                device: "other",
+                ..request
+            },
+            WaitingPreview {
+                binding: "new",
+                ..request
+            },
+            WaitingPreview {
+                account: "other",
+                ..request
+            },
+            WaitingPreview {
+                digest: "replacement",
+                ..request
+            },
+        ] {
+            assert!(!changed.verifies(public, &signature));
+        }
+        Ok(())
+    }
 
     fn fixture(public_key: &[u8]) -> (ServerChallenge, ClientProof) {
         let challenge = ServerChallenge {

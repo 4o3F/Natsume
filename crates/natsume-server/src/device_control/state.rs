@@ -95,9 +95,14 @@ pub(super) async fn materialize(
         .materialize(device_id)
         .await
         .context(BindingMaterializeSnafu)?;
-    let (runtime, waiting) = control
+    let (runtime, waiting, announcement_epoch_ms, photo_digest) = control
         .runtime
-        .workstation()
+        .workstation(
+            binding
+                .target()
+                .bound()
+                .map(|bound| bound.context().account_id().to_string()),
+        )
         .await
         .context(RuntimeMaterializeSnafu)?;
     let session = control
@@ -117,7 +122,8 @@ pub(super) async fn materialize(
         .context(PowerMaterializeSnafu)?;
 
     let snapshot = ServerStateSnapshot {
-        waiting: (!waiting.contest_name.is_empty()
+        waiting: (waiting.photo_rotation_enabled
+            || !waiting.contest_name.is_empty()
             || !waiting.announcement_zh.is_empty()
             || !waiting.announcement_en.is_empty())
         .then_some(
@@ -125,6 +131,10 @@ pub(super) async fn materialize(
                 contest_name: waiting.contest_name,
                 announcement_zh: waiting.announcement_zh,
                 announcement_en: waiting.announcement_en,
+                photo_rotation_enabled: waiting.photo_rotation_enabled,
+                announcement_epoch_ms,
+                photo_digest: photo_digest.unwrap_or_default(),
+                ..Default::default()
             },
         ),
         intent: Some(ServerIntentState {

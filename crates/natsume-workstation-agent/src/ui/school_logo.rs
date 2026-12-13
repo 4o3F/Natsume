@@ -61,7 +61,7 @@ fn target_size(source: &RgbaImage, requested: i32) -> (u32, u32) {
     (scaled(source.width()), scaled(source.height()))
 }
 
-fn resample(source: &RgbaImage, size: (u32, u32)) -> RgbaImage {
+pub(super) fn resample(source: &RgbaImage, size: (u32, u32)) -> RgbaImage {
     if size == source.dimensions() {
         return source.clone();
     }

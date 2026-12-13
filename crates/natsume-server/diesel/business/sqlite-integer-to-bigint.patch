@@ -144,3 +144,6 @@
 @@ -413 +413 @@ diesel::table! {
 -        revision -> Integer,
 +        revision -> BigInt,
+@@ -418 +418 @@
+-        announcement_epoch_ms -> Integer,
++        announcement_epoch_ms -> BigInt,

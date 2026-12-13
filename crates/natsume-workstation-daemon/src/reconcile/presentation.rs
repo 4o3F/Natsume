@@ -9,8 +9,10 @@ use std::{
 };
 
 use image::{ImageFormat, ImageReader};
-use natsume_workstation_ipc::{WaitingAnnouncement, WaitingTeam};
+use natsume_workstation_ipc::{WaitingAnnouncement, WaitingRotation, WaitingTeam};
+use natsume_workstation_protocol::generated::WaitingAnnouncement as WireWaiting;
 use natsume_workstation_protocol::generated::{BoundTarget, ServerStateSnapshot};
+use photo::{CachedPhoto, PhotoTarget};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
@@ -19,6 +21,8 @@ use crate::{
     atomic_write::{WritePolicy, atomic_write},
     canonical_uuid_v7,
 };
+
+mod photo;
 
 use super::{SnapshotError, binding::BindingInputProvider};
 
@@ -125,11 +129,18 @@ struct Cache {
     team: Option<WaitingTeam>,
     logo_digest: Option<String>,
     etag: Option<String>,
+    #[serde(default)]
+    rotation_enabled: bool,
+    #[serde(default)]
+    photo: Option<CachedPhoto>,
 }
 
 struct State {
     cache: Cache,
     announcement: Option<WaitingAnnouncement>,
+    photo_target: Option<PhotoTarget>,
+    clock_offset_ms: i64,
+    announcement_epoch_ms: i64,
     offline: bool,
     generation: u64,
 }
@@ -167,8 +178,13 @@ impl Presentation {
                     team: None,
                     logo_digest: None,
                     etag: None,
+                    rotation_enabled: false,
+                    photo: None,
                 },
                 announcement: None,
+                photo_target: None,
+                clock_offset_ms: 0,
+                announcement_epoch_ms: 0,
                 offline: true,
                 generation: 0,
             }),
@@ -201,12 +217,18 @@ impl Presentation {
             team: None,
             logo_digest: None,
             etag: None,
+            rotation_enabled: false,
+            photo: None,
         });
         // A corrupt/missing image is not a corrupt team profile. Never trust a cached path.
         if !self.valid_image(&state.cache) {
             state.cache.logo_digest = None;
             state.cache.etag = None;
         }
+        if !self.valid_photo(&state.cache) {
+            state.cache.photo = None;
+        }
+        state.photo_target = None;
         state.announcement = None;
         state.offline = true;
         self.advance(&mut state)?;
@@ -222,13 +244,42 @@ impl Presentation {
     pub(super) fn accept_display(
         &self,
         team: Option<WaitingTeam>,
-        announcement: Option<WaitingAnnouncement>,
+        waiting: Option<WireWaiting>,
     ) -> Result<(), SnapshotError> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| SnapshotError::PresentationCache)?;
-        let changed = state.cache.team != team;
+        let waiting = waiting.unwrap_or_default();
+        let enabled = waiting.photo_rotation_enabled && team.is_some();
+        let target = team
+            .as_ref()
+            .and_then(|team| PhotoTarget::from_wire(&waiting, team));
+        let epoch = waiting.announcement_epoch_ms;
+        let sample = waiting
+            .server_time_ms
+            .saturating_sub(WaitingRotation::default().now_ms());
+        // Ignore normal network jitter to avoid invalidating a confirmed frame on every refresh.
+        let adjust = waiting.server_time_ms > 0
+            && (state.offline || sample.abs_diff(state.clock_offset_ms) > 30);
+        let announcement = (!waiting.contest_name.is_empty()
+            || !waiting.announcement_zh.is_empty()
+            || !waiting.announcement_en.is_empty())
+        .then_some(WaitingAnnouncement {
+            contest_name: waiting.contest_name,
+            announcement_zh: waiting.announcement_zh,
+            announcement_en: waiting.announcement_en,
+        });
+        let changed = state.cache.team != team
+            || state.cache.rotation_enabled != enabled
+            || state.photo_target != target
+            || (target.is_none() && state.cache.photo.is_some());
+        let notice_changed =
+            state.announcement != announcement || state.announcement_epoch_ms != epoch || adjust;
+        if adjust {
+            state.clock_offset_ms = sample;
+        }
+        state.announcement_epoch_ms = epoch;
         if changed || state.offline {
             let same_binding_school =
                 state
@@ -243,6 +294,10 @@ impl Presentation {
                     });
             let mut next = state.cache.clone();
             next.team = team;
+            next.rotation_enabled = enabled;
+            if !same_binding_school || target.is_none() {
+                next.photo = None;
+            }
             if !same_binding_school {
                 next.logo_digest = None;
                 next.etag = None;
@@ -250,11 +305,12 @@ impl Presentation {
             // In particular, persist an explicit unbound record before publishing it.
             self.persist(&next)?;
             state.cache = next;
+            state.photo_target = target;
             state.announcement = announcement;
             state.offline = false;
             self.advance(&mut state)?;
             self.clean_images(&state.cache);
-        } else if state.announcement != announcement {
+        } else if notice_changed {
             state.announcement = announcement;
             self.publish_display(&state, false)?;
         }
@@ -268,6 +324,7 @@ impl Presentation {
             .map_err(|_| SnapshotError::PresentationCache)?;
         if !state.offline {
             state.announcement = None;
+            state.photo_target = None;
             state.offline = true;
             self.advance(&mut state)?;
         }
@@ -282,6 +339,14 @@ impl Presentation {
             state.offline,
             repaired,
             state.announcement.clone(),
+            WaitingRotation {
+                enabled: state.cache.rotation_enabled,
+                photo_path: self
+                    .photo_path(&state.cache)
+                    .map(|p| p.to_string_lossy().into_owned()),
+                clock_offset_ms: state.clock_offset_ms,
+                announcement_epoch_ms: state.announcement_epoch_ms,
+            },
         )
     }
 
@@ -323,6 +388,7 @@ impl Presentation {
     }
 
     fn clean_images(&self, cache: &Cache) {
+        self.clean_photos(cache);
         let selected = self.image_path(cache);
         if let Ok(entries) = fs::read_dir(&self.images) {
             for entry in entries.flatten() {
@@ -926,7 +992,7 @@ mod tests {
 
     fn restore(directory: &tempfile::TempDir, scope: &str) -> Arc<Presentation> {
         let images = directory.path().join("logos");
-        checked(fs::create_dir_all(&images));
+        checked(fs::create_dir_all(images.join("photos")));
         let provider = Arc::new(super::super::binding::tests::input_provider(directory));
         let presentation = Arc::new(Presentation::new(
             directory.path().join("waiting.json"),
@@ -950,6 +1016,148 @@ mod tests {
         checked(presentation.finish(&request, Some((png(), Some("\"etag\"".into())))));
     }
 
+    fn rotating(digest: u8) -> WireWaiting {
+        WireWaiting {
+            photo_rotation_enabled: true,
+            photo_digest: hex::encode([digest; 32]),
+            announcement_epoch_ms: 12345,
+            server_time_ms: WaitingRotation::default().now_ms() + 300_000,
+            ..Default::default()
+        }
+    }
+
+    fn rotation(presentation: &Presentation) -> WaitingRotation {
+        checked(super::super::binding::tests::fixture_snapshot(
+            &presentation.provider,
+            natsume_workstation_ipc::GraphicalSession {
+                logind_session_id: "w1".into(),
+                boot_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            },
+        ))
+        .rotation
+    }
+
+    #[tokio::test]
+    async fn preview_download_uses_the_bound_team_and_only_sends_proof_in_header() {
+        let (_directory, presentation) = fixture();
+        let (origin, mut requests) = logo_server().await;
+        checked(presentation.accept_display(Some(team()), Some(rotating(4))));
+        let task = tokio::spawn({
+            let display = presentation.clone();
+            async move {
+                display
+                    .run_photos(
+                        &reqwest::Client::new(),
+                        &origin,
+                        |binding, account, digest| {
+                            assert_eq!(binding, team().binding_id);
+                            assert_eq!(account, team().account_id);
+                            assert_eq!(digest, hex::encode([4; 32]));
+                            Ok("Natsume-Device test:proof".into())
+                        },
+                    )
+                    .await;
+            }
+        });
+        let request = checked(tokio::time::timeout(Duration::from_secs(10), requests.recv()).await)
+            .unwrap_or_else(|| panic!("missing preview request"));
+        assert!(
+            request
+                .path
+                .starts_with("GET /api/v2/photo/waiting-preview HTTP/1.1\r\n")
+        );
+        assert!(
+            request
+                .path
+                .to_ascii_lowercase()
+                .contains("authorization: natsume-device test:proof\r\n")
+        );
+        request.respond(Some(&png())).await;
+        checked(
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while rotation(&presentation).photo_path.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await,
+        );
+        assert!(presentation.pending_photo().is_none());
+        task.abort();
+    }
+
+    #[test]
+    fn photo_survives_disconnect_but_not_withdrawal_or_rebinding() {
+        let (directory, presentation) = fixture();
+        checked(presentation.accept_display(Some(team()), Some(rotating(1))));
+        let initial = rotation(&presentation);
+        assert!(initial.enabled && initial.photo_path.is_none());
+        assert!(initial.clock_offset_ms.abs_diff(300_000) < 1000);
+        assert_eq!(initial.announcement_epoch_ms, 12345);
+        let (generation, target) = presentation
+            .pending_photo()
+            .unwrap_or_else(|| panic!("missing request"));
+        checked(presentation.install_photo(generation, &target, &png()));
+        let path = rotation(&presentation)
+            .photo_path
+            .unwrap_or_else(|| panic!("missing photo"));
+        assert!(PathBuf::from(&path).is_file());
+        let json = checked(fs::read_to_string(&presentation.record));
+        assert!(!json.contains("Natsume-Device"));
+        assert!(presentation.pending_photo().is_none());
+        checked(presentation.disconnect());
+        assert_eq!(rotation(&presentation).photo_path.as_ref(), Some(&path));
+        let restored = restore(&directory, "server-a/device-a");
+        assert_eq!(rotation(&restored).photo_path.as_ref(), Some(&path));
+        checked(restored.accept_display(Some(team()), Some(rotating(1))));
+        assert!(restored.pending_photo().is_none());
+        checked(restored.accept_display(Some(team()), Some(rotating(2))));
+        assert_eq!(rotation(&restored).photo_path.as_ref(), Some(&path));
+        let (old_generation, old) = restored
+            .pending_photo()
+            .unwrap_or_else(|| panic!("replacement"));
+        let mut replacement = team();
+        replacement.account_id = "01900000-0000-7000-8000-000000000099".into();
+        checked(restored.accept_display(Some(replacement), Some(rotating(3))));
+        checked(restored.install_photo(old_generation, &old, &png()));
+        assert!(rotation(&restored).photo_path.is_none());
+        assert!(!PathBuf::from(&path).exists());
+        let (generation, target) = restored
+            .pending_photo()
+            .unwrap_or_else(|| panic!("new team"));
+        checked(restored.install_photo(generation, &target, &png()));
+        let selected = checked(restored.state.lock()).cache.team.clone();
+        checked(restored.accept_display(
+            selected.clone(),
+            Some(WireWaiting {
+                photo_rotation_enabled: true,
+                ..Default::default()
+            }),
+        ));
+        let fallback = rotation(&restored);
+        assert!(fallback.enabled && fallback.photo_path.is_none());
+        assert!(!PathBuf::from(&path).exists());
+        checked(restored.accept(selected));
+        assert!(!rotation(&restored).enabled);
+    }
+
+    #[test]
+    fn corrupt_photo_does_not_affect_team_or_logo() {
+        let (directory, presentation) = fixture();
+        checked(presentation.accept_display(Some(team()), Some(rotating(1))));
+        install_image(&presentation);
+        let (generation, target) = presentation
+            .pending_photo()
+            .unwrap_or_else(|| panic!("photo"));
+        checked(presentation.install_photo(generation, &target, &png()));
+        let path = rotation(&presentation).photo_path.unwrap_or_default();
+        checked(fs::write(path, b"broken"));
+        let restored = restore(&directory, "server-a/device-a");
+        assert!(rotation(&restored).photo_path.is_none());
+        let state = checked(restored.state.lock());
+        assert_eq!(state.cache.team, Some(team()));
+        assert!(restored.valid_image(&state.cache));
+    }
+
     #[test]
     fn notice_changes_only_refresh_waiting_and_disconnect_clears_it() {
         let (_directory, presentation) = fixture();
@@ -963,17 +1171,21 @@ mod tests {
                 session.clone(),
             ))
         };
-        let notice = WaitingAnnouncement {
+        let notice = WireWaiting {
             contest_name: "Final".into(),
             announcement_zh: "请稍候".into(),
             announcement_en: "Please wait".into(),
+            ..Default::default()
         };
         checked(presentation.accept(None));
         let generation = *presentation.changed.borrow();
         let previous = snapshot().ui_revision;
         checked(presentation.accept_display(None, Some(notice.clone())));
         let published = snapshot();
-        assert_eq!(published.announcement.as_ref(), Some(&notice));
+        assert_eq!(
+            published.announcement.as_ref().map(|a| &a.contest_name),
+            Some(&notice.contest_name)
+        );
         assert_eq!(published.ui_revision, previous + 1);
         checked(presentation.accept_display(None, Some(notice.clone())));
         assert_eq!(snapshot(), published);
@@ -986,7 +1198,7 @@ mod tests {
         assert!(snapshot().offline);
         assert_eq!(snapshot().announcement, None);
         checked(presentation.accept_display(None, Some(notice.clone())));
-        assert_eq!(snapshot().announcement, Some(notice));
+        assert_eq!(snapshot().announcement, published.announcement);
     }
 
     #[test]
@@ -1019,7 +1231,11 @@ mod tests {
         let state = checked(restored.state.lock());
         assert!(state.cache.team.is_none());
         assert!(state.cache.logo_digest.is_none());
-        assert_eq!(checked(fs::read_dir(&restored.images)).count(), 0);
+        let entries = checked(fs::read_dir(&restored.images))
+            .map(|entry| checked(entry).path())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [restored.images.join("photos")]);
+        assert_eq!(checked(fs::read_dir(&entries[0])).count(), 0);
     }
 
     #[test]

@@ -160,3 +160,37 @@ impl Drop for DownloadFile {
         }
     }
 }
+
+type WaitingState = (
+    Arc<PhotoComponent>,
+    Arc<crate::device_control::DeviceControl>,
+);
+
+pub(crate) fn waiting_routes() -> Routes<WaitingState> {
+    vec![("/photo/waiting-preview", get(waiting_preview))]
+}
+
+async fn waiting_preview(
+    State((photos, control)): State<WaitingState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let invalid = || ApiError::authentication_failed("waiting_device_proof");
+    let (id, proof) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Natsume-Device "))
+        .and_then(|value| value.split_once(':'))
+        .ok_or_else(invalid)?;
+    let device = crate::component::device::DeviceId::parse(id).ok_or_else(invalid)?;
+    let mut signature = vec![0; natsume_workstation_protocol::WaitingPreview::signature_len()];
+    hex::decode_to_slice(proof, &mut signature).map_err(|_| invalid())?;
+    let leases = control.live_lease_view();
+    let session = leases.session(device).await.ok_or_else(invalid)?;
+    let bytes = photos
+        .waiting_preview(device, session.value(), signature)
+        .await?;
+    if leases.session(device).await != Some(session) {
+        return Err(invalid());
+    }
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response())
+}

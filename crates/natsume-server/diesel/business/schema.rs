@@ -414,6 +414,8 @@ diesel::table! {
         contest_name -> Text,
         announcement_zh -> Text,
         announcement_en -> Text,
+        photo_rotation_enabled -> Integer,
+        announcement_epoch_ms -> BigInt,
     }
 }
 

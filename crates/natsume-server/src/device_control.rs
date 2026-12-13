@@ -690,9 +690,14 @@ async fn run_active(
                 }
             }
             envelope = outgoing.recv() => {
-                let Some(envelope) = envelope else {
+                let Some(mut envelope) = envelope else {
                     break ConnectionEnd::OutgoingClosed;
                 };
+                if let Some(server_active_envelope::Body::ServerState(snapshot)) = envelope.envelope.body.as_mut()
+                    && let Some(waiting) = snapshot.waiting.as_mut()
+                {
+                    waiting.server_time_ms = crate::component::runtime::unix_ms();
+                }
                 let bytes = envelope.envelope.encode_to_vec();
                 let started_at = Instant::now();
                 match timeout(SEND_TIMEOUT, socket.send(WebSocketMessage::Binary(bytes.into()))).await {
@@ -794,3 +799,5 @@ async fn receive_handshake(socket: &mut WebSocket) -> Option<ClientHandshakeEnve
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::preview_lease;

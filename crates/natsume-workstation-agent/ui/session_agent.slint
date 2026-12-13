@@ -39,6 +39,91 @@ component ReadingText inherits ScrollView {
     }
 }
 
+// Measures one candidate font size of a FitNames block. The two Texts are never shown; the
+// wrapped height (Text reports its height for the width set here) decides whether the
+// candidate fits.
+component FitProbe inherits Rectangle {
+    in property <string> primary;
+    in property <string> secondary;
+    in property <length> text-width;
+    in property <length> primary-size;
+    in property <length> secondary-size;
+    in property <length> gap;
+    in property <length> limit;
+    out property <length> content: primary-text.preferred-height + (root.secondary == "" ? 0px : root.gap + secondary-text.preferred-height);
+    out property <bool> fits: root.content <= root.limit;
+    width: 0px;
+    height: 0px;
+    visible: false;
+    primary-text := Text {
+        width: root.text-width;
+        text: root.primary;
+        font-size: root.primary-size;
+        font-weight: 700;
+        wrap: word-wrap;
+    }
+    secondary-text := Text {
+        width: root.text-width;
+        text: root.secondary;
+        font-size: root.secondary-size;
+        wrap: word-wrap;
+    }
+}
+
+// A bold primary name over a grey secondary name that always shows whole: the largest size
+// on a fixed ladder (primary-max down to primary-floor, the secondary at most half the
+// primary and at least secondary-floor) whose wrapped text fits the box. If even the floor
+// does not fit, the text stays complete and scrolls.
+component FitNames inherits Rectangle {
+    in property <string> primary;
+    in property <string> secondary;
+    in property <length> primary-max;
+    in property <length> primary-floor;
+    in property <length> secondary-max;
+    in property <length> secondary-floor;
+    in property <length> gap;
+    in property <LayoutAlignment> alignment: start;
+    in property <TextHorizontalAlignment> text-align: left;
+    // Height the candidates must fit; the box height unless the box is sized from the text.
+    in property <length> fit-height: root.height;
+    // Wrapped height of the chosen size, at most fit-height.
+    out property <length> content-height: min(root.fit-height, root.step == 0 ? p0.content : root.step == 1 ? p1.content : root.step == 2 ? p2.content : root.step == 3 ? p3.content : root.step == 4 ? p4.content : root.step == 5 ? p5.content : root.step == 6 ? p6.content : root.step == 7 ? p7.content : p8.content);
+    pure function primary-at(i: int) -> length {
+        return max(root.primary-floor, root.primary-max * [1.0, 0.85, 0.7, 0.6, 0.5, 0.42, 0.35, 0.3, 0.25][i]);
+    }
+    pure function secondary-at(i: int) -> length {
+        return max(root.secondary-floor, min(root.secondary-max, root.primary-at(i) / 2));
+    }
+    private property <int> step: p0.fits ? 0 : p1.fits ? 1 : p2.fits ? 2 : p3.fits ? 3 : p4.fits ? 4 : p5.fits ? 5 : p6.fits ? 6 : p7.fits ? 7 : 8;
+    p0 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(0); secondary-size: root.secondary-at(0); }
+    p1 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(1); secondary-size: root.secondary-at(1); }
+    p2 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(2); secondary-size: root.secondary-at(2); }
+    p3 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(3); secondary-size: root.secondary-at(3); }
+    p4 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(4); secondary-size: root.secondary-at(4); }
+    p5 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(5); secondary-size: root.secondary-at(5); }
+    p6 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(6); secondary-size: root.secondary-at(6); }
+    p7 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(7); secondary-size: root.secondary-at(7); }
+    p8 := FitProbe { primary: root.primary; secondary: root.secondary; text-width: root.width; gap: root.gap; limit: root.fit-height; primary-size: root.primary-at(8); secondary-size: root.secondary-at(8); }
+    ScrollView {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        content-width: self.visible-width;
+        VerticalBox {
+            padding: 0px;
+            spacing: root.gap;
+            x: 0px;
+            y: 0px;
+            width: parent.visible-width;
+            height: max(parent.visible-height, self.preferred-height);
+            alignment: root.alignment;
+            Text { text: root.primary; color: #f5f5f3; font-size: root.primary-at(root.step); font-weight: 700; wrap: word-wrap; horizontal-alignment: root.text-align; vertical-stretch: 0; }
+            Text { text: root.secondary; color: #999; font-size: root.secondary-at(root.step); wrap: word-wrap; horizontal-alignment: root.text-align; vertical-stretch: 0; }
+        }
+    }
+}
+
 // One paragraph cut into pages of whole lines. `step` is the page height: a whole number
 // of lines, so a page boundary never cuts a line in half. A page `index` shows the text
 // shifted up by `index * step`; the Rectangle clips the rest.
@@ -81,18 +166,15 @@ component PagedText inherits Rectangle {
 // fixed header on every page; a longer name becomes its own page(s) first, so it is
 // never elided. The zh pages follow, then the en pages, each paragraph at the full text
 // width; two short paragraphs that fit together share one page.
-// The pages advance every `page-seconds` seconds and wrap to the first one.
+// Rust advances the pages from the shared clock and wraps to the first one.
 component AnnouncementBand inherits Rectangle {
     in property <length> u;
     in property <string> contest-name;
     in property <string> announcement-zh;
     in property <string> announcement-en;
-    // Current announcement page; reset to the first page whenever the content changes.
-    in-out property <int> announcement-page: 0;
+    // Current page, written by Rust from the shared absolute clock (9 s per page; the Web
+    // preview mirrors this value).
     in-out property <int> page: 0;
-
-    // Seconds each page stays on screen; the Web preview mirrors this value.
-    private property <duration> page-interval: 9s;
     // Design pixels: text width, indicator column, header and page heights.
     private property <length> text-width: 1560 * root.u;
     private property <bool> name-header: root.contest-name != "" && name-probe.preferred-width <= root.text-width;
@@ -101,12 +183,15 @@ component AnnouncementBand inherits Rectangle {
     private property <int> name-pages: root.name-header ? 0 : name-text.pages;
     // Two paragraphs that each fit one page and fit together share a single page.
     private property <length> paragraph-gap: 8 * root.u;
+    // One physical pixel at least, so the divider survives small windows.
+    private property <length> hair: max(1phx, root.u);
     private property <bool> together: zh-text.pages == 1 && en-text.pages == 1 && zh-text.content + root.paragraph-gap + en-text.content <= root.region;
     private property <int> total: root.name-pages + (root.together ? 1 : zh-text.pages + en-text.pages);
     private property <int> shown: min(root.page, max(0, root.total - 1));
+    out property <int> pages: root.total;
 
     clip: true;
-    Rectangle { y: 0px; width: parent.width; height: root.u; background: #333; }
+    Rectangle { y: 0px; width: parent.width; height: root.hair; background: #333; }
     name-probe := Text {
         text: root.contest-name;
         font-size: 32 * root.u;
@@ -170,11 +255,6 @@ component AnnouncementBand inherits Rectangle {
         horizontal-alignment: right;
         vertical-alignment: center;
     }
-    Timer {
-        interval: root.page-interval;
-        running: root.total > 1;
-        triggered => { root.page = Math.mod(root.shown + 1, root.total); }
-    }
 }
 
 export component SessionWindow inherits Window {
@@ -194,7 +274,6 @@ export component SessionWindow inherits Window {
     in property <string> team-primary;
     in property <string> team-secondary;
     in property <string> assigned-seat;
-    in property <bool> long-team: false;
     in property <bool> long-seat: false;
     in property <bool> offline: true;
     // Waiting-only manager text. Rust clears these on Binding, diagnostics and offline.
@@ -202,8 +281,27 @@ export component SessionWindow inherits Window {
     in property <string> contest-name;
     in property <string> announcement-zh;
     in property <string> announcement-en;
-    // Current announcement page; reset to the first page whenever the content changes.
+    // Current announcement page, derived by Rust from the shared absolute clock.
     in-out property <int> announcement-page: 0;
+    // Page count of the current announcement; valid while `announcement-visible`.
+    out property <int> announcement-pages: announcement-band.pages;
+    callback announcement-pages-changed(int);
+    changed announcement-pages => { root.announcement-pages-changed(root.announcement-pages); }
+    // Waiting photo rotation. `second-kind`: 0 none, 1 team photo, 2 school logo.
+    in property <int> second-kind: 0;
+    in property <float> second-opacity: 0;
+    in property <image> rotation-photo;
+    in property <image> rotation-logo;
+    // Physical size of the left body, for decoding images at display size.
+    // The second page fills the cell between the header divider, the vertical divider and the
+    // band top line (or y 960), inset 48 design units from each.
+    private property <float> second-box-top: 232;
+    private property <float> second-box-design-height: (root.announcement-band > 0 ? 1056 - root.announcement-band : 960) - 48 - root.second-box-top;
+    out property <int> second-box-width: max(0, round(1088 * root.u / 1phx));
+    out property <int> second-box-height: max(0, round(root.second-box-design-height * root.u / 1phx));
+    callback second-box-changed();
+    changed second-box-width => { root.second-box-changed(); }
+    changed second-box-height => { root.second-box-changed(); }
     in property <string> title-text: "Natsume";
     in property <string> message-text: "";
     in property <string> subtitle-text: "";
@@ -227,14 +325,8 @@ export component SessionWindow inherits Window {
     in property <bool> diagnostic-has-qr: false;
     in property <[DiagnosticRow]> diagnostic-rows;
     in property <[DiagnosticTrackStep]> diagnostic-track;
-    in property <float> team-font-size: 168;
 
     callback confirm-seat(string);
-
-    changed announcement-visible => { root.announcement-page = 0; }
-    changed contest-name => { root.announcement-page = 0; }
-    changed announcement-zh => { root.announcement-page = 0; }
-    changed announcement-en => { root.announcement-page = 0; }
 
     // Scale coordinates, fonts, and hit targets together without changing the native window.
     private property <bool> dark-page: !root.diagnostic-visible && (root.team-visible || root.waiting-visible);
@@ -245,6 +337,8 @@ export component SessionWindow inherits Window {
     private property <float> announcement-band: !root.dark-page || !root.announcement-visible ? 0 : root.announcement-body ? 248 : 72;
     private property <float> content-shrink: max(0, 960 - (1056 - root.announcement-band - 24)) * (root.announcement-band > 0 ? 1 : 0);
     private property <length> u: min(root.width / 1920, root.height / root.design-height);
+    // Divider thickness: one design unit, never below one physical pixel.
+    private property <length> hair: max(1phx, root.u);
 
     title: root.title-text;
     preferred-width: 1920px;
@@ -276,7 +370,7 @@ export component SessionWindow inherits Window {
                 horizontal-stretch: 0;
             }
             Rectangle {
-                width: root.u;
+                width: root.hair;
                 horizontal-stretch: 0;
                 Rectangle {
                     y: (parent.height - self.height) / 2;
@@ -329,7 +423,7 @@ export component SessionWindow inherits Window {
             x: 120 * root.u;
             y: 184 * root.u;
             width: 1680 * root.u;
-            height: root.u;
+            height: root.hair;
             background: root.dark-page ? #333 : #111;
         }
 
@@ -347,64 +441,104 @@ export component SessionWindow inherits Window {
             y: 248 * root.u;
             width: 1680 * root.u;
             height: 712 * root.u;
-            Image {
-                x: 0px;
-                y: (school-view.height - self.height) / 2;
-                width: 192 * root.u;
-                height: 192 * root.u;
-                source: root.school-logo;
-                image-fit: contain;
-            }
-            school-view := ScrollView {
-                x: 224 * root.u;
-                y: 0px;
-                width: 888 * root.u;
-                height: 216 * root.u;
-                content-width: self.visible-width;
-                VerticalBox {
-                    padding: 0px;
-                    spacing: 8 * root.u;
+            // Identity page: school logo, school and team names. Cross-fades with the
+            // second page; opacity 1 (rotation off) renders exactly as before.
+            Rectangle {
+                width: parent.width;
+                height: parent.height;
+                opacity: 1 - root.second-opacity;
+                visible: root.second-opacity < 1;
+                Image {
                     x: 0px;
+                    y: (school-view.height - self.height) / 2;
+                    width: 192 * root.u;
+                    height: 192 * root.u;
+                    source: root.school-logo;
+                    image-fit: contain;
+                }
+                school-view := FitNames {
+                    x: 224 * root.u;
                     y: 0px;
-                    width: school-view.visible-width;
-                    height: max(school-view.visible-height, self.preferred-height);
+                    width: 888 * root.u;
+                    height: 216 * root.u;
+                    primary: root.school-primary;
+                    secondary: root.school-secondary;
+                    primary-max: 84 * root.u;
+                    primary-floor: 36 * root.u;
+                    secondary-max: 40 * root.u;
+                    secondary-floor: 24 * root.u;
+                    gap: 8 * root.u;
                     alignment: center;
-                    Text { text: root.school-primary; color: #f5f5f3; font-size: 84 * root.u; font-weight: 700; wrap: word-wrap; vertical-stretch: 0; }
-                    Text { text: root.school-secondary; color: #999; font-size: 40 * root.u; wrap: word-wrap; vertical-stretch: 0; }
+                }
+                Rectangle { x: 0px; y: 248 * root.u; width: 1136 * root.u; height: root.hair; background: #333; }
+                team-view := FitNames {
+                    x: 0px;
+                    y: 296 * root.u;
+                    width: 1112 * root.u;
+                    height: (416 - root.content-shrink) * root.u;
+                    primary: root.team-primary;
+                    secondary: root.team-secondary;
+                    primary-max: (root.content-shrink > 0 ? 120 : 168) * root.u;
+                    primary-floor: 40 * root.u;
+                    secondary-max: 40 * root.u;
+                    secondary-floor: 24 * root.u;
+                    gap: 24 * root.u;
                 }
             }
-            Rectangle { y: 248 * root.u; width: parent.width; height: root.u; background: #333; }
-            team-view := ScrollView {
+            // Second page: team photo, or the school logo with its bilingual name.
+            if root.second-kind != 0 && root.second-opacity > 0: Rectangle {
                 x: 0px;
-                y: 296 * root.u;
-                width: 1112 * root.u;
-                height: (416 - root.content-shrink) * root.u;
-                content-width: self.visible-width;
-                VerticalBox {
-                    padding: 0px;
-                    spacing: 24 * root.u;
+                y: (root.second-box-top - 248) * root.u;
+                width: 1088 * root.u;
+                height: root.second-box-design-height * root.u;
+                opacity: root.second-opacity;
+                if root.second-kind == 1: Image {
                     x: 0px;
                     y: 0px;
-                    width: team-view.visible-width;
-                    height: max(team-view.visible-height, self.preferred-height);
-                    alignment: start;
-                    Text {
-                        text: root.team-primary;
-                        color: #f5f5f3;
-                        font-size: (root.long-team ? min(root.team-font-size, 80) : min(root.team-font-size, root.content-shrink > 0 ? 120 : 168)) * root.u;
-                        font-weight: 700;
-                        wrap: word-wrap;
-                        vertical-stretch: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.rotation-photo;
+                    image-fit: contain;
+                }
+                // Logo and school names form one group, centred vertically in the box.
+                if root.second-kind == 2: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    private property <length> gap: 32 * root.u;
+                    private property <length> logo-height: max(0px, min(self.height * 0.6, self.height - logo-names.height - self.gap));
+                    private property <length> top: (self.height - self.logo-height - self.gap - logo-names.height) / 2;
+                    Image {
+                        x: 0px;
+                        y: parent.top;
+                        width: parent.width;
+                        height: parent.logo-height;
+                        source: root.rotation-logo;
+                        image-fit: contain;
                     }
-                    Text { text: root.team-secondary; color: #999; font-size: 40 * root.u; wrap: word-wrap; vertical-stretch: 0; }
+                    logo-names := FitNames {
+                        x: 0px;
+                        y: parent.top + parent.logo-height + parent.gap;
+                        width: parent.width;
+                        fit-height: parent.height * 0.4;
+                        height: self.content-height;
+                        primary: root.school-primary;
+                        secondary: root.school-secondary;
+                        primary-max: 64 * root.u;
+                        primary-floor: 30 * root.u;
+                        secondary-max: 34 * root.u;
+                        secondary-floor: 22 * root.u;
+                        gap: 8 * root.u;
+                        text-align: center;
+                    }
                 }
             }
-            Rectangle { x: 1136 * root.u; y: 248 * root.u; width: root.u; height: (464 - root.content-shrink) * root.u; background: #333; }
             seat-view := ScrollView {
-                x: 1184 * root.u;
-                y: 296 * root.u;
+                x: 1160 * root.u;
+                y: 0px;
                 width: 496 * root.u;
-                height: (416 - root.content-shrink) * root.u;
+                height: (712 - root.content-shrink) * root.u;
                 content-width: self.visible-width;
                 VerticalBox {
                     padding: 0px;
@@ -413,17 +547,29 @@ export component SessionWindow inherits Window {
                     y: 0px;
                     width: seat-view.visible-width;
                     height: max(seat-view.visible-height, self.preferred-height);
-                    alignment: start;
-                    Text { text: root.assigned-seat; color: #f5f5f3; font-size: (root.long-seat ? 72 : 150) * root.u; font-weight: 700; wrap: word-wrap; vertical-stretch: 0; }
-                    Text { text: "座位 / SEAT"; color: #999; font-size: 20 * root.u; font-weight: 700; vertical-stretch: 0; }
+                    alignment: center;
+                    Text { text: root.assigned-seat; color: #f5f5f3; font-size: (root.long-seat ? 72 : 150) * root.u; font-weight: 700; wrap: word-wrap; horizontal-alignment: center; vertical-stretch: 0; }
+                    Text { text: "座位 / SEAT"; color: #999; font-size: 20 * root.u; font-weight: 700; horizontal-alignment: center; vertical-stretch: 0; }
                 }
             }
+        }
+
+        // Vertical divider between the identity/photo body and the seat column. Not part of
+        // either fading layer; it joins the header divider and the band's top line (or y 960).
+        if root.dark-page && root.team-visible: Rectangle {
+            x: 1256 * root.u;
+            y: 184 * root.u + root.hair;
+            width: root.hair;
+            height: (root.announcement-band > 0 ? 1056 - root.announcement-band : 960) * root.u - 184 * root.u - root.hair;
+            background: #333;
         }
 
         // Waiting announcement band. Text is never elided: every segment (a long contest
         // name, the zh paragraph, the en paragraph) is cut into pages of whole text lines
         // and the pages are shown one after another. See AnnouncementBand.
-        if root.dark-page && root.announcement-visible && root.announcement-band > 0: AnnouncementBand {
+        // Always instantiated so the page count is available before it is shown.
+        announcement-band := AnnouncementBand {
+            visible: root.dark-page && root.announcement-visible && root.announcement-band > 0;
             x: 120 * root.u;
             y: (1056 - root.announcement-band) * root.u;
             width: 1680 * root.u;

@@ -189,6 +189,7 @@ struct BindingInputState {
     ui_revision: watch::Sender<u64>,
     team: Option<natsume_workstation_ipc::WaitingTeam>,
     announcement: Option<natsume_workstation_ipc::WaitingAnnouncement>,
+    rotation: natsume_workstation_ipc::WaitingRotation,
     logo_path: Option<String>,
     offline: bool,
 }
@@ -213,6 +214,7 @@ impl BindingInputProvider {
                 ui_revision: watch::Sender::new(1),
                 team: None,
                 announcement: None,
+                rotation: natsume_workstation_ipc::WaitingRotation::default(),
                 logo_path: None,
                 offline: true,
             }),
@@ -486,9 +488,11 @@ impl BindingInputProvider {
         offline: bool,
         logo_repaired: bool,
         announcement: Option<natsume_workstation_ipc::WaitingAnnouncement>,
+        rotation: natsume_workstation_ipc::WaitingRotation,
     ) -> Result<(), SnapshotError> {
         let mut state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
-        let notice_changed = state.announcement != announcement;
+        let notice_changed = state.announcement != announcement || state.rotation != rotation;
+        state.rotation = rotation;
         state.announcement = announcement;
         if logo_repaired
             || state.team != team
@@ -521,6 +525,7 @@ impl BindingInputProvider {
                 ui_revision: *state.ui_revision.borrow(),
                 screen: SessionScreenKind::Waiting,
                 announcement: state.announcement.clone(),
+                rotation: state.rotation.clone(),
                 team: state.team.clone(),
                 logo_path: state.logo_path.clone(),
                 offline: state.offline,
@@ -546,6 +551,7 @@ impl BindingInputProvider {
             logo_path: state.logo_path.clone(),
             offline: state.offline,
             announcement: None,
+            rotation: natsume_workstation_ipc::WaitingRotation::default(),
             screen: if pending {
                 SessionScreenKind::BindingPending
             } else {
@@ -823,6 +829,7 @@ pub(super) mod tests {
                 ui_revision: watch::Sender::new(1),
                 team: None,
                 announcement: None,
+                rotation: natsume_workstation_ipc::WaitingRotation::default(),
                 logo_path: None,
                 offline: true,
             }),
@@ -1018,7 +1025,14 @@ pub(super) mod tests {
             logind_session_id: "w1".into(),
             boot_id: "550e8400-e29b-41d4-a716-446655440000".into(),
         };
-        provider.set_display(None, None, false, false, None)?;
+        provider.set_display(
+            None,
+            None,
+            false,
+            false,
+            None,
+            natsume_workstation_ipc::WaitingRotation::default(),
+        )?;
         provider.current_input(&plan, validated_intent(Uuid::now_v7().to_string()))?;
         provider.set_eligible(&plan, true)?;
         let prompt = provider.ui_snapshot(session.clone())?;
@@ -1028,7 +1042,14 @@ pub(super) mod tests {
             announcement_zh: String::new(),
             announcement_en: String::new(),
         };
-        provider.set_display(None, None, false, false, Some(notice.clone()))?;
+        provider.set_display(
+            None,
+            None,
+            false,
+            false,
+            Some(notice.clone()),
+            natsume_workstation_ipc::WaitingRotation::default(),
+        )?;
         assert_eq!(provider.ui_snapshot(session.clone())?, prompt);
         provider.set_eligible(&plan, false)?;
         assert_eq!(provider.ui_snapshot(session)?.announcement, Some(notice));
@@ -1247,7 +1268,14 @@ pub(super) mod tests {
         // No yield between changes: the publisher should see only the newest revision.
         for offline in [false, false, true] {
             provider
-                .set_display(None, None, offline, false, None)
+                .set_display(
+                    None,
+                    None,
+                    offline,
+                    false,
+                    None,
+                    natsume_workstation_ipc::WaitingRotation::default(),
+                )
                 .unwrap_or_else(|error| panic!("display: {error}"));
         }
         let Ok(Some(signal)) = timeout(Duration::from_secs(2), changes.next()).await else {

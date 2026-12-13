@@ -115,6 +115,13 @@ impl DeviceComponent {
         db::exists_by_id(transaction, device)
     }
 
+    pub(in crate::component) fn current_control_key(
+        tx: &mut Transaction<'_>,
+        device: &DeviceId,
+    ) -> Result<Option<ControlPublicKey>, PersistenceError> {
+        db::find_current_for_device(tx, device)
+    }
+
     pub(in crate::component) fn enabled_target_devices(
         transaction: &mut Transaction<'_>,
     ) -> Result<Vec<DeviceId>, PersistenceError> {

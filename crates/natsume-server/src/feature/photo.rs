@@ -52,13 +52,19 @@ impl PhotoFeature {
     pub(crate) const fn component(&self) -> &Arc<PhotoComponent> {
         &self.photo
     }
-    pub(crate) fn routes(&self) -> AccessRoutes {
+    pub(crate) fn routes(
+        &self,
+        control: &Arc<crate::device_control::DeviceControl>,
+    ) -> AccessRoutes {
         let mut operator = bind_routes(photo::operator_routes(), &self.photo);
         operator.extend(bind_routes(photo::imports::routes(), &self.photo));
-        operator.extend(bind_routes(photo::acceptance::routes(), &self.photo));
+        let state = (self.photo.clone(), control.clone());
+        operator.extend(bind_routes(photo::acceptance::routes(), &state));
         operator.extend(bind_routes(photo::delivery::routes(), &self.photo));
+        let mut public = bind_routes(photo::enrollment_routes(), &self.photo);
+        public.extend(bind_routes(photo::delivery::waiting_routes(), &state));
         AccessRoutes {
-            public: bind_routes(photo::enrollment_routes(), &self.photo),
+            public,
             operator,
             ..AccessRoutes::new()
         }

@@ -180,6 +180,15 @@ impl PhotoComponent {
             .clone()
             .try_acquire_owned()
             .map_err(|_| BusySnafu.build())?;
+        self.verified_image(entry, admission, permit).await
+    }
+
+    async fn verified_image(
+        &self,
+        entry: PhotoRecord,
+        admission: Admission,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<PreparedDownload> {
         let store = self.results.clone();
         tokio::task::spawn_blocking(move || {
             let mut file = store.open_object(&entry).context(StorageSnafu)?;
@@ -415,4 +424,73 @@ impl PhotoComponent {
             .await?;
         Ok((ready, admission))
     }
+}
+
+impl PhotoComponent {
+    pub(crate) async fn waiting_preview(
+        &self,
+        device: crate::component::device::DeviceId,
+        session: uuid::Uuid,
+        signature: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let admission = self.lifecycle.admit().context(StoppingSnafu)?;
+        // Queue before accessing the database so a fleet-wide enable does not fan out roster reads.
+        let permit = tokio::select! {
+            () = admission.stopping() => return Err(DeliveryError::Stopping),
+            permit = tokio::time::timeout(std::time::Duration::from_secs(10), self.preview_slots.clone().acquire_owned()) =>
+                permit.ok().and_then(std::result::Result::ok).context(BusySnafu)?,
+        };
+        let record = self
+            .database
+            .read(move |tx| -> Result<PhotoRecord> {
+                db::delivery::waiting_photo(tx, device, session, &signature)
+                    .context(PersistenceSnafu)?
+                    .context(NotFoundSnafu)
+            })
+            .await
+            .map_err(TransactionError::into_error)?;
+        let ready = self
+            .verified_image(record, admission.clone(), permit)
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = ready.permit;
+            let deadline = Instant::now() + super::limits::OPERATION_TIMEOUT;
+            check(&admission, deadline)?;
+            let bytes = preview_jpeg(ready.file)?;
+            check(&admission, deadline)?;
+            Ok(bytes)
+        })
+        .await
+        .context(WorkerSnafu)?
+    }
+}
+
+fn preview_jpeg(file: File) -> Result<Vec<u8>> {
+    use image::{ImageDecoder as _, ImageReader, Limits, codecs::jpeg::JpegEncoder};
+    let mut reader = ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .context(IoSnafu)?;
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(super::limits::IMAGE_DECODE_BYTES);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().context(ImageSnafu)?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        u64::from(width) * u64::from(height) <= natsume_photo_protocol::results::RESULT_PIXEL_LIMIT
+            && decoder.total_bytes() <= super::limits::IMAGE_DECODE_BYTES,
+        LimitSnafu
+    );
+    let orientation = decoder.orientation().context(ImageSnafu)?;
+    let image = image::DynamicImage::from_decoder(decoder).context(ImageSnafu)?;
+    let mut preview = if width > 1440 || height > 1440 {
+        image.thumbnail(1440, 1440)
+    } else {
+        image
+    };
+    preview.apply_orientation(orientation);
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 88)
+        .encode_image(&preview.into_rgb8())
+        .context(ImageSnafu)?;
+    Ok(bytes)
 }

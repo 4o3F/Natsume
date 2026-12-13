@@ -78,3 +78,55 @@ fn read(
         })
         .collect()
 }
+
+pub(in crate::component::photo) fn waiting_photo(
+    tx: &mut Transaction<'_>,
+    device: crate::component::device::DeviceId,
+    session: uuid::Uuid,
+    signature: &[u8],
+) -> Result<Option<PhotoRecord>, PersistenceError> {
+    use crate::diesel_schema::{
+        account_mappings, accounts, device_bindings, devices, teams, workstation_waiting,
+    };
+    use diesel::{JoinOnDsl as _, OptionalExtension as _, dsl::exists};
+    let enabled = workstation_waiting::table
+        .find(1)
+        .filter(workstation_waiting::photo_rotation_enabled.eq(1));
+    let current = device_bindings::table
+        .inner_join(devices::table)
+        .inner_join(
+            account_mappings::table.on(account_mappings::seat_id.eq(device_bindings::seat_id)),
+        )
+        .inner_join(accounts::table.on(account_mappings::account_id.eq(accounts::account_id)))
+        .inner_join(teams::table.on(teams::account_id.eq(accounts::account_id)))
+        .filter(devices::device_id.eq(device.as_text()))
+        .filter(devices::state.eq("enabled"))
+        .filter(exists(enabled));
+    let Some((binding, account, username)) = current
+        .select((
+            device_bindings::binding_id,
+            accounts::account_id,
+            accounts::domjudge_username,
+        ))
+        .first::<(String, String, String)>(tx.connection())
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(key) = crate::component::device::DeviceComponent::current_control_key(tx, &device)?
+    else {
+        return Ok(None);
+    };
+    let roster = PhotoRoster::single(account.clone(), username);
+    let Some(photo) = current_photo(tx, &roster, &account)? else {
+        return Ok(None);
+    };
+    let request = natsume_workstation_protocol::WaitingPreview {
+        session: session.as_bytes(),
+        device: &device.as_text(),
+        binding: &binding,
+        account: &account,
+        digest: photo.image_sha256.as_str(),
+    };
+    Ok(request.verifies(key.as_bytes(), signature).then_some(photo))
+}

@@ -9,6 +9,18 @@ pub(crate) struct WorkstationWaiting {
     pub(crate) contest_name: String,
     pub(crate) announcement_zh: String,
     pub(crate) announcement_en: String,
+    #[serde(default)]
+    pub(crate) photo_rotation_enabled: bool,
+}
+
+#[derive(Debug, serde::Serialize, specta::Type)]
+pub(crate) struct WorkstationWaitingStatus {
+    #[serde(flatten)]
+    pub(crate) settings: WorkstationWaiting,
+    #[specta(type = specta_typescript::Number)]
+    pub(crate) photo_count: i64,
+    #[specta(type = specta_typescript::Number)]
+    pub(crate) team_count: i64,
 }
 
 #[derive(Debug, snafu::Snafu)]
@@ -28,9 +40,12 @@ impl From<PersistenceError> for WaitingError {
 }
 
 impl RuntimeConfigComponent {
-    pub(crate) async fn waiting(&self) -> Result<WorkstationWaiting, WaitingError> {
+    pub(crate) async fn waiting(&self) -> Result<WorkstationWaitingStatus, WaitingError> {
         self.database
-            .read(db::read_waiting)
+            .read(|tx| {
+                let (settings, _) = db::read_waiting(tx)?;
+                db::status(tx, settings)
+            })
             .await
             .map_err(|error| WaitingError::from(error.into_error()))
     }
@@ -38,7 +53,7 @@ impl RuntimeConfigComponent {
     pub(crate) async fn replace_waiting(
         &self,
         mut next: WorkstationWaiting,
-    ) -> Result<(WorkstationWaiting, bool), WaitingError> {
+    ) -> Result<(WorkstationWaitingStatus, bool), WaitingError> {
         for (text, limit) in [
             (&mut next.contest_name, 128),
             (&mut next.announcement_zh, 500),
@@ -51,16 +66,24 @@ impl RuntimeConfigComponent {
         }
         self.database
             .write(move |tx| {
-                let current = db::read_waiting(tx)?;
+                let (current, epoch) = db::read_waiting(tx)?;
                 if current.revision != next.revision {
                     return Err(WaitingError::Conflict);
                 }
                 if current == next {
-                    return Ok((current, false));
+                    return Ok((db::status(tx, current)?, false));
                 }
                 next.revision = next.revision.checked_add(1).ok_or(WaitingError::Invalid)?;
-                db::save_waiting(tx, &next)?;
-                Ok((next, true))
+                let epoch = if current.contest_name == next.contest_name
+                    && current.announcement_zh == next.announcement_zh
+                    && current.announcement_en == next.announcement_en
+                {
+                    epoch
+                } else {
+                    super::unix_ms()
+                };
+                db::save_waiting(tx, &next, epoch)?;
+                Ok((db::status(tx, next)?, true))
             })
             .await
             .map_err(TransactionError::into_error)

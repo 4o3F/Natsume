@@ -37,6 +37,12 @@ struct Route {
 
 const INVENTORY: &[Route] = &[
     Route {
+        principal: Principal::Public,
+        admin: false,
+        method: Method::GET,
+        path: "/photo/waiting-preview",
+    },
+    Route {
         principal: Principal::Operator,
         admin: false,
         method: Method::GET,

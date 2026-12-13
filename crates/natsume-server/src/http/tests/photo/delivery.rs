@@ -684,3 +684,123 @@ async fn export_ignores_historical_invalid_associations() -> TestResult {
     );
     Ok(())
 }
+
+async fn bind_preview_device(
+    f: &Fixture,
+    key: &natsume_workstation_protocol::ControlSigningKey,
+) -> Result<crate::component::device::DeviceId, TestError> {
+    use crate::{
+        component::device::DeviceId,
+        diesel_schema::{device_bindings, device_control_keys, devices},
+    };
+    let device =
+        DeviceId::parse(&Uuid::now_v7().to_string()).ok_or(TestError::missing("device"))?;
+    let public = key.public_key().to_vec();
+    f.database
+        .database
+        .write(move |tx| -> Result<(), PersistenceError> {
+            diesel::insert_into(devices::table)
+                .values((
+                    devices::device_id.eq(device.as_text()),
+                    devices::machine_hardware_id.eq("preview-machine"),
+                    devices::state.eq("enabled"),
+                    devices::evidence_quality.eq("strong"),
+                    devices::created_at_unix_ms.eq(1_i64),
+                ))
+                .execute(tx.connection())?;
+            diesel::insert_into(device_control_keys::table)
+                .values((
+                    device_control_keys::device_id.eq(device.as_text()),
+                    device_control_keys::public_key.eq(public.as_slice()),
+                    device_control_keys::activated_at_unix_ms.eq(1_i64),
+                    device_control_keys::status.eq("current"),
+                ))
+                .execute(tx.connection())?;
+            diesel::insert_into(device_bindings::table)
+                .values((
+                    device_bindings::device_id.eq(device.as_text()),
+                    device_bindings::binding_id.eq("binding-a"),
+                    device_bindings::seat_id.eq("seat-a"),
+                ))
+                .execute(tx.connection())?;
+            Ok(())
+        })
+        .await?;
+    Ok(device)
+}
+
+#[tokio::test]
+async fn waiting_preview_requires_current_lease_binding_selection_and_opt_in() -> TestResult {
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let (mut f, cookie) = admin().await?;
+    let (signed, image) = fixture_package(&f).await?;
+    let running = background(&mut f).await?;
+    let id = ready(&f, &cookie, &signed, &image).await?;
+    commit(&f, &cookie, id).await?;
+    let control = f.runtime.device_control();
+    let status = control
+        .waiting()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!((status.photo_count, status.team_count), (1, 2));
+    let mut settings = status.settings;
+    assert!(!settings.photo_rotation_enabled);
+    let key = natsume_workstation_protocol::ControlSigningKey::from_seed(&[9; 32])
+        .unwrap_or_else(|error| panic!("{error}"));
+    let device = bind_preview_device(&f, &key).await?;
+    let digest = Sha256Digest::of(&image);
+    let fetch = async |proof: &str| -> Result<Captured, TestError> {
+        capture(
+            f.app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v2/photo/waiting-preview")
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Natsume-Device {}:{proof}", device.as_text()),
+                        )
+                        .body(Body::empty())?,
+                )
+                .await?,
+        )
+        .await
+    };
+    assert_eq!(fetch("invalid").await?.status, StatusCode::UNAUTHORIZED);
+    let (session, _receiver) = crate::device_control::preview_lease(control, device).await;
+    let preview = natsume_workstation_protocol::WaitingPreview {
+        session: session.as_bytes(),
+        device: &device.as_text(),
+        binding: "binding-a",
+        account: "account-a",
+        digest: digest.as_str(),
+    };
+    let proof = hex::encode(preview.sign(&key).unwrap_or_else(|error| panic!("{error}")));
+    assert_eq!(fetch(&proof).await?.status, StatusCode::NOT_FOUND);
+    settings.photo_rotation_enabled = true;
+    control
+        .replace_waiting(settings)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let response = fetch(&proof).await?;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(image::load_from_memory(&response.body)?.width(), 8);
+    let other = natsume_workstation_protocol::WaitingPreview {
+        account: "account-b",
+        ..preview
+    };
+    assert_eq!(
+        fetch(&hex::encode(
+            other.sign(&key).unwrap_or_else(|error| panic!("{error}"))
+        ))
+        .await?
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    let _new_lease = crate::device_control::preview_lease(control, device).await;
+    assert_eq!(fetch(&proof).await?.status, StatusCode::NOT_FOUND);
+    running.shutdown().await?;
+    Ok(())
+}

@@ -605,11 +605,15 @@ Linux Firefox 不能只靠 ImportEnterpriseRoots=true 导入系统 CA；[Mozilla
 
 ### 7.4 启动并检查配套样机
 
-确认桌面集成、waiting/teams 和 Home 模板已完成后：
+确认桌面集成、waiting/teams 和 Home 模板已完成。Daemon 与 Agent 需要一起升级到本地协议版本 5。在 waiting 账号创建后应用缓存目录权限，确认 waiting 可以读取和遍历合照目录，teams 无法进入该目录。
 
 ~~~bash
 dpkg-query -W natsume-client
 getent passwd waiting teams
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/natsume.conf
+sudo -u waiting test -r /var/lib/natsume-display/photos
+sudo -u waiting test -x /var/lib/natsume-display/photos
+sudo -u teams test ! -x /var/lib/natsume-display/photos
 findmnt /usr/lib/natsume/home-templates/current/lower
 sudo systemctl enable --now natsume-privileged-helper.service natsume-device-daemon.service
 systemctl status natsume-privileged-helper.service natsume-device-daemon.service --no-pager

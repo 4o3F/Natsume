@@ -1366,13 +1366,20 @@ async fn publishing_and_withdrawing_waiting_text_preserves_the_control_target() 
     let mut config = control
         .waiting()
         .await
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error}"))
+        .settings;
     config.announcement_zh = " 请稍候 ".into();
     let mut saved = control
         .replace_waiting(config)
         .await
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error}"))
+        .settings;
     let mut published = next().await;
+    let epoch = published
+        .waiting
+        .as_ref()
+        .map_or(0, |notice| notice.announcement_epoch_ms);
+    assert!(epoch > 0);
     assert_eq!(
         published
             .waiting
@@ -1382,7 +1389,27 @@ async fn publishing_and_withdrawing_waiting_text_preserves_the_control_target() 
         Some("请稍候")
     );
     assert_eq!(published, initial);
+    saved.photo_rotation_enabled = true;
+    let mut saved = control
+        .replace_waiting(saved)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+        .settings;
+    let notice = next().await.waiting.unwrap_or_default();
+    assert!(notice.photo_rotation_enabled);
+    assert_eq!(notice.announcement_epoch_ms, epoch);
     saved.announcement_zh.clear();
+    let mut saved = control
+        .replace_waiting(saved)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+        .settings;
+    assert!(
+        next().await.waiting.is_some_and(
+            |notice| notice.photo_rotation_enabled && notice.announcement_zh.is_empty()
+        )
+    );
+    saved.photo_rotation_enabled = false;
     assert!(control.replace_waiting(saved).await.is_ok());
     assert_eq!(next().await, initial);
 }
@@ -3849,4 +3876,13 @@ async fn environment_baseline_requires_a_live_complete_sample_and_survives_recon
             .await,
         Ok(None)
     ));
+}
+
+pub(crate) async fn preview_lease(
+    control: &Arc<DeviceControl>,
+    device: DeviceId,
+) -> (Uuid, impl Sized + use<>) {
+    let (outbound, receiver) = mpsc::channel(1);
+    let (session, _) = replace_current_lease(control, device, outbound).await;
+    (session, receiver)
 }

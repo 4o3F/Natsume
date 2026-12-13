@@ -107,7 +107,7 @@ async fn waiting_updates_are_idempotent_and_reject_stale_revisions() -> TestResu
     assert_eq!(initial.status, StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<Value>(&initial.body)?,
-        serde_json::json!({"revision":0,"contest_name":"","announcement_zh":"","announcement_en":""})
+        serde_json::json!({"revision":0,"contest_name":"","announcement_zh":"","announcement_en":"","photo_rotation_enabled":false,"photo_count":0,"team_count":0})
     );
     let mut update = serde_json::json!({"revision":0,"contest_name":"Contest","announcement_zh":"请等待","announcement_en":"Please wait"});
     let first = drive(
@@ -156,6 +156,9 @@ async fn waiting_updates_are_idempotent_and_reject_stale_revisions() -> TestResu
     assert_eq!(withdrawn.status, StatusCode::OK);
     let mut expected = empty;
     expected["revision"] = 2.into();
+    expected["photo_rotation_enabled"] = false.into();
+    expected["photo_count"] = 0.into();
+    expected["team_count"] = 0.into();
     assert_eq!(serde_json::from_slice::<Value>(&withdrawn.body)?, expected);
     Ok(())
 }
