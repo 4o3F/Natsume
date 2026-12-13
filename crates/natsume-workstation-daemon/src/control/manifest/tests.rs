@@ -5,9 +5,11 @@ use std::{
 };
 
 use natsume_workstation_protocol::{
+    ControlSigningKey,
     generated::{EnrollmentAuthority, EnrollmentEvidenceQuality, ServerChallenge, client_proof},
     verify_client_proof,
 };
+use sha2::{Digest as _, Sha256};
 use tempfile::{TempDir, tempdir};
 use uuid::Uuid;
 
@@ -17,8 +19,8 @@ use super::super::{
 
 const MACHINE_ID: Uuid = Uuid::from_u128(0xa9aa_9d04_3ece_5567_8260_9109_30ff_5e03);
 const DEVICE_ID: &str = "01900000-0000-7000-8000-000000000001";
-// Public deterministic test material copied from the Batch 0 RFC 8410 vector.
-const PUBLIC_TEST_KEY_DER: [u8; 83] = [
+// RFC 8410 Ed25519 fixture, deliberately rejected by the control key loader.
+const ED25519_TEST_KEY_DER: [u8; 83] = [
     0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
     0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
     0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
@@ -26,12 +28,9 @@ const PUBLIC_TEST_KEY_DER: [u8; 83] = [
     0x15, 0xe4, 0xe6, 0xd0, 0x22, 0x4a, 0xb7, 0x1a, 0x01, 0x6b, 0xaf, 0x85, 0x20, 0xa3, 0x32, 0xc9,
     0x77, 0x87, 0x37,
 ];
-const EXPECTED_PUBLIC_KEY: &str =
-    "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
-const EXPECTED_MANIFEST: &str = concat!(
-    r#"{"format_version":1,"machine_hardware_id":"a9aa9d04-3ece-5567-8260-910930ff5e03","#,
-    r#""control_public_key":"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"}"#
-);
+fn fixture_key() -> ControlSigningKey {
+    ControlSigningKey::from_seed(&[0x11; 32]).unwrap_or_else(|error| panic!("test key: {error}"))
+}
 
 fn require_tempdir() -> TempDir {
     match tempdir() {
@@ -65,7 +64,7 @@ fn require_mode(path: &Path) -> u32 {
 
 fn raw_manifest(machine_hardware_id: &str, control_public_key: &str, extra_field: &str) -> String {
     format!(
-        r#"{{"format_version":1,"machine_hardware_id":"{machine_hardware_id}","control_public_key":"{control_public_key}"{extra_field}}}"#
+        r#"{{"format_version":2,"machine_hardware_id":"{machine_hardware_id}","control_public_key":"{control_public_key}"{extra_field}}}"#
     )
 }
 
@@ -80,7 +79,7 @@ fn new_identity_is_owner_only_stable_and_has_no_credential_directory() {
     let first_key = require_read(&key_path);
     let first_manifest = require_read(&manifest_path);
 
-    assert_eq!(first_key.len(), PUBLIC_TEST_KEY_DER.len());
+    assert!(ControlSigningKey::from_pkcs8(&first_key).is_ok());
     assert_eq!(require_mode(&key_path), 0o600);
     assert_eq!(require_mode(&manifest_path), 0o600);
     assert!(!directory.path().join("credentials").exists());
@@ -111,91 +110,110 @@ fn separate_first_starts_generate_distinct_control_keys() {
 fn key_only_crash_state_converges_to_the_public_key_golden() {
     let directory = require_tempdir();
     let key_path = directory.path().join(CONTROL_KEY_NAME);
-    write_owner_only(&key_path, &PUBLIC_TEST_KEY_DER);
+    let key = fixture_key();
+    let encoded = key
+        .to_pkcs8()
+        .unwrap_or_else(|error| panic!("test key encoding: {error}"));
+    write_owner_only(&key_path, encoded.as_ref());
 
     if let Err(error) = load_or_create_identity(directory.path(), MACHINE_ID) {
         panic!("key-only state must converge: {error}");
     }
 
-    assert_eq!(require_read(&key_path), PUBLIC_TEST_KEY_DER);
+    assert_eq!(require_read(&key_path), encoded.as_ref());
+    // Independently derived with OpenSSL from the same seed.
+    assert_eq!(
+        hex::encode(Sha256::digest(key.public_key())),
+        "0575d15a041b8b573635522018f2d25d0cc1c1d6d5295da66c52e12bc29402fc"
+    );
+    let expected = raw_manifest(&MACHINE_ID.to_string(), &hex::encode(key.public_key()), "");
     let manifest_path = directory.path().join(CONTROL_MANIFEST_NAME);
-    assert_eq!(require_read(&manifest_path), EXPECTED_MANIFEST.as_bytes());
+    assert_eq!(require_read(&manifest_path), expected.as_bytes());
 }
 
 #[test]
-fn corrupt_key_is_never_replaced_or_completed_with_a_manifest() {
-    let directory = require_tempdir();
-    let key_path = directory.path().join(CONTROL_KEY_NAME);
-    let corrupt = b"not an Ed25519 PKCS#8 key";
-    write_owner_only(&key_path, corrupt);
+fn invalid_keys_are_never_replaced_or_completed_with_a_manifest() {
+    let encoded = fixture_key()
+        .to_pkcs8()
+        .unwrap_or_else(|error| panic!("test key encoding: {error}"));
+    let mut trailing = encoded.as_ref().to_vec();
+    trailing.push(0);
 
-    let result = load_or_create_identity(directory.path(), MACHINE_ID);
-
-    assert!(matches!(result, Err(ControlIdentityError::ControlKey)));
-    assert_eq!(require_read(&key_path), corrupt);
-    assert!(!directory.path().join(CONTROL_MANIFEST_NAME).exists());
+    for invalid in [
+        b"not a PKCS#8 key".as_slice(),
+        &ED25519_TEST_KEY_DER,
+        &trailing,
+    ] {
+        let directory = require_tempdir();
+        let key_path = directory.path().join(CONTROL_KEY_NAME);
+        write_owner_only(&key_path, invalid);
+        assert!(matches!(
+            load_or_create_identity(directory.path(), MACHINE_ID),
+            Err(ControlIdentityError::ControlKey)
+        ));
+        assert_eq!(require_read(&key_path), invalid);
+        assert!(!directory.path().join(CONTROL_MANIFEST_NAME).exists());
+    }
 }
 
 #[test]
 fn manifest_without_key_fails_closed_without_creating_a_key() {
+    let expected = raw_manifest(
+        &MACHINE_ID.to_string(),
+        &hex::encode(fixture_key().public_key()),
+        "",
+    );
     let directory = require_tempdir();
     let manifest_path = directory.path().join(CONTROL_MANIFEST_NAME);
-    write_owner_only(&manifest_path, EXPECTED_MANIFEST.as_bytes());
+    write_owner_only(&manifest_path, expected.as_bytes());
 
     let result = load_or_create_identity(directory.path(), MACHINE_ID);
 
     assert!(matches!(result, Err(ControlIdentityError::ControlKey)));
     assert!(!directory.path().join(CONTROL_KEY_NAME).exists());
-    assert_eq!(require_read(&manifest_path), EXPECTED_MANIFEST.as_bytes());
+    assert_eq!(require_read(&manifest_path), expected.as_bytes());
 }
 
 #[test]
 fn mismatched_noncanonical_and_unknown_manifest_values_make_zero_writes() {
+    let key = fixture_key();
+    let encoded = key
+        .to_pkcs8()
+        .unwrap_or_else(|error| panic!("test key encoding: {error}"));
+    let public = hex::encode(key.public_key());
     let invalid_manifests = [
-        raw_manifest(
-            "550e8400-e29b-51d4-a716-446655440000",
-            EXPECTED_PUBLIC_KEY,
-            "",
-        ),
-        raw_manifest(
-            "A9AA9D04-3ECE-5567-8260-910930FF5E03",
-            EXPECTED_PUBLIC_KEY,
-            "",
-        ),
+        raw_manifest("550e8400-e29b-51d4-a716-446655440000", &public, ""),
+        raw_manifest("A9AA9D04-3ECE-5567-8260-910930FF5E03", &public, ""),
         raw_manifest(
             &MACHINE_ID.to_string(),
-            "0000000000000000000000000000000000000000000000000000000000000000",
+            &"00".repeat(key.public_key().len()),
             "",
         ),
+        raw_manifest(&MACHINE_ID.to_string(), &public.to_ascii_uppercase(), ""),
+        raw_manifest(&MACHINE_ID.to_string(), &public, r#", "unknown":true"#),
         raw_manifest(
             &MACHINE_ID.to_string(),
-            &EXPECTED_PUBLIC_KEY.to_ascii_uppercase(),
-            "",
-        ),
-        raw_manifest(
-            &MACHINE_ID.to_string(),
-            EXPECTED_PUBLIC_KEY,
-            r#", "unknown":true"#,
-        ),
-        raw_manifest(
-            &MACHINE_ID.to_string(),
-            EXPECTED_PUBLIC_KEY,
+            &public,
             r#", "device_id":"550e8400-e29b-41d4-a716-446655440000""#,
         ),
-        EXPECTED_MANIFEST.replacen("\"format_version\":1", "\"format_version\":2", 1),
+        raw_manifest(&MACHINE_ID.to_string(), &public, "").replacen(
+            "\"format_version\":2",
+            "\"format_version\":1",
+            1,
+        ),
     ];
 
     for invalid in invalid_manifests {
         let directory = require_tempdir();
         let key_path = directory.path().join(CONTROL_KEY_NAME);
         let manifest_path = directory.path().join(CONTROL_MANIFEST_NAME);
-        write_owner_only(&key_path, &PUBLIC_TEST_KEY_DER);
+        write_owner_only(&key_path, encoded.as_ref());
         write_owner_only(&manifest_path, invalid.as_bytes());
 
         let result = load_or_create_identity(directory.path(), MACHINE_ID);
 
         assert!(matches!(result, Err(ControlIdentityError::Manifest)));
-        assert_eq!(require_read(&key_path), PUBLIC_TEST_KEY_DER);
+        assert_eq!(require_read(&key_path), encoded.as_ref());
         assert_eq!(require_read(&manifest_path), invalid.as_bytes());
         let entry_count = match fs::read_dir(directory.path()) {
             Ok(entries) => entries.count(),
@@ -224,7 +242,7 @@ fn enrollment_authority_is_durable_before_resume_becomes_possible() {
     assert_eq!(
         require_read(&manifest_path),
         format!(
-            r#"{{"format_version":1,"machine_hardware_id":"{MACHINE_ID}","control_public_key":"{}","device_id":"{DEVICE_ID}"}}"#,
+            r#"{{"format_version":2,"machine_hardware_id":"{MACHINE_ID}","control_public_key":"{}","device_id":"{DEVICE_ID}"}}"#,
             hex::encode(identity.key.public_key())
         )
         .as_bytes()
@@ -290,7 +308,8 @@ fn different_or_invalid_enrollment_authority_cannot_replace_active_manifest() {
 }
 
 #[test]
-fn durable_manifest_selects_enrollment_then_resume_with_the_same_key() {
+fn durable_manifest_selects_enrollment_then_resume_with_the_same_key()
+-> Result<(), natsume_workstation_protocol::ControlProofError> {
     let directory = require_tempdir();
     let mut identity = load_or_create_identity(directory.path(), MACHINE_ID)
         .unwrap_or_else(|error| panic!("control identity must be created: {error}"));
@@ -298,28 +317,23 @@ fn durable_manifest_selects_enrollment_then_resume_with_the_same_key() {
         challenge_nonce: (0_u8..32).collect(),
     };
 
-    let enrollment = identity.proof(&challenge, MACHINE_ID, EnrollmentEvidenceQuality::Strong);
+    let enrollment = identity.proof(&challenge, MACHINE_ID, EnrollmentEvidenceQuality::Strong)?;
     assert!(matches!(
         enrollment.purpose.as_ref(),
         Some(client_proof::Purpose::Enrollment(_))
     ));
-    assert_eq!(
-        verify_client_proof(&identity.key.public_key(), &challenge, &enrollment),
-        Ok(())
-    );
+    verify_client_proof(identity.key.public_key(), &challenge, &enrollment)?;
 
     identity
         .install_authority(&EnrollmentAuthority {
             device_id: DEVICE_ID.to_owned(),
         })
         .unwrap_or_else(|error| panic!("authority must be installed: {error}"));
-    let resume = identity.proof(&challenge, MACHINE_ID, EnrollmentEvidenceQuality::Strong);
+    let resume = identity.proof(&challenge, MACHINE_ID, EnrollmentEvidenceQuality::Strong)?;
     assert!(matches!(
         resume.purpose.as_ref(),
         Some(client_proof::Purpose::Resume(_))
     ));
-    assert_eq!(
-        verify_client_proof(&identity.key.public_key(), &challenge, &resume),
-        Ok(())
-    );
+    verify_client_proof(identity.key.public_key(), &challenge, &resume)?;
+    Ok(())
 }

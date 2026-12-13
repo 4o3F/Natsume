@@ -52,6 +52,10 @@ pub(crate) enum Error {
     WebSocket {
         source: tokio_tungstenite::tungstenite::Error,
     },
+    #[snafu(display("device identity proof failed"))]
+    ControlProof {
+        source: natsume_workstation_protocol::ControlProofError,
+    },
     #[snafu(display("TLS configuration failed"))]
     Tls { source: rustls::Error },
     #[snafu(display("HTTPS operation failed"))]
@@ -97,6 +101,7 @@ impl Error {
             Self::Invalid { code } | Self::Peer { code } => code,
             Self::WebSocket { .. } => "WEBSOCKET",
             Self::Tls { .. } => "TLS",
+            Self::ControlProof { .. } => "CONTROL_PROOF",
             Self::Http { source } if source.is_timeout() => "HTTPS_TIMEOUT",
             Self::Http { source } if source.is_connect() => "HTTPS_CONNECT",
             Self::Http { .. } => "HTTPS",
@@ -124,6 +129,7 @@ impl Error {
         matches!(
             self,
             Self::Io { .. }
+                | Self::ControlProof { .. }
                 | Self::Json { .. }
                 | Self::Metrics { .. }
                 | Self::Join { .. }

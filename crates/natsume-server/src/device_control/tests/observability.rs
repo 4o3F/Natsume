@@ -177,7 +177,7 @@ async fn dispatched_event_matches_the_canonical_target_written_to_the_socket() {
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(traces.clone()));
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x71; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x71)).await;
     let handle = fixture
         .runtime
         .device_control()
@@ -249,7 +249,7 @@ async fn a_closed_transport_does_not_emit_a_dispatch_event() {
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(traces.clone()));
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x72; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x72)).await;
     let handle = fixture
         .runtime
         .device_control()
@@ -328,7 +328,7 @@ async fn actual_event_changed_matches_journal_summaries_and_excludes_rejected_fr
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
     let control = fixture.runtime.device_control();
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x73; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x73)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) = replace_current_lease(control, device_id, outbound).await;
     let mut snapshot = valid_snapshot();
@@ -428,7 +428,7 @@ async fn backpressure_does_not_publish_a_second_actual_observation() {
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(traces.clone()));
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x74; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x74)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -463,7 +463,7 @@ async fn transient_ingest_failure_emits_actual_only_after_successful_retry() {
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(traces.clone()));
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x75; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x75)).await;
     let control = fixture.runtime.device_control();
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) = replace_current_lease(control, device_id, outbound).await;
@@ -507,7 +507,7 @@ async fn actual_digest_uses_the_resolved_target_even_when_the_report_is_unchange
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(traces.clone()));
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x76; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x76)).await;
     let control = fixture.runtime.device_control();
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) = replace_current_lease(control, device_id, outbound).await;

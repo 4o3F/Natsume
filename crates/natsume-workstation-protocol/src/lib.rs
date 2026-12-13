@@ -6,7 +6,7 @@ mod transcript;
 
 pub use target_digest::target_digest;
 pub use transcript::{
-    ProofVerificationError, client_proof_signing_digest, sign_client_proof, verify_client_proof,
+    CONTROL_PUBLIC_KEY_BYTES, ControlProofError, ControlSigningKey, verify_client_proof,
 };
 
 /// Accept only the image-selected Home template identifier.
@@ -21,7 +21,7 @@ pub fn valid_template_version(value: &str) -> bool {
 }
 
 /// Exact WebSocket subprotocol selected by both control peers.
-pub const CONTROL_SUBPROTOCOL: &str = "natsume.control.v3";
+pub const CONTROL_SUBPROTOCOL: &str = "natsume.control.v4";
 /// Exact HTTP route carrying Device control WebSocket upgrades.
 pub const CONTROL_ROUTE: &str = "/api/v2/device/control";
 /// Maximum encoded length of one Device Control `ErrorCode` token.

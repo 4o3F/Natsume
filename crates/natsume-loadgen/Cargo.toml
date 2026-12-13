@@ -13,7 +13,6 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 clap.workspace = true
-ed25519-dalek.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true

@@ -224,7 +224,7 @@ sh bench/vm/resilience-run.sh finish /absolute/output/final
 
 prepare 在 A 停服期间复制 data 到同变体下的 root-only 备份目录，把数据库位置及原权限记录为 A 本地 0600 元数据，再启动 Server/VM。现有备份不覆盖，下一批实验应先在 A 封存备份与本地元数据。R3 暂停 Daemon 调度、提交前台目标，取得业务库写锁后 SIGCONT；锁由 natsume-server 账号持有，7/36 秒后回滚，transient 单元另有自动超时保护。finally 恢复暂停进程。当前日志格式没有输出 db.transaction 的 span close，无法取得的 permit/pool/write-lock 数值需在报告中列出。
 
-R7 注册四台未绑定合成设备，seed=2026110417、座位 S11000 起；停止普通模拟器后，用 `control-probe.sh` 从 B 本地身份文件合法 Resume。探针实现最小 WebSocket/Protobuf 封装，按协议的 SHA-256 transcript 摘要签名；只输出固定阶段、错误类和计数，不导出密钥或完整 snapshot。两个设备在每 50ms 上报 ClientState 时分别 disable/revoke，终态保留。
+R7 注册四台未绑定合成设备，seed=2026110417、座位 S11000 起；停止普通模拟器后，用 `control-probe.sh` 从 B 本地身份文件合法 Resume。B 上执行探针的 `python3` 需要支持 ML-DSA-65 的 `cryptography`（已验证 51.0.1）。探针读取 loadgen 版本 2 的状态文件，用 ML-DSA-65 签署 `natsume.control.v4` 的重连消息，只输出固定阶段、错误类和计数。两个设备在每 50ms 上报 ClientState 时分别 disable/revoke，终态保留。
 
 R4 停服后只对 journal 文件和存在的 WAL/SHM 做只读 bind mount，不改业务库、Server 配置或原权限；Server 启动后观察 degraded，目标仍继续收敛。finally 卸载单独文件，等待 60 秒周期自动恢复，导出丢失计数与 journal_dropped 摘要。此方法覆盖打开失败，不覆盖磁盘预算暂停的 paused 路径。
 

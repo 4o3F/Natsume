@@ -1,7 +1,7 @@
 
 [package]
 name = "natsume-workstation-daemon"
-description = "Unprivileged Natsume startup identity, Ed25519-authenticated WSS control and local integration daemon"
+description = "Unprivileged Natsume startup identity, ML-DSA-65-authenticated WSS control and local integration daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,7 +19,6 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 base64.workspace = true
 clap.workspace = true
-ed25519-dalek.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true

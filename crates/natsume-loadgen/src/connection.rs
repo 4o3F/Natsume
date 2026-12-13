@@ -351,7 +351,7 @@ async fn send_proof(socket: &mut Socket, emulator: &Emulator) -> Result<()> {
         .ip()
         .to_canonical()
         .to_string();
-    let proof = emulator.identity.proof(&challenge, ip);
+    let proof = emulator.identity.proof(&challenge, ip)?;
     send(
         socket,
         Message::Binary(

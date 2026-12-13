@@ -360,6 +360,7 @@ impl DeviceControl {
             .map_err(|source| EnrollmentApprovalError::Authority {
                 source: std::sync::Arc::new(source),
             })?
+            .as_ref()
             .map(ControlAuthority::device_id);
         let (handle, mut fenced) = match current_device_id {
             Some(device_id) => {
@@ -426,7 +427,7 @@ impl DeviceControl {
         self: &Arc<Self>,
         _admission: &crate::lifecycle::Admission,
         machine_hardware_id: MachineHardwareId,
-        authority: ControlAuthority,
+        authority: &ControlAuthority,
         outbound: mpsc::Sender<super::OutboundSnapshot>,
     ) -> Result<Option<(Uuid, DeviceHandle)>, super::AdmissionUnavailable> {
         if self.registry.is_closed().await {
@@ -437,8 +438,8 @@ impl DeviceControl {
             .find_current_authority(machine_hardware_id)
             .await
             .inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device lease authority lookup failed"))
-            .ok()
-            != Some(Some(authority))
+            .ok().flatten().as_ref()
+            != Some(authority)
         {
             return Ok(None);
         }
@@ -459,7 +460,7 @@ impl DeviceControl {
         };
         let current = self.device.find_current_authority(machine_hardware_id).await
             .inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device lease authority lookup failed"));
-        if current.as_ref().ok() != Some(&Some(authority)) {
+        if current.as_ref().ok().and_then(Option::as_ref) != Some(authority) {
             let reason = match current {
                 Ok(Some(current)) => match current.device_state() {
                     crate::component::device::DeviceState::Disabled => DisconnectReason::Disabled,

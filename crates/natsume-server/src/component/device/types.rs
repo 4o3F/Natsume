@@ -1,5 +1,6 @@
-use std::{fmt, net::IpAddr};
+use std::{fmt, net::IpAddr, sync::Arc};
 
+use natsume_workstation_protocol::CONTROL_PUBLIC_KEY_BYTES;
 use snafu::Snafu;
 use uuid::{Uuid, Variant, Version};
 
@@ -60,20 +61,16 @@ impl MachineHardwareId {
     }
 }
 
-/// Exact Ed25519 public-key bytes selected by the verified proof boundary.
-///
-/// This type owns only the fixed byte representation. The protocol verifier is
-/// responsible for rejecting malformed or weak Ed25519 points before these
-/// bytes can become an authority candidate.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ControlPublicKey([u8; 32]);
+/// Share the exact ML-DSA-65 key across pending reviews and connection state.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ControlPublicKey(Arc<[u8]>);
 
 impl ControlPublicKey {
     pub(crate) fn parse(value: &[u8]) -> Option<Self> {
-        Some(Self(value.try_into().ok()?))
+        (value.len() == CONTROL_PUBLIC_KEY_BYTES).then(|| Self(Arc::from(value)))
     }
 
-    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 }
@@ -178,7 +175,7 @@ impl EvidenceQuality {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ControlAuthority {
     device_id: DeviceId,
     control_public_key: ControlPublicKey,
@@ -186,7 +183,7 @@ pub(crate) struct ControlAuthority {
 }
 
 impl ControlAuthority {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         device_id: DeviceId,
         control_public_key: ControlPublicKey,
         device_state: DeviceState,
@@ -201,15 +198,15 @@ impl ControlAuthority {
         })
     }
 
-    pub(crate) const fn device_id(self) -> DeviceId {
+    pub(crate) const fn device_id(&self) -> DeviceId {
         self.device_id
     }
 
-    pub(crate) const fn control_public_key(self) -> ControlPublicKey {
-        self.control_public_key
+    pub(crate) const fn control_public_key(&self) -> &ControlPublicKey {
+        &self.control_public_key
     }
 
-    pub(crate) const fn device_state(self) -> DeviceState {
+    pub(crate) const fn device_state(&self) -> DeviceState {
         self.device_state
     }
 }
@@ -410,13 +407,13 @@ mod tests {
 
     #[test]
     fn control_public_key_has_exact_length_and_redacted_debug() {
-        let canary = [0xA5; 32];
+        let canary = [0xA5; super::CONTROL_PUBLIC_KEY_BYTES];
         let key = ControlPublicKey::parse(&canary)
             .unwrap_or_else(|| panic!("a fixed-size control public key was rejected"));
         assert_eq!(key.as_bytes(), &canary);
         assert_eq!(format!("{key:?}"), "ControlPublicKey([REDACTED])");
-        assert!(ControlPublicKey::parse(&canary[..31]).is_none());
-        assert!(ControlPublicKey::parse(&[0_u8; 33]).is_none());
+        assert!(ControlPublicKey::parse(&canary[..canary.len() - 1]).is_none());
+        assert!(ControlPublicKey::parse(&[0_u8; super::CONTROL_PUBLIC_KEY_BYTES + 1]).is_none());
     }
 
     #[test]

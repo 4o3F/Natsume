@@ -94,7 +94,7 @@ impl DeviceComponent {
                     return Ok(());
                 };
                 if device.state() != DeviceState::Enabled
-                    || db::find_current_for_device(transaction, &device_id)?
+                    || db::find_current_for_device(transaction, &device_id)?.as_ref()
                         != Some(authority.control_public_key())
                 {
                     return Ok(());
@@ -227,7 +227,7 @@ impl DeviceComponent {
         match authority::activate(
             &self.database,
             evidence.machine_hardware_id(),
-            evidence.candidate_public_key(),
+            evidence.candidate_public_key().clone(),
             evidence.evidence_quality(),
         )
         .await

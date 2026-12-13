@@ -630,6 +630,8 @@ curl --show-error --silent --output /dev/null --write-out '%{http_code}\n' \
 
 ### 7.5 注册审批与绑定
 
+新实例使用配套的 Server 和 Client，控制子协议为 `natsume.control.v4`。工作站首次启动时各自生成 ML-DSA-65 密钥。制作母盘时保持 `/var/lib/natsume/control` 为空。首次注册和重连都使用本机私钥签名。若 WebSocket 升级返回 `incompatible_device_control_protocol`，请核对 Server 和 Client 的构建版本。
+
 批量自动注册时，在 Web **Enrollment → Enrollment window** 点击 **Open window**，等待状态变为 **Open**。Server 会自动批准新请求和当前在线的待审请求；随后在 **Devices** 检查注册结果。若提交失败，先根据页面错误排查。
 
 也可在 **Server 管理员终端，使用 5.3 节变量与管理员 cookie** 执行：

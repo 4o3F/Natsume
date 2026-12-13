@@ -220,7 +220,7 @@ Runtime Config 的 DOMjudge HTTPS origin 只由Server部署配置提供和修改
 | 边界 | 认证 | 失败策略 |
 |---|---|---|
 | Operator → Server | 数据库中的 Operator session 与固定角色 | 拒绝，按可观测性规则记录诊断结果 |
-| Device → Server | pinned server-auth TLS + connection challenge + Ed25519 proof | protobuf 前后均 fail closed |
+| Device → Server | 固定信任根的 TLS 1.3、单次随机挑战和 ML-DSA-65 设备签名 | protobuf 前后均 fail closed |
 | Daemon → Helper | system D-Bus policy + 封闭方法 | 拒绝，不降级 |
 | Agent ↔ Daemon | 总线调用者 PID/UID + 精确 waiting boot/session + typed IPC | stale Session/lease 失效 |
 | Browser → Caddy | loopback HTTPS | BLOCKED 或不可用 |
@@ -373,26 +373,24 @@ Level 和 Transition 都属于 Concrete Target。
 
 ### 8.1 Transport
 
-Operator HTTPS 与 Device WSS 可以共用一个 Server listener。Device 只连接固定 `/api/v2/device/control` route，并使用唯一 pinned `natsume.control.v3` WSS subprotocol。 每个完成重组的 Protobuf frame 最多 65,536 bytes。这个上限同时适用于 Handshake 与 Active frame。一个 wire generation 只有一个 descriptor，不维持旧/新双栈。
+Operator HTTPS 与 Device WSS 共用 Server 监听端口。工作站使用固定的 Control CA 校验服务端证书，TLS 1.3 优先协商混合密钥交换组 `X25519MLKEM768`。控制连接两端启用 `TCP_NODELAY`，及时发送握手和状态消息。工作站控制连接只使用 `/api/v2/device/control` 和唯一的 WebSocket 子协议 `natsume.control.v4`。Server 在升级前拒绝其他版本和混合版本列表。握手和连接建立后每条重组的 Protobuf 消息上限均为 65,536 字节。
 
-`ClientProof.signature` 是 Ed25519 对下列 32-byte SHA-256 digest 的签名：
+`ClientProof.signature` 使用 [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) 定义的 ML-DSA-65，签名长 3,309 字节。签名上下文为空，直接签署下列字节序列。
 
 ```text
-SHA-256(
-    "NATSUME-DEVICE-CONTROL-CLIENT-PROOF\0" ||
-    0x01 ||
-    UTF-8("/api/v2/device/control") || 0x00 ||
-    UTF-8("natsume.control.v3") || 0x00 ||
-    challenge_nonce ||
-    public_key ||
-    purpose ||
-    UTF-8(machine_hardware_id)
-)
+"NATSUME-DEVICE-CONTROL-CLIENT-PROOF\0" ||
+0x02 ||
+UTF-8("/api/v2/device/control") || 0x00 ||
+UTF-8("natsume.control.v4") || 0x00 ||
+challenge_nonce ||
+public_key ||
+purpose ||
+UTF-8(machine_hardware_id)
 ```
 
-`challenge_nonce`和`public_key`分别固定为exact 32 bytes，`purpose`固定为单字节： Enrollment是`0x01`，Resume是`0x02`，缺失purpose非法；canonical Machine Hardware ID 固定为36-byte ASCII并位于末尾。因此字段边界不使用length prefix。两种purpose使用完全 相同的transcript，没有Enrollment专属后缀；签名端从private key推导`public_key`， Enrollment验签使用proof内exact `candidate_public_key`，Resume验签使用Server数据库 选出的current control public key。
+每条连接只接受一次证明。`challenge_nonce` 是 Server 为本次连接生成的 32 字节随机数，`public_key` 是 1,952 字节的原始公钥。`purpose` 占一个字节，注册为 `0x01`，重连为 `0x02`。机器硬件编号使用规范的 36 字节 ASCII UUID。签名端从本机私钥派生公钥。注册时，Server 使用请求中的 `candidate_public_key` 验签。重连时，Server 按机器硬件编号从数据库选择当前公钥验签，并检查设备状态。
 
-transcript不依赖Prost或任意收到的wire bytes。Daemon/Agent版本、可选`client_ip`和Enrollment evidence quality是经TLS传输的自报metadata，不属于identity proof。`client_ip`取本条控制连接的本地socket IP， 缺失表示本次连接未上报；提供时必须是合法IP literal，Server按地址值规范化（含IPv4-mapped IPv6）。 该可选字段与现有`natsume.control.v3`兼容。协议crate统一transcript、 签名和strict verification，但不选择authority key，也不校验Enrollment/Resume的业务 presence、ID、版本或状态组合。
+协议库按上述顺序构造签名消息。Daemon 和 Agent 版本、可选的 `client_ip` 和注册证据质量是通过 TLS 上报的辅助信息，不参与签名。`client_ip` 取自本次控制连接的本地地址，缺失表示本次未上报。提供的值必须是合法的 IP 地址，Server 会将映射到 IPv6 的 IPv4 地址还原成 IPv4。
 
 成功升级后：
 
@@ -444,7 +442,7 @@ Server另外从proof context取得Machine Hardware ID和版本信息。Client必
 11. Client crash-safe安装新authority manifest后回显exact `EnrollmentAuthority`；Server验证后建立lease并发送`SessionReady`。
 12. activation commit后、Client安装前发生断联或Server重启时，Client用同一candidate key重新proof；Server按第2条重放authority。
 
-Client 本地 control manifest 以 exact Ed25519 public key 标识 authority，并与私钥文件重新派生的公钥比较，不另建 `ControlKeyId`。
+工作站首次启动时在本机生成 ML-DSA-65 密钥，将私钥以 PKCS#8 DER 格式保存到 `/var/lib/natsume/control/control-key-1.pk8`。同目录的 `manifest.json` 使用格式版本 2，以小写十六进制保存完整公钥。两个文件权限均为 `0600`。每次加载时，Daemon 从私钥派生公钥并核对清单和硬件编号。密钥损坏或清单不匹配时停止启动，保留原文件。
 
 Panel只使用Server生成的`review_id`访问pending registry；该ID不进入Device Proto，也不作为业务恢复状态落库，仅在journal中用于关联review事件。Server重启清空所有pending review并把Provisioning window恢复为closed；未提交的注册请求随Client重连重新进入人工审批。
 
@@ -1483,7 +1481,7 @@ Daemon 独立处理展示：完整目标验证成功后立即发布文字，后�
 
 启动从匹配归属的缓存恢复并标离线；有效控制握手后仍须完整当前快照才能取消离线。断线保留画面；解绑先原子持久化空记录，再清除文字与图片选择；换绑立即显示新资料和默认图。HTTP/解码完成时重新验证展示代次、归属、Binding 和学校，旧下载不能覆盖新展示。缓存损坏降级为默认图或通用 waiting；缓存写入失败明确报错并关闭当前控制连接，不能声称已保存新状态。缓存不授予访问、不产生 Binding 输入，也不恢复控制 lease。
 
-SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 4，WSS 只接受 `natsume.control.v3`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
+SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 4，WSS 只接受 `natsume.control.v4`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
 
 客户端全屏内容采用平面黑白网格：Binding 和诊断使用 1920×1440 浅色设计画布，Waiting 使用 1920×1080 深色画布，按实际窗口等比缩放并居中，不改变原生全屏尺寸确认。统一横向页头显示 Project Natsume、圆形头像和作者 ID 4o3F，离线文字与方形标记位于右上角。已绑定 Waiting 左侧展示学校 Logo、双语校名及大字号双语队名，右侧突出座位号；单一语言不重复显示，长名称可缩小字体、换行和滚动完整阅读，座位号保持独立可见。通用等待仍支持随包占位图。打包阶段从公开 Gravatar 资料拉取 512×512 头像，作为 Client Deb 的只读文件交付，Agent 仅在窗口创建时本地加载，不依赖运行时联网。保留原始头像像素，按当前设计画布缩放和窗口 DPI 对应的物理直径使用 Lanczos3 下采样；尺寸变化从原图重新生成，尺寸未变复用缓存，不累计缩小，不固定预缩为 56×56。页头竖向分隔线保持 32 个设计单位高，在 56 单位页头内垂直居中，不随布局拉伸。
 

@@ -7,8 +7,7 @@ if [ "${NATSUME_BENCH_RENDERED:-}" != 1 ]; then
 fi
 exec python3 - "$@" <<'PY'
 import base64, hashlib, json, os, pathlib, select, socket, ssl, struct, sys, time
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 
 def emit(event, **values):
@@ -77,7 +76,7 @@ seconds = int(sys.argv[3])
 interval = float(sys.argv[4]) if len(sys.argv) > 4 else 0.05
 assert mode in ["flood", "slow"] and 1 <= seconds <= 600 and 0.001 <= interval <= 1
 state = json.loads(state_path.read_text())
-assert state["device_id"] and state["local"]
+assert state["version"] == 2 and state["device_id"] and state["local"]
 context = ssl.create_default_context(cafile="@BENCH_AUTH_DIR@/control-ca.crt")
 raw = socket.create_connection(
     ("@BENCH_CONTROL_HOST@", @BENCH_CONTROL_PORT@), timeout=10
@@ -90,7 +89,7 @@ s.sendall(
     (
         "GET /api/v2/device/control HTTP/1.1\r\nHost: @BENCH_CONTROL_HOST@:@BENCH_CONTROL_PORT@\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
         + key
-        + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: natsume.control.v3\r\n\r\n"
+        + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: natsume.control.v4\r\n\r\n"
     ).encode()
 )
 buffer = b""
@@ -145,15 +144,13 @@ try:
     assert op == 2
     nonce = parse(parse(b)[1])[1]
     assert len(nonce) == 32
-    private = Ed25519PrivateKey.from_private_bytes(bytes(state["control_key"]))
-    public = private.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw
-    )
+    private = MLDSA65PrivateKey.from_seed_bytes(bytes(state["control_key"]))
+    public = private.public_key().public_bytes_raw()
     transcript = (
         b"NATSUME-DEVICE-CONTROL-CLIENT-PROOF\0"
-        + b"\x01"
+        + b"\x02"
         + b"/api/v2/device/control\0"
-        + b"natsume.control.v3\0"
+        + b"natsume.control.v4\0"
         + nonce
         + public
         + b"\x02"
@@ -163,7 +160,7 @@ try:
         field(1, b"2.12.0")
         + field(2, b"2.12.0")
         + field(3, state["hardware_id"].encode())
-        + field(4, private.sign(hashlib.sha256(transcript).digest()))
+        + field(4, private.sign(transcript))
         + field(6, b"")
     )
     send(2, field(1, proof))

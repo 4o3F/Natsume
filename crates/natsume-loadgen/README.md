@@ -4,7 +4,7 @@
 
 ## 准备服务器与名单
 
-先按 [部署手册](../../docs/operations-deployment.zh-CN.md) 配置并启动测试服务器。HEAD 和 v2.10.3 的初始管理员均通过 `natsume-server bootstrap` 在控制终端提示输入登录名、密码和确认密码；两版均没有初始管理员的非交互 CLI 或公开 HTTP 创建入口。这是首次部署需要手动执行的一步，之后 setup 使用现有管理员登录。
+先按 [部署手册](../../docs/operations-deployment.zh-CN.md) 配置支持 `natsume.control.v4` 和 ML-DSA-65 的测试服务器。首次部署时在控制终端执行 `natsume-server bootstrap`，按提示输入管理员登录名、密码和确认密码。启动服务后，setup 使用该管理员登录。
 
 ```sh
 natsume-server bootstrap
@@ -25,7 +25,7 @@ cargo build -p natsume-loadgen
 
 setup 依次登录、生成合成 WebP、生成 XLSX 与座位 CSV、预览并提交名单、打开自动审批窗口、检查组织数量和全部 Logo 的 HTTPS 可读性。省略 `--schools` 时使用 `ceil(teams / 3)`。`--output-dir` 必须是新目录；现有同名合成 Logo 不会被覆盖，失败后检查已完成步骤再选择新的测试目录。输出包含 `roster.xlsx` 和单列 `seats.csv`，账号格式为 `synthetic00000`、座位为 `S00000`。
 
-两版均没有 Logo 上传 HTTP 接口。`--logo-directory` 必须对应 Server 的 `storage.organization_logos`，远程服务器可通过已挂载的目录安排文件；Server 用户需要读取权限。文件按 `Synthetic School 00000.webp` 命名，权限 0644。默认 256×256、120832 字节（118 KiB），支持 16–2048 的方形尺寸和 1 KiB–8 MiB 的偶数字节数；编码图像加上 RIFF chunk header 必须能装入所选字节预算。图像使用现有 workspace `image` 的 WebP 无损编码器，追加合法 RIFF `JUNK` chunk 得到精确传输大小。这个参数模拟现场全部 WebP、约 1033 份学校 Logo、平均约 118 KB 的流量配置；如需 1033 个学校，可设置 `--teams 3099 --schools 1033`，运行时仍需考虑服务器连接上限。
+Server 从本地目录读取 Logo。`--logo-directory` 必须对应 Server 的 `storage.organization_logos`，远程服务器可通过已挂载的目录安排文件；Server 用户需要读取权限。文件按 `Synthetic School 00000.webp` 命名，权限 0644。默认 256×256、120832 字节（118 KiB），支持 16–2048 的方形尺寸和 1 KiB–8 MiB 的偶数字节数；编码图像加上 RIFF chunk header 必须能装入所选字节预算。图像使用现有 workspace `image` 的 WebP 无损编码器，追加合法 RIFF `JUNK` chunk 得到精确传输大小。这个参数模拟现场全部 WebP、约 1033 份学校 Logo、平均约 118 KB 的流量配置；如需 1033 个学校，可设置 `--teams 3099 --schools 1033`，运行时仍需考虑服务器连接上限。
 
 也可让 setup 与 run 读取同一个 `--scenario`；setup 从中读取 `devices`、`schools`、`logo_bytes` 和 `logo_dimension`。场景中给出的值覆盖同名用途的命令行值，未给出的值使用命令行或默认值。
 
@@ -39,7 +39,7 @@ setup 依次登录、生成合成 WebP、生成 XLSX 与座位 CSV、预览并�
   --scenario crates/natsume-loadgen/scenarios/S3-contest.toml
 ```
 
-`--seat-plan` 是可选 `seat_code` 表头的单列 CSV，支持引号和转义引号，保留座位文本与前导零，第 i 行分配给第 i 台设备，座位不得重复。`--state-dir` 使用进程锁，包含测试私钥，需限制访问。复用同一 state-dir、seed、设备序号与座位分配时执行 Resume；每次使用新的 output-dir。硬件 UUID、控制测试密钥与随机调度由 seed 推导，Gateway P-256 密钥来自系统随机源。Ctrl+C 取消任务并完成 gzip 写入。
+`--seat-plan` 是可选 `seat_code` 表头的单列 CSV，支持引号和转义引号，保留座位文本与前导零，第 i 行分配给第 i 台设备，座位不得重复。`--state-dir` 使用进程锁，包含测试私钥，需限制访问。复用同一 state-dir、seed、设备序号与座位分配时执行 Resume；每次使用新的 output-dir。状态文件使用版本 2。硬件 UUID、ML-DSA-65 测试密钥与随机调度由 seed 推导，Gateway P-256 密钥来自系统随机源。每台模拟设备在加载时展开一次签名密钥，并在 `natsume.control.v4` 注册和重连时复用。Ctrl+C 取消任务并完成 gzip 写入。
 
 `--arrival uniform --ramp 60s` 把第 i 台设备的循环启动安排在 `i × ramp / (devices−1)`；启动后还执行默认 0–5 秒的 daemon 首次连接随机等待。因此最后一次首连可能晚于 ramp。`--arrival all-at-once` 同时启动设备循环，要求 ramp 为零，仍保留首次随机等待。duration 从最后一个计划启动时间开始计算，包含握手、重连和 Operator 工作；场景事件时间从整个 run 开始计算。时长使用整数加 `ms`、`s`、`m`、`h`，上限 7 天。
 
@@ -106,11 +106,11 @@ S3 从 waiting 状态开始。若复用已处于 contest 的 fleet，应先用 w
 
 Session、Home、Power、Caddy 和凭据安装由本地状态模拟，资源延迟可配置；Power Accepted 后设备任务继续。Logo 只读取有上限的完整 HTTP 响应并保存 ETag，不解码、不缓存图像内容；每组织缓存会保留多个学校，daemon 只保留当前展示绑定的图片。合成 WebP 的 padding 控制流量大小，其图像解码工作量与现场图片不同。Operator 会话按配置轮询全部上述列表，使用串行请求，导出完整读入内存后丢弃，忽略浏览器渲染与缓存；定时事件等待上一次 HTTP 响应后继续执行。已完成资源 epoch 单调保存，完整实际桌面故障与物理输出不在模拟范围内。
 
-Server 两版 TLS listener 均固定最多 1024 条连接，WSS、Logo HTTP 和 Operator HTTP 共用预算；扩大设备数前需要考虑这一限制。负载生成器的同机 CPU、磁盘持久化和调度也会进入本地耗时。
+Server 的 [TLS 监听器](../natsume-server/src/tls.rs) 最多允许 2,048 条连接，WSS、Logo HTTP 和 Operator HTTP 共用这一额度。负载生成器的同机 CPU、磁盘持久化和调度也会进入本地耗时。
 
-## 两版兼容与本地验证
+## 历史版本的对照测试（2026-11-03）
 
-对比对象为 HEAD `ed78c90` 与 v2.10.3 tag `8a74e5e`（指向 commit `8d5f5d0`）。对照 HEAD 的 `crates/natsume-server/src/http/handler/` 与 v2.10.3 的 `server/src/http/handler/`：session、target_submission、import、contest/organization、provisioning、device/lifecycle 的 HTTP 请求字段、Cookie 名称、preview token 与目标 receipt 结构保持兼容。
+当时的对比对象为 HEAD `ed78c90` 与 v2.10.3 tag `8a74e5e`（指向 commit `8d5f5d0`）。对照 HEAD 的 `crates/natsume-server/src/http/handler/` 与 v2.10.3 的 `server/src/http/handler/`：session、target_submission、import、contest/organization、provisioning、device/lifecycle 的 HTTP 请求字段、Cookie 名称、preview token 与目标 receipt 结构保持兼容。
 
 | 差异 | loadgen 处理 |
 | --- | --- |

@@ -1,14 +1,7 @@
 use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt as _, path::Path};
 
-use ed25519_dalek::{
-    SigningKey,
-    pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _},
-};
-use natsume_workstation_protocol::{
-    generated::{ClientProof, ServerChallenge},
-    sign_client_proof,
-};
-use zeroize::{Zeroize as _, Zeroizing};
+use natsume_workstation_protocol::ControlSigningKey;
+use zeroize::Zeroizing;
 
 use crate::atomic_write::{AtomicWriteError, WritePolicy, atomic_write};
 
@@ -16,25 +9,7 @@ use super::ControlIdentityError;
 
 const CONTROL_KEY_MODE: u32 = 0o600;
 
-pub(super) struct ControlKey {
-    signing_key: SigningKey,
-}
-
-impl ControlKey {
-    pub(super) fn public_key(&self) -> [u8; 32] {
-        self.signing_key.verifying_key().to_bytes()
-    }
-
-    pub(super) fn sign_proof(
-        &self,
-        challenge: &ServerChallenge,
-        proof: ClientProof,
-    ) -> ClientProof {
-        sign_client_proof(&self.signing_key, challenge, proof)
-    }
-}
-
-pub(super) fn load(path: &Path) -> Result<Option<ControlKey>, ControlIdentityError> {
+pub(super) fn load(path: &Path) -> Result<Option<ControlSigningKey>, ControlIdentityError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -45,30 +20,27 @@ pub(super) fn load(path: &Path) -> Result<Option<ControlKey>, ControlIdentityErr
     }
 
     let encoded = Zeroizing::new(fs::read(path).map_err(|_| ControlIdentityError::ControlKey)?);
-    let signing_key =
-        SigningKey::from_pkcs8_der(&encoded).map_err(|_| ControlIdentityError::ControlKey)?;
-    Ok(Some(ControlKey { signing_key }))
+    ControlSigningKey::from_pkcs8(&encoded)
+        .map(Some)
+        .map_err(|_| ControlIdentityError::ControlKey)
 }
 
-pub(super) fn create_or_load(path: &Path) -> Result<ControlKey, ControlIdentityError> {
-    let mut seed = [0_u8; 32];
-    if getrandom::fill(&mut seed).is_err() {
-        seed.zeroize();
-        return Err(ControlIdentityError::ControlKeyEntropy);
-    }
-    let signing_key = SigningKey::from_bytes(&seed);
-    seed.zeroize();
-
+pub(super) fn create_or_load(path: &Path) -> Result<ControlSigningKey, ControlIdentityError> {
+    let signing_key = {
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|_| ControlIdentityError::ControlKeyEntropy)?;
+        ControlSigningKey::from_seed(&seed).map_err(|_| ControlIdentityError::ControlKey)?
+    };
     let encoded = signing_key
-        .to_pkcs8_der()
+        .to_pkcs8()
         .map_err(|_| ControlIdentityError::ControlKeyEncoding)?;
     match atomic_write(
         path,
-        encoded.as_bytes(),
+        encoded.as_ref(),
         CONTROL_KEY_MODE,
         WritePolicy::CreateOnly,
     ) {
-        Ok(()) => Ok(ControlKey { signing_key }),
+        Ok(()) => Ok(signing_key),
         Err(AtomicWriteError::Conflict) => {
             load(path)?.ok_or(ControlIdentityError::ControlKeyPersistence)
         }

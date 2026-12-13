@@ -1,8 +1,11 @@
 use std::path::Path;
 
-use natsume_workstation_protocol::generated::{
-    ClientProof, EnrollmentAttempt, EnrollmentAuthority, EnrollmentEvidenceQuality, ResumeSession,
-    ServerChallenge, client_proof,
+use natsume_workstation_protocol::{
+    ControlProofError, ControlSigningKey,
+    generated::{
+        ClientProof, EnrollmentAttempt, EnrollmentAuthority, EnrollmentEvidenceQuality,
+        ResumeSession, ServerChallenge, client_proof,
+    },
 };
 use snafu::Snafu;
 use uuid::{Uuid, Variant, Version};
@@ -72,7 +75,7 @@ pub(crate) enum ControlLoopError {
 /// The private key never leaves this type. A present Device ID means the exact
 /// Enrollment authority was installed crash-safely and Resume is now required.
 pub(crate) struct ControlIdentity {
-    key: key::ControlKey,
+    key: ControlSigningKey,
     manifest: manifest::ControlManifest,
     manifest_path: std::path::PathBuf,
 }
@@ -83,7 +86,7 @@ impl ControlIdentity {
         challenge: &ServerChallenge,
         machine_hardware_id: Uuid,
         evidence_quality: EnrollmentEvidenceQuality,
-    ) -> ClientProof {
+    ) -> Result<ClientProof, ControlProofError> {
         let purpose = match self.manifest.device_id() {
             Some(_) => client_proof::Purpose::Resume(ResumeSession {}),
             None => client_proof::Purpose::Enrollment(EnrollmentAttempt {
@@ -91,7 +94,7 @@ impl ControlIdentity {
                 evidence_quality: evidence_quality.into(),
             }),
         };
-        self.key.sign_proof(
+        self.key.sign_client_proof(
             challenge,
             ClientProof {
                 daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -145,7 +148,7 @@ fn reconcile_identity(
     key_path: &Path,
     manifest_path: &Path,
     machine_hardware_id: Uuid,
-    control_key: Option<key::ControlKey>,
+    control_key: Option<ControlSigningKey>,
     stored_manifest: Option<manifest::ControlManifest>,
 ) -> Result<ControlIdentity, ControlIdentityError> {
     let key = match control_key {

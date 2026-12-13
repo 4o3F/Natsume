@@ -42,6 +42,7 @@ argon2 = { version = "0.6", default-features = false, features = [
   "alloc",
   "password-hash"
 ] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = [
   "http1",
   "json",

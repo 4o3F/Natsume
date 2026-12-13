@@ -126,7 +126,11 @@ async fn send_proof(
     diagnostics.update(|report| {
         report.connection.local_ip = Some(local_address.ip().to_canonical().to_string());
     });
-    let mut proof = identity.proof(challenge, machine_hardware_id, evidence_quality);
+    let mut proof = identity.proof(challenge, machine_hardware_id, evidence_quality)
+        .map_err(|error| {
+            tracing::warn!(error = %snafu::Report::from_error(error), "Device proof signing failed");
+            DiagnosticCode::ControlKeyInvalid
+        })?;
     proof.client_ip = Some(local_address.ip().to_canonical().to_string());
     if !send(
         socket,
@@ -978,11 +982,11 @@ mod tests {
         let Some(client_proof::Purpose::Enrollment(enrollment)) = &proof.purpose else {
             return Err("missing enrollment".into());
         };
-        let public_key: [u8; 32] = enrollment.candidate_public_key.as_slice().try_into()?;
-        assert_eq!(
-            natsume_workstation_protocol::verify_client_proof(&public_key, &challenge, &proof),
-            Ok(())
-        );
+        natsume_workstation_protocol::verify_client_proof(
+            &enrollment.candidate_public_key,
+            &challenge,
+            &proof,
+        )?;
         server.close(None).await?;
         let (outcome, diagnostics) = task.await?;
         assert!(matches!(outcome?, HandshakeOutcome::Retry));

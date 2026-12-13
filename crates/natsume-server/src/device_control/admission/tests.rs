@@ -1,10 +1,10 @@
-use ed25519_dalek::SigningKey;
+use super::super::tests::fixture_key;
 use natsume_workstation_protocol::{
+    ControlSigningKey,
     generated::{
         ClientHandshakeEnvelope, ClientProof, EnrollmentAttempt, EnrollmentAuthority,
         EnrollmentEvidenceQuality, ResumeSession, client_handshake_envelope, client_proof,
     },
-    sign_client_proof,
 };
 
 use crate::component::device::{
@@ -19,7 +19,7 @@ const CHALLENGE_NONCE: [u8; 32] = [0xA5; 32];
 
 #[test]
 fn client_ip_is_optional_normalized_metadata_for_both_proof_purposes() {
-    let key = SigningKey::from_bytes(&[0x11; 32]);
+    let key = fixture_key(0x11);
     for mut proof in [enrollment_proof(&key), resume_proof(&key)] {
         assert_eq!(
             proof_window()
@@ -66,15 +66,16 @@ fn unsigned_proof(purpose: client_proof::Purpose) -> ClientProof {
     }
 }
 
-fn signed_proof(signing_key: &SigningKey, purpose: client_proof::Purpose) -> ClientProof {
+fn signed_proof(signing_key: &ControlSigningKey, purpose: client_proof::Purpose) -> ClientProof {
     let window = proof_window();
-    sign_client_proof(
-        signing_key,
-        window
-            .server_challenge()
-            .unwrap_or_else(|| panic!("a fresh proof window had no challenge")),
-        unsigned_proof(purpose),
-    )
+    signing_key
+        .sign_client_proof(
+            window
+                .server_challenge()
+                .unwrap_or_else(|| panic!("a fresh proof window had no challenge")),
+            unsigned_proof(purpose),
+        )
+        .unwrap_or_else(|error| panic!("sign proof: {error}"))
 }
 
 fn proof_envelope(proof: ClientProof) -> ClientHandshakeEnvelope {
@@ -83,15 +84,15 @@ fn proof_envelope(proof: ClientProof) -> ClientHandshakeEnvelope {
     }
 }
 
-fn resume_proof(signing_key: &SigningKey) -> ClientProof {
+fn resume_proof(signing_key: &ControlSigningKey) -> ClientProof {
     signed_proof(signing_key, client_proof::Purpose::Resume(ResumeSession {}))
 }
 
-fn enrollment_proof(signing_key: &SigningKey) -> ClientProof {
+fn enrollment_proof(signing_key: &ControlSigningKey) -> ClientProof {
     signed_proof(
         signing_key,
         client_proof::Purpose::Enrollment(EnrollmentAttempt {
-            candidate_public_key: signing_key.verifying_key().to_bytes().to_vec(),
+            candidate_public_key: signing_key.public_key().to_vec(),
             evidence_quality: EnrollmentEvidenceQuality::Strong.into(),
         }),
     )
@@ -128,7 +129,7 @@ fn fresh_proof_windows_own_distinct_exact_length_challenges() {
 
 #[test]
 fn first_submission_consumes_the_unique_proof_window() {
-    let signing_key = SigningKey::from_bytes(&[0x11; 32]);
+    let signing_key = fixture_key(0x11);
     let proof = resume_proof(&signing_key);
     let mut window = proof_window();
     assert!(matches!(
@@ -156,7 +157,7 @@ fn malformed_first_submission_also_consumes_the_proof_window() {
 
 #[test]
 fn enrollment_verifies_the_candidate_key_and_builds_review_evidence() {
-    let candidate_key = SigningKey::from_bytes(&[0x22; 32]);
+    let candidate_key = fixture_key(0x22);
     let mut window = proof_window();
     let Ok(ProofSubmission::Enrollment(enrollment)) =
         window.submit(proof_envelope(enrollment_proof(&candidate_key)))
@@ -170,18 +171,18 @@ fn enrollment_verifies_the_candidate_key_and_builds_review_evidence() {
     );
     assert_eq!(
         evidence.candidate_public_key().as_bytes(),
-        &candidate_key.verifying_key().to_bytes()
+        candidate_key.public_key()
     );
     assert_eq!(evidence.evidence_quality(), EvidenceQuality::Strong);
     assert_eq!(evidence.daemon_version(), "2.0.0");
     assert_eq!(evidence.agent_version(), "2.0.0-rc.1+packaging.7");
 
-    let wrong_key = SigningKey::from_bytes(&[0x23; 32]);
+    let wrong_key = fixture_key(0x23);
     let mut invalid = enrollment_proof(&candidate_key);
     let Some(client_proof::Purpose::Enrollment(attempt)) = invalid.purpose.as_mut() else {
         panic!("Enrollment fixture lost its purpose");
     };
-    attempt.candidate_public_key = wrong_key.verifying_key().to_bytes().to_vec();
+    attempt.candidate_public_key = wrong_key.public_key().to_vec();
     let mut window = proof_window();
     assert!(matches!(
         window.submit(proof_envelope(invalid)),
@@ -190,8 +191,34 @@ fn enrollment_verifies_the_candidate_key_and_builds_review_evidence() {
 }
 
 #[test]
+fn enrollment_rejects_ed25519_lengths_and_consumes_the_challenge() {
+    let key = fixture_key(0x22);
+    let mut short_key = enrollment_proof(&key);
+    let Some(client_proof::Purpose::Enrollment(attempt)) = short_key.purpose.as_mut() else {
+        panic!("Enrollment fixture lost its purpose");
+    };
+    attempt.candidate_public_key.truncate(32);
+    let mut window = proof_window();
+    assert!(matches!(
+        window.submit(proof_envelope(short_key)),
+        Err(AdmissionError::InvalidCandidatePublicKey)
+    ));
+    let mut short_signature = enrollment_proof(&key);
+    short_signature.signature.truncate(64);
+    let mut window = proof_window();
+    assert!(matches!(
+        window.submit(proof_envelope(short_signature)),
+        Err(AdmissionError::ProofRejected)
+    ));
+    assert!(matches!(
+        window.submit(proof_envelope(enrollment_proof(&key))),
+        Err(AdmissionError::ProofWindowConsumed)
+    ));
+}
+
+#[test]
 fn proof_semantics_reject_invalid_identity_purpose_and_quality() {
-    let signing_key = SigningKey::from_bytes(&[0x31; 32]);
+    let signing_key = fixture_key(0x31);
 
     let mut missing = unsigned_proof(client_proof::Purpose::Resume(ResumeSession {}));
     missing.purpose = None;
@@ -223,10 +250,10 @@ fn proof_semantics_reject_invalid_identity_purpose_and_quality() {
 
 #[test]
 fn resume_verifies_the_selected_current_enabled_authority() {
-    let signing_key = SigningKey::from_bytes(&[0x41; 32]);
+    let signing_key = fixture_key(0x41);
     let device_id =
         DeviceId::parse(DEVICE_ID).unwrap_or_else(|| panic!("Device fixture ID was invalid"));
-    let control_public_key = ControlPublicKey::parse(&signing_key.verifying_key().to_bytes())
+    let control_public_key = ControlPublicKey::parse(signing_key.public_key())
         .unwrap_or_else(|| panic!("control-key fixture was invalid"));
 
     let mut window = proof_window();
@@ -236,9 +263,12 @@ fn resume_verifies_the_selected_current_enabled_authority() {
         panic!("Resume fixture was rejected before authority selection");
     };
     assert_eq!(resume.machine_hardware_id().as_text(), MACHINE_HARDWARE_ID);
-    let authority = ControlAuthority::new(device_id, control_public_key, DeviceState::Enabled)
-        .unwrap_or_else(|| panic!("enabled authority fixture was rejected"));
-    assert!(matches!(resume.verify_authority(Some(authority)), Ok(actual) if actual == authority));
+    let authority =
+        ControlAuthority::new(device_id, control_public_key.clone(), DeviceState::Enabled)
+            .unwrap_or_else(|| panic!("enabled authority fixture was rejected"));
+    assert!(
+        matches!(resume.verify_authority(Some(authority.clone())), Ok(actual) if actual == authority)
+    );
 
     let mut window = proof_window();
     let Ok(ProofSubmission::Resume(resume)) =
@@ -258,7 +288,7 @@ fn resume_verifies_the_selected_current_enabled_authority() {
 
 #[test]
 fn enrollment_ready_requires_the_exact_authority_echo() {
-    let signing_key = SigningKey::from_bytes(&[0x51; 32]);
+    let signing_key = fixture_key(0x51);
     let device_id =
         DeviceId::parse(DEVICE_ID).unwrap_or_else(|| panic!("Device fixture ID was invalid"));
     let mut window = proof_window();
@@ -267,12 +297,12 @@ fn enrollment_ready_requires_the_exact_authority_echo() {
     else {
         panic!("Enrollment fixture was rejected");
     };
-    let control_public_key = ControlPublicKey::parse(&signing_key.verifying_key().to_bytes())
+    let control_public_key = ControlPublicKey::parse(signing_key.public_key())
         .unwrap_or_else(|| panic!("control-key fixture was invalid"));
     let authority = ControlAuthority::new(device_id, control_public_key, DeviceState::Enabled)
         .unwrap_or_else(|| panic!("enabled authority fixture was rejected"));
     let barrier = enrollment
-        .activated(authority)
+        .activated(authority.clone())
         .unwrap_or_else(|error| panic!("matching activation was rejected: {error}"));
     let ready = ClientHandshakeEnvelope {
         body: Some(client_handshake_envelope::Body::EnrollmentReady(

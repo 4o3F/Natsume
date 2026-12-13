@@ -14,13 +14,12 @@ pub(in crate::component::device) fn public_key_exists(
     transaction: &mut Transaction<'_>,
     public_key: &ControlPublicKey,
 ) -> Result<bool, PersistenceError> {
-    device_control_keys::table
-        .select(device_control_keys::public_key)
-        .filter(device_control_keys::public_key.eq(public_key.as_bytes().as_slice()))
-        .first::<Vec<u8>>(transaction.connection())
-        .optional()
-        .map(|row| row.is_some())
-        .map_err(PersistenceError::from)
+    diesel::select(diesel::dsl::exists(
+        device_control_keys::table
+            .filter(device_control_keys::public_key.eq(public_key.as_bytes())),
+    ))
+    .get_result::<bool>(transaction.connection())
+    .map_err(PersistenceError::from)
 }
 
 pub(in crate::component::device) fn find_current_for_device(
@@ -49,7 +48,7 @@ pub(in crate::component::device) fn insert_current(
 ) -> Result<usize, PersistenceError> {
     diesel::insert_into(device_control_keys::table)
         .values((
-            device_control_keys::public_key.eq(public_key.as_bytes().as_slice()),
+            device_control_keys::public_key.eq(public_key.as_bytes()),
             device_control_keys::device_id.eq(device_id.as_text()),
             device_control_keys::status.eq(CURRENT),
             device_control_keys::activated_at_unix_ms.eq(activated_at_unix_ms),
@@ -67,7 +66,7 @@ pub(in crate::component::device) fn retire_current(
 ) -> Result<usize, PersistenceError> {
     diesel::update(
         device_control_keys::table
-            .filter(device_control_keys::public_key.eq(public_key.as_bytes().as_slice()))
+            .filter(device_control_keys::public_key.eq(public_key.as_bytes()))
             .filter(device_control_keys::device_id.eq(device_id.as_text()))
             .filter(device_control_keys::status.eq(CURRENT))
             .filter(device_control_keys::retired_at_unix_ms.is_null()),
