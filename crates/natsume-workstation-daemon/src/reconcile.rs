@@ -176,12 +176,13 @@ impl SnapshotReconciler {
         let session = SessionReconciler::production(connection.clone(), Arc::clone(&binding_input));
         let home = HomeReconciler::production(connection.clone());
         let power = PowerReconciler::production(connection.clone());
-        DeviceService::start(&connection, Arc::clone(&binding_input)).await?;
         let presentation = Arc::new(presentation::Presentation::new(
             "/var/lib/natsume/state/waiting.json".into(),
             "/var/lib/natsume-display".into(),
             Arc::clone(&binding_input),
         ));
+        presentation.serve_status(&connection).await?;
+        DeviceService::start(&connection, Arc::clone(&binding_input)).await?;
         Ok(Self {
             retry_wake: RetryWake::new(connection),
             gateway,
@@ -235,8 +236,10 @@ impl SnapshotReconciler {
         &self,
         team: Option<natsume_workstation_ipc::WaitingTeam>,
         announcement: Option<natsume_workstation_protocol::generated::WaitingAnnouncement>,
-    ) -> Result<(), SnapshotError> {
-        self.presentation.accept_display(team, announcement)
+        incidents: Option<natsume_workstation_protocol::generated::IncidentBoard>,
+    ) -> Result<i64, SnapshotError> {
+        self.presentation
+            .accept_snapshot(team, announcement, incidents)
     }
 
     pub(crate) fn presentation_offline(&self) {
@@ -366,6 +369,7 @@ impl SnapshotReconciler {
             retry,
             progress,
             actual: ClientStateSnapshot {
+                incident_revision: 0,
                 environment: None,
                 input: Some(input),
                 actual: Some(ActualState {
@@ -402,6 +406,7 @@ impl SnapshotReconciler {
         let caddy = self.caddy.observe().await;
 
         Ok(ClientStateSnapshot {
+            incident_revision: 0,
             environment: None,
             input: Some(input),
             actual: Some(ActualState {

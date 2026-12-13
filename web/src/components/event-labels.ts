@@ -246,6 +246,8 @@ const auditRouteLabels = {
   photo_source_state: "Photo source state",
   provisioning: "Provisioning window",
   target_submission: "Target submission",
+  incidents: "Incidents",
+  incident_update: "Incident update",
 } as const satisfies Record<AuditRoute, string>;
 
 const httpMethodLabels = {
@@ -264,6 +266,7 @@ const auditTargetLabels = {
   binding: "Binding",
   device: "Device",
   import: "Import",
+  incident: "Incident",
   invitation: "Invitation",
   operator: "Operator",
   password_reset: "Password reset",

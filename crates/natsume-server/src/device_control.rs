@@ -694,9 +694,14 @@ async fn run_active(
                     break ConnectionEnd::OutgoingClosed;
                 };
                 if let Some(server_active_envelope::Body::ServerState(snapshot)) = envelope.envelope.body.as_mut()
-                    && let Some(waiting) = snapshot.waiting.as_mut()
                 {
-                    waiting.server_time_ms = crate::component::runtime::unix_ms();
+                    let now = crate::component::runtime::unix_ms();
+                    if let Some(waiting) = snapshot.waiting.as_mut() {
+                        waiting.server_time_ms = now;
+                    }
+                    if let Some(board) = snapshot.incidents.as_mut() {
+                        board.server_time_ms = now;
+                    }
                 }
                 let bytes = envelope.envelope.encode_to_vec();
                 let started_at = Instant::now();

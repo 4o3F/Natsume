@@ -498,6 +498,93 @@ async fn start_active(
 }
 
 #[tokio::test]
+async fn incident_only_changes_are_acknowledged_once_without_a_new_resource_plan() {
+    use natsume_workstation_protocol::generated::{Incident, IncidentBoard, IncidentUpdate};
+
+    let mut active = active_fixture(HelperState::default())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut target = snapshot();
+    let mut board = IncidentBoard {
+        revision: 0,
+        server_time_ms: 1_800_000_000_000,
+        incidents: vec![],
+    };
+    target.incidents = Some(board.clone());
+    active
+        .target(target.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut expected = active
+        .next_snapshot()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(expected.incident_revision, 0);
+    // Acknowledge the first plan and let the agreed resource target become idle.
+    active
+        .target(target.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        timeout(Duration::from_millis(150), active.next_snapshot())
+            .await
+            .is_err()
+    );
+    let queries = || {
+        active
+            .resources
+            .helper
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .session_queries
+    };
+    let before = queries();
+    board.revision = 1;
+    board.incidents.push(Incident {
+        incident_id: Uuid::now_v7().to_string(),
+        title: "Judging".into(),
+        updates: vec![IncidentUpdate {
+            revision: 1,
+            status: "investigating".into(),
+            message: "Please wait.".into(),
+            created_at_unix_ms: board.server_time_ms,
+        }],
+    });
+    target.incidents = Some(board);
+    active
+        .target(target.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    expected.incident_revision = 1;
+    assert_eq!(
+        active
+            .next_snapshot()
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+        expected
+    );
+    active
+        .target(target)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        timeout(Duration::from_millis(100), active.next_snapshot())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        active
+            .resources
+            .helper
+            .lock()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .session_queries,
+        before
+    );
+    assert!(!active.pump.is_finished());
+}
+
+#[tokio::test]
 async fn local_safety_observation_continues_while_waiting_for_the_server()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut active = active_fixture(HelperState::default()).await?;
@@ -1024,6 +1111,7 @@ fn queue_latest_plan(
         last_received,
         next_plan,
     )
+    .map(|_| ())
 }
 
 #[tokio::test]
@@ -1448,6 +1536,7 @@ fn changed_actual_allows_the_same_idle_target_to_run_again() {
 fn target(foreground_target: ForegroundTarget) -> ValidatedSnapshot {
     let credential_id = "01900000-0000-7000-8000-000000000001".to_owned();
     validate_server_snapshot(ServerStateSnapshot {
+        incidents: None,
         waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {

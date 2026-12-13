@@ -658,6 +658,7 @@ async fn actor_rejects_stale_and_invalid_frames_before_component_writes() {
             .enqueue_client_state(
                 third_session,
                 ClientStateSnapshot {
+                    incident_revision: 0,
                     environment: None,
                     input: None,
                     actual: None,
@@ -1544,6 +1545,7 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
             .enqueue_client_state(
                 session_id,
                 ClientStateSnapshot {
+                    incident_revision: 0,
                     environment: None,
                     input: Some(ClientInputState {
                         gateway_credential: None,
@@ -3029,6 +3031,7 @@ async fn replace_current_lease(
 
 fn valid_snapshot() -> ClientStateSnapshot {
     ClientStateSnapshot {
+        incident_revision: 0,
         environment: None,
         input: Some(ClientInputState {
             gateway_credential: None,
@@ -3885,4 +3888,126 @@ pub(crate) async fn preview_lease(
     let (outbound, receiver) = mpsc::channel(1);
     let (session, _) = replace_current_lease(control, device, outbound).await;
     (session, receiver)
+}
+
+async fn next_incident_board(
+    outgoing: &mut mpsc::Receiver<super::OutboundSnapshot>,
+) -> (
+    natsume_workstation_protocol::generated::ServerStateSnapshot,
+    natsume_workstation_protocol::generated::IncidentBoard,
+) {
+    let packet = timeout(Duration::from_secs(5), outgoing.recv())
+        .await
+        .unwrap_or_else(|_| panic!("incident refresh timeout"))
+        .unwrap_or_else(|| panic!("incident lease closed"));
+    let Some(server_active_envelope::Body::ServerState(mut snapshot)) = packet.envelope.body else {
+        panic!("missing complete target");
+    };
+    let board = snapshot
+        .incidents
+        .take()
+        .unwrap_or_else(|| panic!("missing incident board"));
+    (snapshot, board)
+}
+
+#[tokio::test]
+async fn incident_delivery_tracks_each_active_revision_on_the_current_lease() {
+    use crate::component::runtime::incident::{
+        CreateIncidentRequest, IncidentStatus, PostIncidentUpdateRequest, Publication,
+    };
+    let fixture = Fixture::new().await;
+    let id = fixture.activate(&fixture_key(0x62)).await;
+    let control = fixture.runtime.device_control();
+    let (outbound, mut outgoing) = mpsc::channel(2);
+    let (session, handle) = replace_current_lease(control, id, outbound).await;
+    let report = async |revision| {
+        let mut snapshot = valid_snapshot();
+        snapshot.incident_revision = revision;
+        assert!(handle.enqueue_client_state(session, snapshot).await.is_ok());
+    };
+    let deliveries = async || {
+        let overview = control
+            .incidents()
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(overview.enabled_count, 1);
+        overview
+            .incidents
+            .into_iter()
+            .map(|item| item.delivered_count)
+            .collect::<Vec<_>>()
+    };
+    let create = async |revision, title: &str| {
+        control
+            .publish_incident(Publication::Create(CreateIncidentRequest {
+                revision,
+                title: title.into(),
+                status: IncidentStatus::Investigating,
+                message: "Investigating".into(),
+            }))
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    report(0).await;
+    let (target, empty) = next_incident_board(&mut outgoing).await;
+    assert_eq!(empty.revision, 0);
+    assert_eq!(empty.incidents, []);
+    let first = create(0, "Judging").await;
+    let (unchanged, board) = next_incident_board(&mut outgoing).await;
+    assert_eq!(target, unchanged);
+    assert_eq!(board.revision, 1);
+    assert_eq!(board.incidents[0].incident_id, first.to_string());
+    assert_eq!(deliveries().await, [0]);
+    report(1).await;
+    assert_eq!(next_incident_board(&mut outgoing).await.1, board);
+    assert_eq!(deliveries().await, [1]);
+    create(1, "Network").await;
+    let (_, multiple) = next_incident_board(&mut outgoing).await;
+    assert_eq!(multiple.incidents.len(), 2);
+    assert_eq!(deliveries().await, [0, 1]);
+    report(2).await;
+    next_incident_board(&mut outgoing).await;
+    assert_eq!(deliveries().await, [1, 1]);
+    assert!(
+        control
+            .publish_incident(Publication::Update(
+                first,
+                PostIncidentUpdateRequest {
+                    revision: 2,
+                    status: IncidentStatus::Identified,
+                    message: "Please wait".into(),
+                }
+            ))
+            .await
+            .is_ok()
+    );
+    let (still_unchanged, updated) = next_incident_board(&mut outgoing).await;
+    assert_eq!(still_unchanged, target);
+    assert_eq!(updated.revision, 3);
+    assert_eq!(updated.incidents[0].updates.len(), 2);
+    assert_eq!(deliveries().await, [0, 1]);
+    report(i64::MAX).await;
+    next_incident_board(&mut outgoing).await;
+    assert_eq!(deliveries().await, [0, 0]);
+    report(3).await;
+    next_incident_board(&mut outgoing).await;
+    assert_eq!(deliveries().await, [1, 1]);
+    let (sender, mut receiver) = mpsc::channel(1);
+    let (replacement, handle) = replace_current_lease(control, id, sender).await;
+    assert_eq!(deliveries().await, [0, 0]);
+    let mut stale = valid_snapshot();
+    stale.incident_revision = 3;
+    for expected in [[0, 0], [1, 1]] {
+        assert!(
+            handle
+                .enqueue_client_state(replacement, stale.clone())
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            timeout(Duration::from_secs(5), receiver.recv()).await,
+            Ok(Some(_))
+        ));
+        assert_eq!(deliveries().await, expected);
+    }
 }

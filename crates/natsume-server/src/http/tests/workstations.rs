@@ -98,6 +98,106 @@ async fn layout_replacement_validates_objects_and_preserves_last_success() -> Te
 }
 
 #[tokio::test]
+async fn incidents_validate_requests_and_keep_one_ordered_timeline() -> TestResult {
+    use serde_json::json;
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let fixture = TestDatabase::new().await?;
+    let (app, cookie, _, _loaded) = authenticated(&fixture).await?;
+    let path = "/api/v2/incidents";
+    let read = async || -> Result<Value, crate::test_error::TestError> {
+        let response = drive(&app, cookie_request(Method::GET, path, &cookie)?).await?;
+        assert_eq!(response.status, StatusCode::OK);
+        Ok(serde_json::from_slice(&response.body)?)
+    };
+    let post = async |path: &str, body: Value, status: StatusCode, code: &str| -> TestResult {
+        let response = drive(&app, json_request(Method::POST, path, &cookie, &body)?).await?;
+        assert_eq!(response.status, status);
+        if status == StatusCode::NO_CONTENT {
+            assert_eq!(response.body, b"");
+        } else {
+            let error = serde_json::from_slice::<Value>(&response.body)?;
+            assert_eq!(error["code"], code);
+            assert_eq!(error["status"], status.as_u16());
+        }
+        Ok(())
+    };
+    let empty = json!({"revision":0, "enabled_count":0, "incidents":[]});
+    assert_eq!(read().await?, empty);
+    let create = json!({"revision":0, "title":"  Judging  ", "status":"identified", "message":"  Please wait.  "});
+    for (field, value) in [
+        ("title", " ".to_owned()),
+        ("title", "选".repeat(33)),
+        ("status", "resolved".to_owned()),
+        ("status", "open".to_owned()),
+        ("message", "line\nbreak".to_owned()),
+        ("message", "x".repeat(513)),
+        ("unknown", "x".to_owned()),
+    ] {
+        let mut invalid = create.clone();
+        invalid[field] = value.into();
+        post(path, invalid, StatusCode::BAD_REQUEST, "INVALID_INCIDENT").await?;
+    }
+    assert_eq!(read().await?, empty);
+    post(path, create.clone(), StatusCode::NO_CONTENT, "").await?;
+    post(
+        path,
+        create,
+        StatusCode::CONFLICT,
+        "INCIDENT_REVISION_CHANGED",
+    )
+    .await?;
+    let response = read().await?;
+    assert_eq!(response["revision"], 1);
+    let incident = &response["incidents"][0];
+    assert_eq!(incident["title"], "Judging");
+    assert_eq!(incident["delivered_count"], 0);
+    assert_eq!(incident["updates"][0]["message"], "Please wait.");
+    let id = incident["incident_id"]
+        .as_str()
+        .ok_or(crate::test_error::TestError::missing("incident id"))?;
+    let url = format!("{path}/{id}/updates");
+    let progress = |revision, status| json!({"revision":revision, "status":status, "message":"Latest progress"});
+    post(
+        &format!("{path}/{}/updates", Uuid::now_v7()),
+        progress(1, "monitoring"),
+        StatusCode::NOT_FOUND,
+        "INCIDENT_NOT_FOUND",
+    )
+    .await?;
+    for (revision, status) in [
+        (1, "identified"),
+        (2, "monitoring"),
+        (3, "investigating"),
+        (4, "resolved"),
+    ] {
+        post(&url, progress(revision, status), StatusCode::NO_CONTENT, "").await?;
+    }
+    post(
+        &url,
+        progress(5, "investigating"),
+        StatusCode::CONFLICT,
+        "INCIDENT_RESOLVED",
+    )
+    .await?;
+    let response = read().await?;
+    assert_eq!(response["revision"], 5);
+    let updates = response["incidents"][0]["updates"]
+        .as_array()
+        .ok_or(crate::test_error::TestError::missing("updates"))?;
+    assert_eq!(updates.len(), 5);
+    assert_eq!(updates[0]["status"], "resolved");
+    for (index, update) in updates.iter().enumerate() {
+        assert_eq!(update["revision"], 5 - index);
+        assert!(
+            update["created_at_unix_ms"]
+                .as_i64()
+                .is_some_and(|ms| ms > 0)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn waiting_updates_are_idempotent_and_reject_stale_revisions() -> TestResult {
     let _guard = PasswordVerificationTestGuard::acquire().await;
     let fixture = TestDatabase::new().await?;
@@ -281,6 +381,24 @@ async fn viewer_can_read_layout_and_waiting_but_cannot_write_or_report() -> Test
             .map_err(crate::db::PersistenceError::from)
         })
         .await?;
+    let incidents = "/api/v2/incidents";
+    assert_eq!(
+        drive(
+            &application,
+            cookie_request(Method::GET, incidents, &cookie)?
+        )
+        .await?
+        .status,
+        StatusCode::OK
+    );
+    let update = format!("{incidents}/{}/updates", Uuid::now_v7());
+    for path in [incidents, &update] {
+        let request = json_request(Method::POST, path, &cookie, &serde_json::json!({}))?;
+        assert_eq!(
+            drive(&application, request).await?.status,
+            StatusCode::FORBIDDEN
+        );
+    }
     for path in ["/api/v2/workstation-layout", "/api/v2/workstation-waiting"] {
         assert_eq!(
             drive(&application, cookie_request(Method::GET, path, &cookie)?)

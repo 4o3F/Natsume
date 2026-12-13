@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod photo;
+mod status;
 
 use super::{SnapshotError, binding::BindingInputProvider};
 
@@ -136,6 +137,7 @@ struct Cache {
 }
 
 struct State {
+    board: status::Board,
     cache: Cache,
     announcement: Option<WaitingAnnouncement>,
     photo_target: Option<PhotoTarget>,
@@ -151,6 +153,7 @@ pub(super) struct Presentation {
     provider: Arc<BindingInputProvider>,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
+    status_changed: watch::Sender<()>,
 }
 
 #[derive(Clone)]
@@ -172,6 +175,7 @@ impl Presentation {
             images,
             provider,
             state: Mutex::new(State {
+                board: status::Board::default(),
                 cache: Cache {
                     format_version: FORMAT_VERSION,
                     scope: String::new(),
@@ -189,6 +193,7 @@ impl Presentation {
                 generation: 0,
             }),
             changed: watch::channel(0).0,
+            status_changed: watch::channel(()).0,
         }
     }
 
@@ -230,6 +235,8 @@ impl Presentation {
         }
         state.photo_target = None;
         state.announcement = None;
+        state.board = status::Board::default();
+        self.status_changed.send_replace(());
         state.offline = true;
         self.advance(&mut state)?;
         self.clean_images(&state.cache);
@@ -241,11 +248,21 @@ impl Presentation {
         self.accept_display(team, None)
     }
 
-    pub(super) fn accept_display(
+    #[cfg(test)]
+    fn accept_display(
         &self,
         team: Option<WaitingTeam>,
         waiting: Option<WireWaiting>,
     ) -> Result<(), SnapshotError> {
+        self.accept_snapshot(team, waiting, None).map(|_| ())
+    }
+
+    pub(super) fn accept_snapshot(
+        &self,
+        team: Option<WaitingTeam>,
+        waiting: Option<WireWaiting>,
+        incidents: Option<natsume_workstation_protocol::generated::IncidentBoard>,
+    ) -> Result<i64, SnapshotError> {
         let mut state = self
             .state
             .lock()
@@ -256,16 +273,11 @@ impl Presentation {
             .as_ref()
             .and_then(|team| PhotoTarget::from_wire(&waiting, team));
         let epoch = waiting.announcement_epoch_ms;
-        let sample = waiting
-            .server_time_ms
-            .saturating_sub(WaitingRotation::default().now_ms());
-        // Ignore normal network jitter to avoid invalidating a confirmed frame on every refresh.
-        let adjust = waiting.server_time_ms > 0
-            && (state.offline || sample.abs_diff(state.clock_offset_ms) > 30);
         let announcement = (!waiting.contest_name.is_empty()
             || !waiting.announcement_zh.is_empty()
             || !waiting.announcement_en.is_empty())
         .then_some(WaitingAnnouncement {
+            incidents: Vec::new(),
             contest_name: waiting.contest_name,
             announcement_zh: waiting.announcement_zh,
             announcement_en: waiting.announcement_en,
@@ -274,13 +286,8 @@ impl Presentation {
             || state.cache.rotation_enabled != enabled
             || state.photo_target != target
             || (target.is_none() && state.cache.photo.is_some());
-        let notice_changed =
-            state.announcement != announcement || state.announcement_epoch_ms != epoch || adjust;
-        if adjust {
-            state.clock_offset_ms = sample;
-        }
-        state.announcement_epoch_ms = epoch;
-        if changed || state.offline {
+        let refresh_images = changed || state.offline;
+        if refresh_images {
             let same_binding_school =
                 state
                     .cache
@@ -306,15 +313,42 @@ impl Presentation {
             self.persist(&next)?;
             state.cache = next;
             state.photo_target = target;
-            state.announcement = announcement;
-            state.offline = false;
+        }
+
+        let board_time = incidents.as_ref().map_or(0, |board| board.server_time_ms);
+        let board_changed = state.board.replace(incidents);
+        let server_time = if waiting.server_time_ms > 0 {
+            waiting.server_time_ms
+        } else if state.board.visible_on_waiting() {
+            board_time
+        } else {
+            0
+        };
+        let sample = server_time.saturating_sub(WaitingRotation::default().now_ms());
+        // Ignore normal network jitter to avoid invalidating a confirmed frame on every refresh.
+        let adjust = server_time > 0
+            && (enabled || epoch > 0 || state.board.visible_on_waiting())
+            && (state.offline || sample.abs_diff(state.clock_offset_ms) > 30);
+        let notice_changed = board_changed
+            || state.announcement != announcement
+            || state.announcement_epoch_ms != epoch
+            || adjust;
+        if adjust {
+            state.clock_offset_ms = sample;
+        }
+        state.announcement_epoch_ms = epoch;
+        state.announcement = announcement;
+        state.offline = false;
+        if refresh_images {
             self.advance(&mut state)?;
             self.clean_images(&state.cache);
         } else if notice_changed {
-            state.announcement = announcement;
             self.publish_display(&state, false)?;
         }
-        Ok(())
+        if board_changed {
+            self.status_changed.send_replace(());
+        }
+        Ok(state.board.revision)
     }
 
     pub(super) fn disconnect(&self) -> Result<(), SnapshotError> {
@@ -322,6 +356,9 @@ impl Presentation {
             .state
             .lock()
             .map_err(|_| SnapshotError::PresentationCache)?;
+        if state.board.disconnect() {
+            self.status_changed.send_replace(());
+        }
         if !state.offline {
             state.announcement = None;
             state.photo_target = None;
@@ -332,20 +369,23 @@ impl Presentation {
     }
 
     fn publish_display(&self, state: &State, repaired: bool) -> Result<(), SnapshotError> {
+        let mut notice = state.announcement.clone();
+        let mut epoch = state.announcement_epoch_ms;
+        state.board.waiting(&mut notice, &mut epoch);
         self.provider.set_display(
             state.cache.team.clone(),
             self.image_path(&state.cache)
                 .map(|p| p.to_string_lossy().into_owned()),
             state.offline,
             repaired,
-            state.announcement.clone(),
+            notice,
             WaitingRotation {
                 enabled: state.cache.rotation_enabled,
                 photo_path: self
                     .photo_path(&state.cache)
                     .map(|p| p.to_string_lossy().into_owned()),
                 clock_offset_ms: state.clock_offset_ms,
-                announcement_epoch_ms: state.announcement_epoch_ms,
+                announcement_epoch_ms: epoch,
             },
         )
     }
@@ -1156,6 +1196,112 @@ mod tests {
         let state = checked(restored.state.lock());
         assert_eq!(state.cache.team, Some(team()));
         assert!(restored.valid_image(&state.cache));
+    }
+
+    async fn assert_desktop_reply(proxy: &natsume_workstation_ipc::SystemStatus1Proxy<'_>) {
+        // GDBus requires one structure, even though zbus can decode its fields individually.
+        let reply = checked(proxy.inner().call_method("GetStatus", &()).await);
+        assert_eq!(reply.body().signature(), "((bsa(ssa(xssx))))");
+    }
+
+    #[tokio::test]
+    async fn system_status_signals_restore_waiting_without_restarting_rotation() {
+        use futures_util::StreamExt as _;
+        use natsume_workstation_ipc::{DEVICE1_SERVICE, GraphicalSession, SystemStatus1Proxy};
+        use status::tests::snapshot as board;
+        use tokio::time::timeout;
+        use zbus::connection::Builder;
+
+        let (directory, presentation) = fixture();
+        let (mut bus, address) = checked(super::super::tests::private_bus(&directory).await);
+        let server = checked(Builder::address(address.as_str()).build().await);
+        checked(presentation.serve_status(&server).await);
+        checked(server.request_name(DEVICE1_SERVICE).await);
+        let client = checked(Builder::address(address.as_str()).build().await);
+        let proxy = checked(SystemStatus1Proxy::new(&client).await);
+        assert_desktop_reply(&proxy).await;
+        let desktop = async || checked(proxy.get_status().await).0;
+        let mut changes = checked(proxy.receive_status_changed().await);
+        let deadline = Duration::from_secs(5);
+        assert_eq!(desktop().await.status, "unavailable");
+
+        let snapshot = || {
+            checked(super::super::binding::tests::fixture_snapshot(
+                &presentation.provider,
+                GraphicalSession {
+                    logind_session_id: "w1".into(),
+                    boot_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                },
+            ))
+        };
+        let notice = WireWaiting {
+            contest_name: "Final".into(),
+            announcement_zh: "请稍候".into(),
+            announcement_en: "Please wait".into(),
+            ..rotating(2)
+        };
+        let accept = |wire| {
+            checked(presentation.accept_snapshot(Some(team()), Some(notice.clone()), Some(wire)))
+        };
+        assert_eq!(accept(board(&[])), 0);
+        assert!(checked(timeout(deadline, changes.next()).await).is_some());
+        assert_eq!(desktop().await.status, "operational");
+        let initial = snapshot();
+        let generation = *presentation.changed.borrow();
+        let mut active = board(&["identified"]);
+        active.server_time_ms = notice.server_time_ms;
+        active.incidents[0].updates[0].created_at_unix_ms = notice.server_time_ms;
+        assert_eq!(accept(active.clone()), 1);
+        assert!(checked(timeout(deadline, changes.next()).await).is_some());
+        let status = desktop().await;
+        assert_eq!(status.status, "identified");
+        let published = snapshot();
+        assert_eq!(
+            published.announcement.as_ref().map(|a| &a.incidents),
+            Some(&status.incidents)
+        );
+        assert!(published.rotation.enabled);
+        assert_eq!(
+            published.rotation.announcement_epoch_ms,
+            notice.server_time_ms
+        );
+        assert_eq!(accept(active.clone()), 1);
+        assert_eq!(snapshot(), published);
+        assert!(
+            timeout(Duration::from_millis(60), changes.next())
+                .await
+                .is_err()
+        );
+        assert_eq!(*presentation.changed.borrow(), generation);
+
+        checked(presentation.disconnect());
+        assert!(checked(timeout(deadline, changes.next()).await).is_some());
+        let lost = desktop().await;
+        assert_eq!(lost.status, "unavailable");
+        assert!(!lost.online);
+        assert_eq!(lost.incidents, status.incidents);
+        assert_eq!(snapshot().announcement, None);
+
+        active.revision = 2;
+        let update = &mut active.incidents[0].updates[0];
+        update.revision = 2;
+        update.status = "resolved".into();
+        active.server_time_ms += 179_000;
+        assert_eq!(accept(active), 2);
+        assert!(checked(timeout(deadline, changes.next()).await).is_some());
+        assert_eq!(desktop().await.status, "resolved");
+        let generation = *presentation.changed.borrow();
+        assert!(checked(timeout(deadline, changes.next()).await).is_some());
+        let recovered = desktop().await;
+        assert_eq!(recovered.status, "operational");
+        assert_eq!(recovered.incidents.len(), 1);
+        assert_eq!(snapshot().announcement, initial.announcement);
+        assert_eq!(
+            snapshot().rotation.announcement_epoch_ms,
+            notice.announcement_epoch_ms
+        );
+        assert_eq!(*presentation.changed.borrow(), generation);
+        checked(bus.kill().await);
     }
 
     #[test]

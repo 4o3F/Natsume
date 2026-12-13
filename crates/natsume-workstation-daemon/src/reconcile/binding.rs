@@ -1038,6 +1038,7 @@ pub(super) mod tests {
         let prompt = provider.ui_snapshot(session.clone())?;
         assert_eq!(prompt.screen, SessionScreenKind::BindingPrompt);
         let notice = natsume_workstation_ipc::WaitingAnnouncement {
+            incidents: Vec::new(),
             contest_name: "Final".into(),
             announcement_zh: String::new(),
             announcement_en: String::new(),

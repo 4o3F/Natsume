@@ -8,6 +8,7 @@ fn canonical_snapshot() -> ServerStateSnapshot {
     )
     .unwrap_or_else(|e| panic!("fixture: {e}"));
     ServerStateSnapshot {
+        incidents: None,
         waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {

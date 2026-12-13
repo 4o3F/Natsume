@@ -596,6 +596,7 @@ fn power_actual(
 
 fn initial() -> ClientStateSnapshot {
     ClientStateSnapshot {
+        incident_revision: 0,
         environment: None,
         input: Some(ClientInputState::default()),
         actual: Some(ActualState {
@@ -658,6 +659,7 @@ mod tests {
     fn target() -> ServerStateSnapshot {
         let id = Uuid::now_v7().to_string();
         ServerStateSnapshot {
+            incidents: None,
             waiting: None,
             intent: Some(ServerIntentState {
                 gateway_credential: Some(GatewayCredentialIntent {

@@ -13,6 +13,22 @@ export struct DiagnosticTrackStep {
     detail: string,
 }
 
+// One status incident of the Waiting announcement band: a heading line ("Status · Title")
+// and the message of its latest update.
+export struct IncidentBlock {
+    heading: string,
+    message: string,
+}
+
+// Number of lines that LineMeter measures. Wrapped text is as tall as the ceiling of
+// (lines * exact line height), so measuring many lines makes the rounding error negligible,
+// while a single line is rounded up by up to a whole pixel. `text` must hold exactly `lines`
+// lines (checked by a test in src/ui/pagination_tests.rs), or the line height is underestimated.
+global LineMeter {
+    out property <int> lines: 100;
+    out property <string> text: "H\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH\nH";
+}
+
 // Wrap readable names and retain all content in a scrollable viewport.
 component ReadingText inherits ScrollView {
     in property <string> text;
@@ -135,7 +151,9 @@ component PagedText inherits Rectangle {
     // Height available for one page.
     in property <length> region;
     in property <int> index: 0;
-    private property <length> line: probe.preferred-height;
+    // Exact height of one wrapped line, taken from many lines of the same font; a single
+    // line's preferred height is rounded up and would let the page drift line by line.
+    private property <length> line: probe.preferred-height / LineMeter.lines;
     out property <length> step: max(1, floor(self.region / max(1px, self.line))) * self.line;
     // The small subtraction keeps a float rounding error from adding an empty page.
     // Height of the whole wrapped text, used to place two short paragraphs on one page.
@@ -145,7 +163,7 @@ component PagedText inherits Rectangle {
     height: self.step;
     clip: true;
     probe := Text {
-        text: "字";
+        text: LineMeter.text;
         font-size: root.font-size;
         font-weight: root.font-weight;
         visible: false;
@@ -162,6 +180,67 @@ component PagedText inherits Rectangle {
     }
 }
 
+// One incident placed on the line tape of the incident pages. The tape is the whole
+// incident text in whole lines; page `p` shows tape lines p * page-lines up to the next
+// page. Each slot starts after the previous one and is moved to the next page when its
+// lines that must stay together would not fit in the rest of the current page:
+// the whole incident when it fits on one page, otherwise its heading plus the first
+// message line. A longer incident then continues across pages at line boundaries.
+component IncidentSlot inherits Rectangle {
+    in property <IncidentBlock> block;
+    in property <length> font-size;
+    // Exact height of one wrapped line, see LineMeter.
+    in property <length> line;
+    in property <int> page-lines;
+    // Tape line after the previous slot's last line; 0 for the first slot.
+    in property <int> after;
+    in property <int> page;
+    // A slot without a heading is unused and takes no space.
+    out property <int> heading-lines: root.block.heading == "" ? 0 : max(1, round(heading.preferred-height / root.line));
+    out property <int> message-lines: root.block.message == "" ? 0 : max(1, round(message.preferred-height / root.line));
+    out property <int> lines: root.heading-lines + root.message-lines;
+    // First tape line of this incident.
+    out property <int> start: root.lines == 0 ? root.after : root.offset > 0 && root.offset + root.keep > root.page-lines ? root.wanted - root.offset + root.page-lines : root.wanted;
+    // Tape line after this incident's last line.
+    out property <int> end: root.lines == 0 ? root.after : root.start + root.lines;
+    // One blank line separates it from the previous incident, unless the previous one ended
+    // exactly at the end of a page and the blank line would open this one.
+    private property <int> wanted: root.after > 0 ? (mod(root.after, root.page-lines) == 0 ? root.after : root.after + 1) : 0;
+    private property <int> offset: mod(root.wanted, root.page-lines);
+    private property <int> keep: root.lines <= root.page-lines ? root.lines : min(root.lines, root.heading-lines + 1);
+
+    // The slot clips away this incident's lines that precede the current page: ink of such a
+    // line (descenders reach below the line box) must not show in the page's top edge, also for
+    // an incident that spans pages. Lines below the page are cut by the incident view, and a
+    // slot with no line on the page is hidden. The slot reaches one line past its last line so
+    // its clip never coincides with the view's edge, where both clips would blend the same
+    // partly covered pixel row twice and dim the last row of ink.
+    private property <int> first: max(root.start, root.page * root.page-lines);
+
+    y: (root.first - root.page * root.page-lines) * root.line;
+    height: (max(0, root.end - root.first) + 1) * root.line;
+    clip: true;
+    visible: root.lines > 0 && root.end > root.page * root.page-lines && root.start < (root.page + 1) * root.page-lines;
+    heading := Text {
+        x: 0px;
+        y: (root.start - root.first) * root.line;
+        width: parent.width;
+        text: root.block.heading;
+        color: #999;
+        font-size: root.font-size;
+        wrap: word-wrap;
+    }
+    message := Text {
+        x: 0px;
+        y: (root.start - root.first + root.heading-lines) * root.line;
+        width: parent.width;
+        text: root.block.message;
+        color: #999;
+        font-size: root.font-size;
+        wrap: word-wrap;
+    }
+}
+
 // Waiting announcement band. Layout rule: a contest name that fits on one line stays a
 // fixed header on every page; a longer name becomes its own page(s) first, so it is
 // never elided. The zh pages follow, then the en pages, each paragraph at the full text
@@ -172,6 +251,9 @@ component AnnouncementBand inherits Rectangle {
     in property <string> contest-name;
     in property <string> announcement-zh;
     in property <string> announcement-en;
+    // Status incidents, at most 7 (the Daemon's 4 active plus 3 resolved); they replace the
+    // announcement paragraphs and are packed into pages by IncidentSlot.
+    in property <[IncidentBlock]> incidents;
     // Current page, written by Rust from the shared absolute clock (9 s per page; the Web
     // preview mirrors this value).
     in-out property <int> page: 0;
@@ -186,7 +268,10 @@ component AnnouncementBand inherits Rectangle {
     // One physical pixel at least, so the divider survives small windows.
     private property <length> hair: max(1phx, root.u);
     private property <bool> together: zh-text.pages == 1 && en-text.pages == 1 && zh-text.content + root.paragraph-gap + en-text.content <= root.region;
-    private property <int> total: root.name-pages + (root.together ? 1 : zh-text.pages + en-text.pages);
+    private property <length> incident-line: incident-probe.preferred-height / LineMeter.lines;
+    private property <int> incident-page-lines: max(1, floor(root.region / root.incident-line));
+    private property <int> incident-pages: root.incidents.length == 0 ? 0 : max(1, ceil(slot6.end / root.incident-page-lines));
+    private property <int> total: root.name-pages + (root.together ? 1 : zh-text.pages + en-text.pages) + root.incident-pages;
     private property <int> shown: min(root.page, max(0, root.total - 1));
     out property <int> pages: root.total;
 
@@ -243,6 +328,82 @@ component AnnouncementBand inherits Rectangle {
         region: root.region;
         index: root.together ? 0 : root.shown - root.name-pages - zh-text.pages;
     }
+    incident-probe := Text {
+        text: LineMeter.text;
+        font-size: 26 * root.u;
+        visible: false;
+    }
+    incident-view := Rectangle {
+        x: 0px;
+        y: root.body-y;
+        width: root.text-width;
+        height: root.incident-page-lines * root.incident-line;
+        clip: true;
+        visible: root.incident-pages > 0 && root.shown >= root.name-pages + zh-text.pages + en-text.pages;
+    slot0 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[0];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: 0;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    slot1 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[1];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: slot0.end;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    slot2 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[2];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: slot1.end;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    slot3 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[3];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: slot2.end;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    slot4 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[4];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: slot3.end;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    slot5 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[5];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: slot4.end;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    slot6 := IncidentSlot {
+        width: parent.width;
+        block: root.incidents[6];
+        font-size: 26 * root.u;
+        line: root.incident-line;
+        page-lines: root.incident-page-lines;
+        after: slot5.end;
+        page: root.shown - root.name-pages - zh-text.pages - en-text.pages;
+    }
+    }
     if root.total > 1: Text {
         x: parent.width - 100 * root.u;
         y: 16 * root.u;
@@ -281,6 +442,7 @@ export component SessionWindow inherits Window {
     in property <string> contest-name;
     in property <string> announcement-zh;
     in property <string> announcement-en;
+    in property <[IncidentBlock]> announcement-incidents;
     // Current announcement page, derived by Rust from the shared absolute clock.
     in-out property <int> announcement-page: 0;
     // Page count of the current announcement; valid while `announcement-visible`.
@@ -333,7 +495,7 @@ export component SessionWindow inherits Window {
     private property <float> design-height: root.dark-page ? 1080 : 1440;
     // Design pixels. Name-only text sits in the free strip below the page; body text
     // gets a fixed band and the team/seat/logo area above it shrinks to make room.
-    private property <bool> announcement-body: root.announcement-zh != "" || root.announcement-en != "";
+    private property <bool> announcement-body: root.announcement-zh != "" || root.announcement-en != "" || root.announcement-incidents.length > 0;
     private property <float> announcement-band: !root.dark-page || !root.announcement-visible ? 0 : root.announcement-body ? 248 : 72;
     private property <float> content-shrink: max(0, 960 - (1056 - root.announcement-band - 24)) * (root.announcement-band > 0 ? 1 : 0);
     private property <length> u: min(root.width / 1920, root.height / root.design-height);
@@ -578,6 +740,7 @@ export component SessionWindow inherits Window {
             contest-name: root.contest-name;
             announcement-zh: root.announcement-zh;
             announcement-en: root.announcement-en;
+            incidents: root.announcement-incidents;
             page <=> root.announcement-page;
         }
 

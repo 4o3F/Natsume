@@ -10,6 +10,13 @@
 // capture script picks n so the clock reads a chosen phase at the planned capture instant
 // (5000 identity, 14700 mid-transition, 20000 second page). The clock keeps running.
 // The probe logs the real clock phase once per second.
+// Incident scenarios (bound Waiting pages): inc_none (no announcement), inc_bilingual
+// (announcement, no incidents), inc_multi (three incidents, paged), inc_resolved (recovery
+// notice), inc_offline (incidents hidden), inc_rotation (incidents beside photo rotation).
+// inc_wide and inc_english show one incident read from the {title, status, message} JSON file
+// named by NATSUME_UI_PROBE_INCIDENT_JSON, under the event name "ICPC Practice Contest".
+// inc_list reads a JSON array of such incidents from the same file.
+// NATSUME_UI_PROBE_PAGE=<n> starts the announcement paging on page n (about 8 s long).
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     probe::run()
@@ -49,7 +56,16 @@ mod probe {
             | "rot_max"
             | "rot_logo_long"
             | "rot_offline"
-            | "rot_off" => Some(SessionScreenKind::Waiting),
+            | "rot_off"
+            | "inc_none"
+            | "inc_bilingual"
+            | "inc_multi"
+            | "inc_resolved"
+            | "inc_offline"
+            | "inc_rotation"
+            | "inc_wide"
+            | "inc_english"
+            | "inc_list" => Some(SessionScreenKind::Waiting),
             "binding_prompt" | "binding_error" | "binding_roundtrip" => {
                 Some(SessionScreenKind::BindingPrompt)
             }
@@ -97,6 +113,9 @@ mod probe {
         if mode.starts_with("rot_") {
             rotation_snapshot(&mut snapshot, mode);
         }
+        if mode.starts_with("inc_") {
+            incident_snapshot(&mut snapshot, mode);
+        }
         if matches!(
             mode,
             "waiting_team"
@@ -138,6 +157,7 @@ mod probe {
                 let zh = mode != "waiting_announcement_en" && mode != "waiting_announcement_name";
                 let en = mode != "waiting_announcement_zh" && mode != "waiting_announcement_name";
                 snapshot.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+                    incidents: Vec::new(),
                     contest_name: filled(
                         "第十七届三峡大学程序设计竞赛暨湖北省大学生程序设计竞赛选拔赛 The 17th Programming Contest ",
                         128,
@@ -165,6 +185,7 @@ mod probe {
             }
             "waiting_announcement_empty" => {
                 snapshot.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+                    incidents: Vec::new(),
                     contest_name: "三峡大学程序设计竞赛".into(),
                     announcement_zh: String::new(),
                     announcement_en: String::new(),
@@ -315,6 +336,7 @@ mod probe {
         };
         if long {
             snapshot.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+                incidents: Vec::new(),
                 contest_name: "第十七届三峡大学程序设计竞赛 The 17th Programming Contest".into(),
                 announcement_zh: filled(
                     "请各位选手保持安静，不要擅自离开座位。",
@@ -324,6 +346,152 @@ mod probe {
                 announcement_en: filled("Please remain seated and keep quiet. ", 260, "[END-EN]"),
             });
         }
+    }
+
+    fn incident(
+        incident_id: &str,
+        title: &str,
+        updates: &[(&str, &str)],
+    ) -> natsume_workstation_ipc::StatusIncident {
+        natsume_workstation_ipc::StatusIncident {
+            incident_id: incident_id.into(),
+            title: title.into(),
+            updates: updates
+                .iter()
+                .zip(1..)
+                .map(
+                    |((status, message), revision)| natsume_workstation_ipc::StatusUpdate {
+                        revision,
+                        status: (*status).into(),
+                        message: (*message).into(),
+                        created_at_unix_ms: 1_700_000_000_000 + revision * 60_000,
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    /// Incidents read from the JSON array named by `NATSUME_UI_PROBE_INCIDENT_JSON`.
+    fn listed_incidents() -> Option<Vec<natsume_workstation_ipc::StatusIncident>> {
+        let Some(file) = env::var_os("NATSUME_UI_PROBE_INCIDENT_JSON") else {
+            tracing::error!("inc_list needs NATSUME_UI_PROBE_INCIDENT_JSON");
+            return None;
+        };
+        let samples = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok())
+            .unwrap_or_default();
+        Some(
+            samples
+                .iter()
+                .zip(1..)
+                .map(|(sample, number)| {
+                    let field = |name: &str| {
+                        sample
+                            .get(name)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                    };
+                    incident(
+                        &number.to_string(),
+                        field("title"),
+                        &[(field("status"), field("message"))],
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn incident_snapshot(snapshot: &mut SessionUiSnapshot, mode: &str) {
+        let base = if mode == "inc_rotation" {
+            "rot_photo_landscape"
+        } else {
+            "rot_off"
+        };
+        rotation_snapshot(snapshot, base);
+        snapshot.offline = mode == "inc_offline";
+        if mode == "inc_none" {
+            return;
+        }
+        let page = env::var("NATSUME_UI_PROBE_PAGE")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or_default();
+        snapshot.rotation.announcement_epoch_ms -= page * 9_000 + 500;
+        let mut announcement = natsume_workstation_ipc::WaitingAnnouncement {
+            contest_name: "第十七届三峡大学程序设计竞赛 The 17th Programming Contest".into(),
+            announcement_zh: "请各位选手保持安静，不要擅自离开座位。".into(),
+            announcement_en: "Please remain seated and keep quiet.".into(),
+            incidents: Vec::new(),
+        };
+        announcement.incidents = match mode {
+            "inc_wide" | "inc_english" => {
+                let Some(file) = env::var_os("NATSUME_UI_PROBE_INCIDENT_JSON") else {
+                    tracing::error!("inc_wide and inc_english need NATSUME_UI_PROBE_INCIDENT_JSON");
+                    return;
+                };
+                let sample = std::fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                let field = |name: &str| {
+                    sample
+                        .as_ref()
+                        .and_then(|value| value.get(name))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                announcement.contest_name = "ICPC Practice Contest".into();
+                vec![incident(
+                    "a",
+                    &field("title"),
+                    &[(&field("status"), &field("message"))],
+                )]
+            }
+            "inc_list" => {
+                announcement.contest_name = "ICPC Practice Contest".into();
+                match listed_incidents() {
+                    Some(incidents) => incidents,
+                    None => return,
+                }
+            }
+            "inc_multi" | "inc_offline" | "inc_rotation" => vec![
+                incident(
+                    "a",
+                    "Judging queue is delayed",
+                    &[(
+                        "identified",
+                        "The judging queue is delayed. Submissions are accepted and will be judged in order; there is no need to resubmit. [END-A]",
+                    )],
+                ),
+                incident(
+                    "b",
+                    "Network slowdown in Hall B",
+                    &[(
+                        "investigating",
+                        &filled("We are checking the Hall B switch. ", 512, "[END-B]"),
+                    )],
+                ),
+                incident(
+                    "c",
+                    "Printing is temporarily unavailable",
+                    &[("monitoring", "Printing has been restored. [END-C]")],
+                ),
+            ],
+            "inc_resolved" => vec![incident(
+                "a",
+                "Judging queue is delayed",
+                &[
+                    (
+                        "resolved",
+                        "The judging queue has recovered. Thank you for your patience.",
+                    ),
+                    ("identified", "A worker was restarted."),
+                ],
+            )],
+            _ => Vec::new(),
+        };
+        snapshot.announcement = Some(announcement);
     }
 
     fn argument() -> Result<(SessionScreenKind, String, Option<PathBuf>), &'static str> {

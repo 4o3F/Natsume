@@ -220,6 +220,7 @@ async fn run_active(
     let mut stable = false;
     let mut last_sent = None::<ClientStateSnapshot>;
     let environment = environment::sample().await;
+    let mut incident_revision = 0;
     let (mut current, mut queued) = (None::<CurrentPlan>, None::<PendingPlan>);
     let mut observation = Some(match initial_local_task {
         Some(task) => ObservationTask {
@@ -277,7 +278,7 @@ async fn run_active(
                 let received_at = Instant::now();
                 match decode_active(message, session_id) {
                     ActiveInput::Target(target) => {
-                        if let Err(error) = queue_latest_plan(
+                        incident_revision = match queue_latest_plan(
                             &snapshots,
                             &mut current,
                             &mut queued,
@@ -288,10 +289,22 @@ async fn run_active(
                             *target,
                             &mut last_received,
                             next_plan,
-                        )
+                        ) {
+                            Ok(revision) => revision,
+                            Err(error) => {
+                                snapshot_error = Some(error);
+                                break;
+                            }
+                        };
+                        // A presentation-only update needs no resource plan. Report it on
+                        // the current lease without restarting reconciliation or retries.
+                        if idle && current.is_none() && let Some(sent) = last_sent.as_mut()
+                            && sent.incident_revision != incident_revision
                         {
-                            snapshot_error = Some(error);
-                            break;
+                            sent.incident_revision = incident_revision;
+                            if !framing::send_snapshot(&mut socket, session_id, sent).await {
+                                break;
+                            }
                         }
                         awaiting_target = false;
                     }
@@ -330,6 +343,7 @@ async fn run_active(
                     continue;
                 }
                 let mut snapshot=outcome.actual;
+                snapshot.incident_revision = incident_revision;
                 snapshot.environment=Some(environment.clone());
                 let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, snapshot, SnapshotSource::Plan(&finished.context)).await else {
                     break;
@@ -358,6 +372,7 @@ async fn run_active(
                     observation = Some(start_observation(Arc::clone(&snapshots), retry.target.clone()));
                     continue;
                 }
+                snapshot.incident_revision = incident_revision;
                 snapshot.environment=Some(environment.clone());
                 let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, snapshot, SnapshotSource::Observation(metadata.as_ref())).await else {
                     break;

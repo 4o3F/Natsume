@@ -10,6 +10,7 @@ use crate::component::device::{
     EnrollmentApprovalMode, EnrollmentReviewId, LifecycleOutcome, MachineHardwareId,
 };
 
+use crate::component::runtime::incident::{IncidentError, IncidentOverview, Publication};
 use crate::component::runtime::{WaitingError, WorkstationWaiting, WorkstationWaitingStatus};
 use crate::journal::{JournalContext, event::types::DisconnectReason};
 
@@ -20,6 +21,39 @@ use super::{
 };
 
 impl DeviceControl {
+    pub(crate) async fn incidents(&self) -> Result<IncidentOverview, IncidentError> {
+        let (mut overview, enabled) = self.runtime.incidents().await?;
+        if overview
+            .incidents
+            .iter()
+            .any(|item| item.active_revision().is_some())
+        {
+            let states = self.registry.read_connection_states(&enabled).await;
+            for incident in &mut overview.incidents {
+                if let Some(revision) = incident.active_revision() {
+                    incident.delivered_count = states
+                        .values()
+                        .filter(|state| {
+                            matches!(state, DeviceConnectionState::Active { actual, .. }
+                            if actual.incident_revision >= revision)
+                        })
+                        .count();
+                }
+            }
+        }
+        Ok(overview)
+    }
+
+    pub(crate) async fn publish_incident(
+        &self,
+        publication: Publication,
+    ) -> Result<Uuid, IncidentError> {
+        let id = self.runtime.publish_incident(publication).await?;
+        self.publish(crate::component::TargetChange::all_connected())
+            .await;
+        Ok(id)
+    }
+
     pub(crate) async fn waiting(&self) -> Result<WorkstationWaitingStatus, WaitingError> {
         self.runtime.waiting().await
     }

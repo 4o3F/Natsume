@@ -179,6 +179,32 @@ pub struct WaitingAnnouncement {
     pub contest_name: String,
     pub announcement_zh: String,
     pub announcement_en: String,
+    pub incidents: Vec<StatusIncident>,
+}
+
+/// Read-only contest desktop status. Offline text is historical.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SystemStatus {
+    pub online: bool,
+    pub status: String,
+    pub incidents: Vec<StatusIncident>,
+}
+
+/// A bounded, newest-first incident timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct StatusIncident {
+    pub incident_id: String,
+    pub title: String,
+    pub updates: Vec<StatusUpdate>,
+}
+
+/// One public update. Revision numbers are unique across the contest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct StatusUpdate {
+    pub revision: i64,
+    pub status: String,
+    pub message: String,
+    pub created_at_unix_ms: i64,
 }
 
 /// Complete Session Agent presentation for one exact graphical session.
@@ -262,12 +288,27 @@ pub struct HomeResetProgress {
 pub const SESSION_AGENT_SINGLETON_RELATIVE_PATH: &str = "natsume/session-agent.lock";
 
 /// Breaking Session Agent registration contract. Both peers must match.
-pub const SESSION_AGENT_PROTOCOL_VERSION: u32 = 5;
+pub const SESSION_AGENT_PROTOCOL_VERSION: u32 = 6;
 
 pub const DEVICE1_SERVICE: &str = "org.natsume.Device1";
 pub const DEVICE1_PATH: &str = "/org/natsume/Device1";
 pub const PRIVILEGED1_SERVICE: &str = "org.natsume.Privileged1";
 pub const PRIVILEGED1_PATH: &str = "/org/natsume/Privileged1";
+
+pub const SYSTEM_STATUS_PATH: &str = "/org/natsume/SystemStatus1";
+
+/// Public incident data only. The contest desktop has no Agent lease.
+#[zbus::proxy(
+    interface = "org.natsume.SystemStatus1",
+    default_service = "org.natsume.Device1",
+    default_path = "/org/natsume/SystemStatus1"
+)]
+pub trait SystemStatus1 {
+    #[zbus(signal)]
+    fn status_changed(&self) -> zbus::Result<()>;
+
+    fn get_status(&self) -> zbus::Result<(SystemStatus,)>;
+}
 
 /// Typed Session Agent to Device Daemon IPC.
 #[zbus::proxy(
@@ -445,9 +486,10 @@ mod tests {
 
     #[test]
     fn local_control_types_have_stable_dbus_signatures() {
+        assert_eq!(<super::SystemStatus as Type>::SIGNATURE, "(bsa(ssa(xssx)))");
         assert_eq!(
             <SessionUiSnapshot as Type>::SIGNATURE,
-            "(s(ss)tua(ssssssss)a(sss)(basxx)asbasasat)"
+            "(s(ss)tua(ssssssss)a(sssa(ssa(xssx)))(basxx)asbasasat)"
         );
         assert_eq!(
             <GraphicalSessionObservation as Type>::SIGNATURE,

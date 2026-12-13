@@ -4266,6 +4266,7 @@ name = "natsume-workstation-agent"
 version = "2.13.1"
 dependencies = [
  "futures-util",
+ "i-slint-backend-testing",
  "image",
  "natsume-workstation-ipc",
  "natsume-workstation-protocol",

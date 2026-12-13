@@ -20,16 +20,24 @@ use diesel_migrations::{FileBasedMigrations, MigrationHarness};
 
 type TestError = Box<dyn Error + Send + Sync>;
 
+const MIGRATION_COUNT: usize = 18;
+
 fn migrations() -> Result<FileBasedMigrations, TestError> {
     Ok(FileBasedMigrations::from_path(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("diesel/business/migrations"),
     )?)
 }
 
+fn apply_remaining(connection: &mut SqliteConnection, applied: usize) -> Result<(), TestError> {
+    let pending = connection.run_pending_migrations(migrations()?)?.len();
+    assert_eq!(applied + pending, MIGRATION_COUNT);
+    Ok(())
+}
+
 fn database() -> Result<SqliteConnection, TestError> {
     let mut connection = SqliteConnection::establish(":memory:")?;
     connection.batch_execute("PRAGMA foreign_keys = ON;")?;
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 17);
+    apply_remaining(&mut connection, 0)?;
     Ok(connection)
 }
 
@@ -47,17 +55,20 @@ fn migrations_round_trip() -> Result<(), TestError> {
         AND name NOT LIKE 'sqlite_%' AND name != '__diesel_schema_migrations'";
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
-        41
+        43
     );
-    assert_eq!(connection.revert_all_migrations(migrations()?)?.len(), 17);
+    assert_eq!(
+        connection.revert_all_migrations(migrations()?)?.len(),
+        MIGRATION_COUNT
+    );
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
         0
     );
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 17);
+    apply_remaining(&mut connection, 0)?;
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
-        41
+        43
     );
     Ok(())
 }
@@ -68,6 +79,7 @@ fn waiting_rotation_migration_synchronizes_existing_announcements() -> Result<()
     use diesel_schema::workstation_waiting as waiting;
 
     let mut connection = database()?;
+    connection.revert_last_migration(migrations()?)?;
     connection.revert_last_migration(migrations()?)?;
     diesel::insert_into(waiting::table)
         .values((
@@ -268,7 +280,7 @@ fn operator_links_and_print_migrations_preserve_existing_deployment_data() -> Re
     connection.batch_execute("INSERT INTO operator_invitations VALUES ('i1', 'viewer', 'o1', x'11', 1, 2); INSERT INTO operator_password_resets VALUES ('o2', 'reset1', 'o1', x'12', 1, 2);")?;
     let baseline = snapshot_existing_tables(&mut connection)?;
     connection.run_next_migration(migrations()?)?;
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 10);
+    apply_remaining(&mut connection, 7)?;
     assert_eq!(snapshot_existing_tables(&mut connection)?, baseline);
     for table in [
         "print_sources",
@@ -428,7 +440,7 @@ fn strict_tables_enforce_storage_types_and_nullability() -> Result<(), TestError
         AND name NOT LIKE 'sqlite_%' AND name != '__diesel_schema_migrations' AND strict = 1"
         )
         .get_result::<i64>(&mut connection)?,
-        41
+        43
     );
     connection.batch_execute("INSERT INTO accounts VALUES ('a1', 'team-1', 1);")?;
     rejects(
@@ -666,7 +678,7 @@ fn roster_migration_preserves_deployment_data_and_invalidates_only_old_previews(
         "SELECT count(*) FROM device_home_targets WHERE device_id = 'd1' AND reset_epoch = 10",
         "SELECT count(*) FROM runtime_config WHERE singleton = 1 AND domjudge_origin = 'https://judge.example'",
     ];
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 16);
+    apply_remaining(&mut connection, 1)?;
     for statement in checks {
         assert_eq!(
             sql::<BigInt>(statement).get_result::<i64>(&mut connection)?,

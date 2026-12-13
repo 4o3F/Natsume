@@ -138,3 +138,105 @@ impl Drop for Fixture {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+async fn incident_board(
+    runtime: &RuntimeConfigComponent,
+) -> natsume_workstation_protocol::generated::IncidentBoard {
+    runtime
+        .workstation(None)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+        .incidents
+}
+
+#[tokio::test]
+async fn incident_publications_are_atomic_and_fleet_history_is_bounded() {
+    use super::incident::{
+        CreateIncidentRequest, IncidentError, IncidentStatus, PostIncidentUpdateRequest,
+        Publication,
+    };
+    use natsume_workstation_protocol::incident::{
+        MAX_ACTIVE, MAX_RESOLVED, MAX_UPDATES, MESSAGE_BYTES, TITLE_BYTES,
+    };
+    let fixture = Fixture::new().await;
+    fixture.persist(1, "https://judge.example.test").await;
+    let runtime = &fixture.component;
+    let create = |revision| {
+        runtime.publish_incident(Publication::Create(CreateIncidentRequest {
+            revision,
+            title: "x".repeat(TITLE_BYTES),
+            status: IncidentStatus::Investigating,
+            message: "a".repeat(MESSAGE_BYTES),
+        }))
+    };
+    let update = |id, revision, status| {
+        runtime.publish_incident(Publication::Update(
+            id,
+            PostIncidentUpdateRequest {
+                revision,
+                status,
+                message: "b".repeat(MESSAGE_BYTES),
+            },
+        ))
+    };
+    let (left, right) = tokio::join!(create(0), create(0));
+    let mut first = match (left, right) {
+        (Ok(id), Err(IncidentError::Conflict)) | (Err(IncidentError::Conflict), Ok(id)) => id,
+        other => panic!("expected one concurrent publication: {other:?}"),
+    };
+    let mut revision = 1;
+    for _ in 0..=MAX_RESOLVED {
+        for _ in 0..MAX_UPDATES {
+            assert!(
+                update(first, revision, IncidentStatus::Monitoring)
+                    .await
+                    .is_ok()
+            );
+            revision += 1;
+        }
+        assert!(
+            update(first, revision, IncidentStatus::Resolved)
+                .await
+                .is_ok()
+        );
+        revision += 1;
+        first = create(revision)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        revision += 1;
+    }
+    for _ in 1..MAX_ACTIVE {
+        assert!(create(revision).await.is_ok());
+        revision += 1;
+    }
+    assert!(matches!(create(revision).await, Err(IncidentError::Limit)));
+    let board = incident_board(runtime).await;
+    assert_eq!(board.revision, revision);
+    assert_eq!(board.incidents.len(), MAX_ACTIVE + MAX_RESOLVED);
+    assert!(
+        board
+            .incidents
+            .iter()
+            .skip(MAX_ACTIVE)
+            .all(|item| item.updates.len() == MAX_UPDATES && item.updates[0].status == "resolved")
+    );
+    assert!(
+        update(first, revision, IncidentStatus::Resolved)
+            .await
+            .is_ok()
+    );
+    assert!(create(revision + 1).await.is_ok());
+    let rebuilt = RuntimeConfigComponent::new(fixture.database.clone());
+    let persisted = incident_board(&rebuilt).await;
+    assert_eq!(persisted.revision, revision + 2);
+    assert_eq!(persisted, incident_board(runtime).await);
+    let (full, _) = rebuilt
+        .incidents()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(full.incidents.len(), MAX_ACTIVE + MAX_RESOLVED + 2);
+    assert_eq!(
+        full.incidents.last().map(|i| i.updates.len()),
+        Some(MAX_UPDATES + 2)
+    );
+}

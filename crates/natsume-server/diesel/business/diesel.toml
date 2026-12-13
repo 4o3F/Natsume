@@ -39,6 +39,8 @@ filter.only_tables = [
   "^teams$",
   "^workstation_batches$",
   "^workstation_foregrounds$",
+  "^workstation_incidents$",
+  "^workstation_incident_updates$",
   "^workstation_environment$",
   "^workstation_spares$",
   "^workstation_replacements$",

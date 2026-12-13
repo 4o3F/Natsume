@@ -90,7 +90,7 @@ pub(super) async fn send_heartbeat(socket: &mut Socket, session_id: [u8; 16]) ->
     )
 }
 
-async fn send_snapshot(
+pub(super) async fn send_snapshot(
     socket: &mut Socket,
     session_id: [u8; 16],
     snapshot: &ClientStateSnapshot,

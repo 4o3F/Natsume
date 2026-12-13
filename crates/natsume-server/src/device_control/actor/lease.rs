@@ -235,6 +235,8 @@ pub(super) struct CurrentLease {
     pub(super) session_id: Uuid,
     pub(super) outbound: mpsc::Sender<OutboundSnapshot>,
     pub(super) observation: Option<(ObservedActualState, i64)>,
+    /// Highest incident revision queued for this lease, starting from zero on reconnect.
+    pub(super) offered_incident_revision: i64,
     pub(super) pending: Option<(Box<ClientStateSnapshot>, i64)>,
     pub(super) consecutive_failures: u8,
     pub(super) control: Weak<DeviceControl>,

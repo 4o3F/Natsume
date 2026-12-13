@@ -9,6 +9,7 @@ pub(crate) mod binding;
 pub(crate) mod convergence;
 mod environment;
 pub(crate) mod home;
+mod incident;
 pub(crate) mod lifecycle;
 pub(crate) mod session;
 mod spares;

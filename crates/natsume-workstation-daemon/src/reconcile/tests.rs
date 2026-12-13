@@ -871,6 +871,7 @@ pub(super) async fn ready_fixture()
 pub(crate) fn snapshot() -> ServerStateSnapshot {
     let credential_id = Uuid::now_v7().hyphenated().to_string();
     ServerStateSnapshot {
+        incidents: None,
         waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {
@@ -2345,6 +2346,7 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
                 school_name_zh: "大学".into(),
                 school_name_en: String::new(),
             }),
+            None,
             None,
         )?;
         fixture.snapshots.observe(Some(&target)).await?;

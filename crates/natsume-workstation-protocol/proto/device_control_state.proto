@@ -33,6 +33,9 @@ message ServerStateSnapshot {
   ServerIntentState   intent = 1;
   ConcreteTargetState target = 2;
   WaitingAnnouncement waiting = 3;
+  // Always present on supporting servers, even when there are no incidents.
+  // Absence means unavailable. This is independent of target convergence.
+  IncidentBoard incidents = 4;
 }
 
 // Complete current Client-owned input. Message absence clears the corresponding
@@ -57,6 +60,8 @@ message ClientStateSnapshot {
   ClientInputState input  = 1;
   ActualState      actual = 2;
   WorkstationEnvironment environment = 3;
+  // Latest complete board accepted during this lease. Not a user read receipt.
+  int64 incident_revision = 4;
 }
 
 // Optional diagnostics for this connection. Never authorizes access.
@@ -75,4 +80,25 @@ message WaitingAnnouncement {
   int64 announcement_epoch_ms = 5;
   int64 server_time_ms = 6;
   string photo_digest = 7;
+}
+
+// All active incidents and the most recently resolved, newest update first.
+message IncidentBoard {
+  int64 revision = 1;
+  int64 server_time_ms = 2;
+  repeated Incident incidents = 3;
+}
+
+message Incident {
+  string incident_id = 1;
+  string title = 2;
+  repeated IncidentUpdate updates = 3;
+}
+
+message IncidentUpdate {
+  int64 revision = 1;
+  // One of investigating, identified, monitoring, resolved.
+  string status = 2;
+  string message = 3;
+  int64 created_at_unix_ms = 4;
 }

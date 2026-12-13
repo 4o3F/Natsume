@@ -131,6 +131,8 @@ export type AuditCause =
   string;
 
 export type AuditRoute =
+  | "incidents"
+  | "incident_update"
   | "workstation_waiting"
   | "workstation_layout"
   | "session"
@@ -174,10 +176,27 @@ export type AuditRoute =
   | "target_submission";
 
 export type AuditTarget =
+  | ({ incident: string } & {
+      account?: never;
+      binding?: never;
+      device?: never;
+      import?: never;
+      invitation?: never;
+      operator?: never;
+      password_reset?: never;
+      photo_import?: never;
+      photo_source?: never;
+      print_execution?: never;
+      print_source?: never;
+      printer?: never;
+      review?: never;
+      seat?: never;
+    })
   | ({ device: DeviceId } & {
       account?: never;
       binding?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -194,6 +213,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       password_reset?: never;
       photo_import?: never;
@@ -208,6 +228,7 @@ export type AuditTarget =
       account?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -224,6 +245,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -238,6 +260,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -254,6 +277,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       operator?: never;
       password_reset?: never;
       photo_import?: never;
@@ -269,6 +293,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -283,6 +308,7 @@ export type AuditTarget =
       account?: never;
       binding?: never;
       device?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -299,6 +325,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -314,6 +341,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -329,6 +357,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -344,6 +373,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -359,6 +389,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       password_reset?: never;
@@ -374,6 +405,7 @@ export type AuditTarget =
       binding?: never;
       device?: never;
       import?: never;
+      incident?: never;
       invitation?: never;
       operator?: never;
       photo_import?: never;
@@ -629,6 +661,13 @@ export type ConnectionStateResponse =
 /**  Typed comparison of one current target with one fresh Actual. */
 export type ConvergenceStatusResponse =
   "awaiting_actual" | "converged" | "reconciling" | "drifted" | "failed";
+
+export type CreateIncidentRequest = {
+  revision: number;
+  title: string;
+  status: IncidentStatus;
+  message: string;
+};
 
 export type CurrentPhoto = {
   source_id: string;
@@ -1524,6 +1563,29 @@ export type ImportTeamResponse_Serialize = {
   category: string;
 };
 
+export type Incident = {
+  incident_id: string;
+  title: string;
+  updates: IncidentUpdate[];
+  delivered_count: number;
+};
+
+export type IncidentOverview = {
+  revision: number;
+  enabled_count: number;
+  incidents: Incident[];
+};
+
+export type IncidentStatus =
+  "investigating" | "identified" | "monitoring" | "resolved";
+
+export type IncidentUpdate = {
+  revision: number;
+  status: IncidentStatus;
+  message: string;
+  created_at_unix_ms: number;
+};
+
 export type InvitationRegistered = Record<string, never>;
 
 export type JobIdentity = {
@@ -2091,6 +2153,12 @@ export type PhotoTeam_Serialize = {
   school_name_en: string;
   team_name_zh: string;
   team_name_en: string;
+};
+
+export type PostIncidentUpdateRequest = {
+  revision: number;
+  status: IncidentStatus;
+  message: string;
 };
 
 export type PrintAdmission = {

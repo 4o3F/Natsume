@@ -6,7 +6,7 @@ use std::{
 use natsume_workstation_ipc::{
     BindingSubmission, SessionPresentation, SessionScreenKind, SessionUiSnapshot,
 };
-use slint::{ComponentHandle as _, winit_030::WinitWindowAccessor as _};
+use slint::{ComponentHandle as _, Model as _, winit_030::WinitWindowAccessor as _};
 use tokio::sync::{mpsc::Sender, watch};
 
 // Slint owns this generated surface. First-party source remains subject to the
@@ -23,10 +23,14 @@ mod generated {
     slint::include_modules!();
 }
 
+use generated::IncidentBlock;
 pub use generated::{DiagnosticRow, DiagnosticTrackStep, SessionWindow};
 
 pub mod avatar;
 pub mod diagnostics;
+mod incident;
+#[cfg(test)]
+mod pagination_tests;
 mod rotation;
 pub mod school_logo;
 
@@ -165,6 +169,8 @@ struct AnnouncementView {
     announcement_zh: String,
     /// English announcement paragraph; empty hides it.
     announcement_en: String,
+    /// Status incidents that replace both paragraphs; empty when there are none.
+    incidents: Vec<incident::IncidentBlock>,
 }
 
 /// The announcement is visible only on an online Waiting page without diagnostics,
@@ -176,11 +182,24 @@ fn announcement_view(snapshot: &SessionUiSnapshot, diagnostic: bool) -> Announce
                 && !snapshot.offline
                 && !diagnostic =>
         {
-            AnnouncementView {
-                visible: true,
-                contest_name: announcement.contest_name.clone(),
-                announcement_zh: announcement.announcement_zh.clone(),
-                announcement_en: announcement.announcement_en.clone(),
+            // Incidents take over the band's text; the contest name stays.
+            let incidents = incident::blocks(incident::lines(&announcement.incidents));
+            if incidents.is_empty() {
+                AnnouncementView {
+                    visible: true,
+                    contest_name: announcement.contest_name.clone(),
+                    announcement_zh: announcement.announcement_zh.clone(),
+                    announcement_en: announcement.announcement_en.clone(),
+                    incidents: Vec::new(),
+                }
+            } else {
+                AnnouncementView {
+                    visible: true,
+                    contest_name: announcement.contest_name.clone(),
+                    announcement_zh: String::new(),
+                    announcement_en: String::new(),
+                    incidents,
+                }
             }
         }
         _ => AnnouncementView::default(),
@@ -193,6 +212,13 @@ fn current_announcement(window: &SessionWindow) -> AnnouncementView {
         contest_name: window.get_contest_name().into(),
         announcement_zh: window.get_announcement_zh().into(),
         announcement_en: window.get_announcement_en().into(),
+        incidents: (0..window.get_announcement_incidents().row_count())
+            .filter_map(|row| window.get_announcement_incidents().row_data(row))
+            .map(|block| incident::IncidentBlock {
+                heading: block.heading.into(),
+                message: block.message.into(),
+            })
+            .collect(),
     }
 }
 
@@ -206,6 +232,15 @@ fn apply_announcement(window: &SessionWindow, view: AnnouncementView) {
     window.set_contest_name(view.contest_name.into());
     window.set_announcement_zh(view.announcement_zh.into());
     window.set_announcement_en(view.announcement_en.into());
+    let blocks: Vec<IncidentBlock> = view
+        .incidents
+        .into_iter()
+        .map(|block| IncidentBlock {
+            heading: block.heading.into(),
+            message: block.message.into(),
+        })
+        .collect();
+    window.set_announcement_incidents(slint::ModelRc::new(slint::VecModel::from(blocks)));
 }
 
 fn snapshot_text(snapshot: &SessionUiSnapshot) -> (&'static str, &'static str, &'static str) {
@@ -581,6 +616,7 @@ mod tests {
     fn announced(screen: SessionScreenKind) -> SessionUiSnapshot {
         let mut value = snapshot(screen);
         value.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+            incidents: Vec::new(),
             contest_name: "Contest".into(),
             announcement_zh: "公告".into(),
             announcement_en: "Notice".into(),
@@ -604,6 +640,73 @@ mod tests {
             announcement_view(&snapshot(SessionScreenKind::Waiting), false),
             AnnouncementView::default()
         );
+    }
+
+    fn with_incident(mut value: SessionUiSnapshot, status: &str) -> SessionUiSnapshot {
+        if let Some(announcement) = &mut value.announcement {
+            announcement
+                .incidents
+                .push(natsume_workstation_ipc::StatusIncident {
+                    incident_id: "incident".into(),
+                    title: "Judging delay".into(),
+                    updates: vec![natsume_workstation_ipc::StatusUpdate {
+                        revision: 2,
+                        status: status.into(),
+                        message: "Queue is recovering.".into(),
+                        created_at_unix_ms: 1,
+                    }],
+                });
+        }
+        value
+    }
+
+    #[test]
+    fn incidents_replace_the_bilingual_text_and_keep_the_contest_name() {
+        let value = with_incident(announced(SessionScreenKind::Waiting), "identified");
+        let shown = announcement_view(&value, false);
+        assert!(shown.visible);
+        assert_eq!(shown.contest_name, "Contest");
+        assert_eq!(shown.announcement_zh, "");
+        assert_eq!(shown.announcement_en, "");
+        assert_eq!(
+            shown.incidents,
+            [super::incident::IncidentBlock {
+                heading: "Issue Identified · Judging delay".into(),
+                message: "Queue is recovering.".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn incidents_never_show_offline_in_diagnostics_off_waiting_or_without_announcement() {
+        let mut offline = with_incident(announced(SessionScreenKind::Waiting), "resolved");
+        offline.offline = true;
+        assert_eq!(
+            announcement_view(&offline, false),
+            AnnouncementView::default()
+        );
+        let online = with_incident(announced(SessionScreenKind::Waiting), "resolved");
+        assert_eq!(
+            announcement_view(&online, true),
+            AnnouncementView::default()
+        );
+        let mut binding = with_incident(announced(SessionScreenKind::BindingPrompt), "resolved");
+        binding.negotiation_id = Some("negotiation".into());
+        assert_eq!(
+            announcement_view(&binding, false),
+            AnnouncementView::default()
+        );
+        let mut bare = with_incident(announced(SessionScreenKind::Waiting), "resolved");
+        bare.announcement = None;
+        assert_eq!(announcement_view(&bare, false), AnnouncementView::default());
+    }
+
+    #[test]
+    fn an_expired_incident_list_restores_the_original_announcement() {
+        let value = announced(SessionScreenKind::Waiting);
+        let shown = announcement_view(&value, false);
+        assert_eq!(shown.announcement_zh, "公告");
+        assert_eq!(shown.announcement_en, "Notice");
     }
 
     #[test]

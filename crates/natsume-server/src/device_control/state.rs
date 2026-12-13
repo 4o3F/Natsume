@@ -72,6 +72,7 @@ pub(super) async fn reconcile(
         .await
         .context(BindingIngestSnafu)?;
 
+    observed.incident_revision = snapshot.incident_revision;
     Ok((materialize(control, device_id).await?, observed))
 }
 
@@ -95,7 +96,7 @@ pub(super) async fn materialize(
         .materialize(device_id)
         .await
         .context(BindingMaterializeSnafu)?;
-    let (runtime, waiting, announcement_epoch_ms, photo_digest) = control
+    let config = control
         .runtime
         .workstation(
             binding
@@ -121,7 +122,9 @@ pub(super) async fn materialize(
         .await
         .context(PowerMaterializeSnafu)?;
 
+    let waiting = config.waiting;
     let snapshot = ServerStateSnapshot {
+        incidents: Some(config.incidents),
         waiting: (waiting.photo_rotation_enabled
             || !waiting.contest_name.is_empty()
             || !waiting.announcement_zh.is_empty()
@@ -132,8 +135,8 @@ pub(super) async fn materialize(
                 announcement_zh: waiting.announcement_zh,
                 announcement_en: waiting.announcement_en,
                 photo_rotation_enabled: waiting.photo_rotation_enabled,
-                announcement_epoch_ms,
-                photo_digest: photo_digest.unwrap_or_default(),
+                announcement_epoch_ms: config.announcement_epoch_ms,
+                photo_digest: config.photo_digest.unwrap_or_default(),
                 ..Default::default()
             },
         ),
@@ -158,7 +161,7 @@ pub(super) async fn materialize(
             gateway: Some(encode_gateway_target(&gateway)),
             binding_access: Some(encode_binding_target(&binding)),
             runtime_config: Some(RuntimeConfigTarget {
-                domjudge_origin: runtime,
+                domjudge_origin: config.origin,
             }),
             session_control: Some(SessionControlTarget {
                 foreground_target: match session.foreground_target() {

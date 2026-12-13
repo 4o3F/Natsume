@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Generated Device Control schema and shared wire primitives.
 
+pub mod incident;
 mod target_digest;
 mod transcript;
 
@@ -183,6 +184,7 @@ mod tests {
             assert_eq!(target, decoded);
         }
         let snapshot = ClientStateSnapshot {
+            incident_revision: 0,
             environment: None,
             input: Some(ClientInputState::default()),
             actual: Some(ActualState {

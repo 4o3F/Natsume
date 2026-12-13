@@ -371,6 +371,8 @@ impl JournalField for TargetResult {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuditRoute {
+    Incidents,
+    IncidentUpdate,
     WorkstationWaiting,
     WorkstationLayout,
     Session,
@@ -434,6 +436,7 @@ impl JournalField for HttpMethod {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuditTarget {
+    Incident(Uuid),
     Device(DeviceId),
     Operator(OperatorId),
     Binding(Uuid),

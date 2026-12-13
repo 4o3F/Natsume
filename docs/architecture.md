@@ -332,6 +332,8 @@ Server 完整快照：
 ServerStateSnapshot
   intent: ServerIntentState
   target: ConcreteTargetState
+  waiting: optional WaitingAnnouncement
+  incidents: optional IncidentBoard
 ```
 
 Client 完整快照：
@@ -341,6 +343,7 @@ ClientStateSnapshot
   input: ClientInputState
   actual: ActualState
   environment: optional WorkstationEnvironment
+  incident_revision: int64
 ```
 
 规则：
@@ -1481,7 +1484,7 @@ Daemon 独立处理展示：完整目标验证成功后立即发布文字，后�
 
 启动从匹配归属的缓存恢复并标离线；有效控制握手后仍须完整当前快照才能取消离线。断线保留画面；解绑先原子持久化空记录，再清除文字与图片选择；换绑立即显示新资料和默认图。HTTP/解码完成时重新验证展示代次、归属、Binding 和学校，旧下载不能覆盖新展示。缓存损坏降级为默认图或通用 waiting；缓存写入失败明确报错并关闭当前控制连接，不能声称已保存新状态。缓存不授予访问、不产生 Binding 输入，也不恢复控制 lease。
 
-SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 5，WSS 只接受 `natsume.control.v4`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
+SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 6，WSS 只接受 `natsume.control.v4`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
 
 客户端全屏内容采用平面黑白网格：Binding 和诊断使用 1920×1440 浅色设计画布，Waiting 使用 1920×1080 深色画布，按实际窗口等比缩放并居中，不改变原生全屏尺寸确认。统一横向页头显示 Project Natsume、圆形头像和作者 ID 4o3F，离线文字与方形标记位于右上角。已绑定 Waiting 左侧展示学校 Logo、双语校名及大字号双语队名，右侧突出座位号；单一语言不重复显示，长名称可缩小字体、换行和滚动完整阅读，座位号保持独立可见。通用等待仍支持随包占位图。打包阶段从公开 Gravatar 资料拉取 512×512 头像，作为 Client Deb 的只读文件交付，Agent 仅在窗口创建时本地加载，不依赖运行时联网。保留原始头像像素，按当前设计画布缩放和窗口 DPI 对应的物理直径使用 Lanczos3 下采样；尺寸变化从原图重新生成，尺寸未变复用缓存，不累计缩小，不固定预缩为 56×56。页头竖向分隔线保持 32 个设计单位高，在 56 单位页头内垂直居中，不随布局拉伸。
 
@@ -1528,13 +1531,35 @@ Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP�
 
 管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name`、两种语言的纯文本 `announcement_zh`、`announcement_en` 和默认关闭的全场开关 `photo_rotation_enabled`。响应还包含当前有效照片数 `photo_count` 和已分配座位的队伍数 `team_count`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝控制字符，去掉首尾空白。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
 
-配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项文字均为空且轮播关闭时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。Daemon 与 Agent 必须同步升级到本地协议版本 5。
+配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项文字均为空且轮播关闭时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。
 
 服务端在文字内容变化时保存公告起始时间，在发送快照前写入当前 Unix 毫秒时间。Daemon 用收包时间估算本机时差，首次连接和重连重新校准，后续忽略 30 毫秒以内的抖动。公告每 9 秒翻页，单独切换轮播开关保留公告进度。轮播以服务端 Unix 时间每 30 秒为一轮，身份页和照片页各占 15 秒，每段末尾 600 毫秒交叉淡化。只切换左侧内容，座位号、页头和公告保持位置。缺少合照时展示真实学校 Logo 及校名，两图都不可用时保留身份页。
 
 启用轮播后，控制快照附带已绑定队伍当前有效成品的 SHA-256 摘要。导入确认或审核完成后通知在线设备刷新，待审核的补拍不替换已生效照片。Daemon 仅在需要下载时通过固定 Control CA 的同源 HTTPS 请求 `GET /api/v2/photo/waiting-preview`。设备用已登记的 ML-DSA-65 控制密钥签署独立的预览请求，签名覆盖控制会话、设备、绑定、账号和照片摘要。请求头 `Authorization: Natsume-Device <设备编号>:<十六进制签名>` 不含照片路径。服务端查找在线会话，在同一读事务内核实开关、设备状态、当前公钥、座位和成品，重建签名内容并验证。响应前再次核对会话。签名仅对同一会话和同一份展示资料有效。
 
 服务端最多并行生成两张预览，验证原图后校正方向，最长边限制为 1440 像素，返回 JPEG 并禁止 HTTP 缓存。Daemon 将已验证尺寸的预览转成 PNG，保存在 `/var/lib/natsume-display/photos`。目录由 natsume 管理，通过访问控制列表授予 waiting 读取和遍历权限。断网保留本队展示，关闭、撤回、解绑或换队时清除旧图。下载或解码失败不阻塞工作站就绪。签名和控制私钥均不进入本地展示记录或 Agent 快照。
+
+#### 全场事件通报
+
+一套 Server 业务库对应一场比赛。管理员通过 `POST /api/v2/incidents` 创建事件，通过 `POST /api/v2/incidents/{incident_id}/updates` 追加进展或解决事件。管理员和查看员可通过 `GET /api/v2/incidents` 获取全场版本、启用的工作站数量、事件完整时间线和进行中事件的送达数。操作审计记录路由及事件编号。标题和正文只存入业务库的 `workstation_incidents` 和 `workstation_incident_updates`，按纯文本公开展示。
+
+首次读取的 `revision` 为 0。每次发布都要带上编辑时读取的全场版本和新的 `status`、`message`，创建时还要提供 `title`。标题和正文须为非空单行文本，拒绝控制字符、行分隔符与段分隔符，去掉首尾空白后各自最多为 96 和 512 个 UTF-8 字节。服务端在同一写事务内核对版本和状态，追加一条带有递增版本和服务端时间的进展。成功返回 204。首次发布可选 `investigating`、`identified` 或 `monitoring`，后续可重复当前状态、跳过中间步骤、回到调查或直接标记为 `resolved`。已解决事件不可追加。同一时间最多有 4 个进行中事件。
+
+| HTTP 状态 | 错误码 | 处理方式 |
+| --- | --- | --- |
+| 400 | `INVALID_INCIDENT` | 检查编号、文本、字段和初始状态 |
+| 404 | `INCIDENT_NOT_FOUND` | 重新读取事件列表 |
+| 409 | `INCIDENT_REVISION_CHANGED` | 保留草稿，读取其他管理员刚发布的进展，再次确认 |
+| 409 | `INCIDENT_LIMIT_REACHED` | 更新已有事件，或在确实解决后释放名额 |
+| 409 | `INCIDENT_RESOLVED` | 结束编辑，查看最终记录 |
+
+事务提交后，Server 通过现有控制连接刷新所有在线工作站。支持通报的 Server 始终发送 `ServerStateSnapshot.incidents`，包含当前版本、发送时的 Unix 毫秒时间、所有进行中事件和最近 3 个已解决事件。每个事件最多附带最近 4 条进展，按版本从新到旧排列。展示数据独立于控制目标、目标摘要和资源执行计划。Daemon 校验完整通报后，通过 `ClientStateSnapshot.incident_revision` 上报已收到的版本。服务端只接受本次连接此前已下发范围内的版本。某一进行中事件的送达数为当前在线且确认版本不小于该事件最新版本的启用工作站数。断开即移除计数，重新连接后重新确认。这个数字反映工作站收到了数据，无法判断选手是否阅读。
+
+Daemon 在系统总线服务 `org.natsume.Device1` 上提供对象 `/org/natsume/SystemStatus1`。比赛用户 `teams` 仅可调用该服务的 `org.natsume.SystemStatus1.GetStatus` 方法，返回一个签名为 `(bsa(ssa(xssx)))` 的结构体，依次包含在线标志、汇总状态和事件列表。事件包含编号、标题和进展，每条进展包含版本、状态、正文与时间。无参数信号 `StatusChanged` 提示扩展重新读取。比赛用户没有 Agent 租约或控制权限。
+
+扩展首次读取只同步显示，连续在线时按事件编号和进展版本发送一次静音通知。重连时，每个进行中的事件只提示最新进展。仅当汇总状态为 `resolved` 且离线前已跟踪最后解决的事件时，才补发该事件的恢复通知。最后解决的事件以全场版本号为准。其他解决记录仍可在菜单中查看。
+
+多个事件同时进行时，汇总状态依次优先选用 `identified`、`investigating`、`monitoring`。最后一个事件解决后显示 `resolved` 三分钟，之后自动恢复 `operational`。Daemon 用服务端时间计算剩余时间，再按单调时钟到期。断线、缺少通报字段或数据无效时展示 `unavailable`，保留内存中上次可用的历史。Waiting 在原公告区域显示进行中事件的最新进展或最后一条恢复提示，沿用 9 秒翻页周期。到期后恢复原公告和翻页起点，断线时隐藏通报。事件不改变照片轮播、学校标志或座位信息。
 
 #### 物理布局和设备分组
 

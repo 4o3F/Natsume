@@ -135,15 +135,21 @@
 @@ -382 +382 @@ diesel::table! {
 -        revision -> Integer,
 +        revision -> BigInt,
-@@ -399 +399 @@ diesel::table! {
--        replaced_at_unix_ms -> Nullable<Integer>,
-+        replaced_at_unix_ms -> Nullable<BigInt>,
-@@ -406 +406 @@ diesel::table! {
--        baseline_reset_epoch -> Integer,
-+        baseline_reset_epoch -> BigInt,
-@@ -413 +413 @@ diesel::table! {
+@@ -388 +388 @@ diesel::table! {
 -        revision -> Integer,
 +        revision -> BigInt,
-@@ -418 +418 @@
+@@ -392 +392 @@ diesel::table! {
+-        created_at_unix_ms -> Integer,
++        created_at_unix_ms -> BigInt,
+@@ -416 +416 @@ diesel::table! {
+-        replaced_at_unix_ms -> Nullable<Integer>,
++        replaced_at_unix_ms -> Nullable<BigInt>,
+@@ -423 +423 @@ diesel::table! {
+-        baseline_reset_epoch -> Integer,
++        baseline_reset_epoch -> BigInt,
+@@ -430 +430 @@ diesel::table! {
+-        revision -> Integer,
++        revision -> BigInt,
+@@ -435 +435 @@
 -        announcement_epoch_ms -> Integer,
 +        announcement_epoch_ms -> BigInt,

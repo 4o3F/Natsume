@@ -197,6 +197,7 @@ pub(super) async fn run_actor(
                     session_id,
                     outbound,
                     observation: None,
+                    offered_incident_revision: 0,
                     pending: None,
                     consecutive_failures: 0,
                     control,
@@ -333,6 +334,11 @@ async fn refresh_target(
         .target
         .as_ref()
         .map(natsume_workstation_protocol::target_digest);
+    let offered = materialized
+        .snapshot
+        .incidents
+        .as_ref()
+        .map_or(0, |board| board.revision);
     let envelope = ServerActiveEnvelope {
         session_id: session_id.as_bytes().to_vec(),
         body: Some(server_active_envelope::Body::ServerState(
@@ -346,7 +352,11 @@ async fn refresh_target(
         };
         events.terminate_after_fault(current, reason);
     } else if let Some(lease) = current.as_mut() {
-        if let Some(observation) = observation {
+        if let Some(mut observation) = observation {
+            // Never count a previous lease's receipt on its replacement's initial report.
+            if !(0..=lease.offered_incident_revision).contains(&observation.0.incident_revision) {
+                observation.0.incident_revision = 0;
+            }
             let changed = observation.0.emit_journal_changes(
                 lease.observation.as_ref().map(|previous| &previous.0),
                 &events.journal,
@@ -360,6 +370,7 @@ async fn refresh_target(
             );
             lease.observation = Some(observation);
         }
+        lease.offered_incident_revision = offered;
         if lease.consecutive_failures != 0 {
             refresh.reset_at(Instant::now() + TARGET_REFRESH_INTERVAL);
         }

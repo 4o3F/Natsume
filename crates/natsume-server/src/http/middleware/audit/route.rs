@@ -9,6 +9,8 @@ use crate::{
 pub(in crate::http) fn classify(path: &str) -> Option<AuditRoute> {
     let path = path.strip_prefix("/api/v2").unwrap_or(path);
     Some(match path {
+        "/incidents" => AuditRoute::Incidents,
+        "/incidents/{incident_id}/updates" => AuditRoute::IncidentUpdate,
         "/session" => AuditRoute::Session,
         "/workstation-waiting" => AuditRoute::WorkstationWaiting,
         "/workstation-layout" => AuditRoute::WorkstationLayout,
@@ -66,6 +68,9 @@ pub(super) fn path_target(route: AuditRoute, params: &RawPathParams) -> Option<A
             .map(|(_, value)| value)
     };
     match route {
+        AuditRoute::IncidentUpdate => {
+            canonical_uuid(value("incident_id")?).map(AuditTarget::Incident)
+        }
         AuditRoute::Device | AuditRoute::DeviceBinding => {
             DeviceId::parse(value("device_id")?).map(AuditTarget::Device)
         }
@@ -109,6 +114,7 @@ pub(super) fn path_target(route: AuditRoute, params: &RawPathParams) -> Option<A
                 .then_some(AuditTarget::PrintExecution(sequence))
         }
         AuditRoute::Session
+        | AuditRoute::Incidents
         | AuditRoute::Imports
         | AuditRoute::Invitations
         | AuditRoute::PasswordChange

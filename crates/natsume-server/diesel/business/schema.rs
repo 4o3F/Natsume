@@ -384,6 +384,23 @@ diesel::table! {
 }
 
 diesel::table! {
+    workstation_incident_updates (revision) {
+        revision -> BigInt,
+        incident_id -> Text,
+        status -> Text,
+        message -> Text,
+        created_at_unix_ms -> BigInt,
+    }
+}
+
+diesel::table! {
+    workstation_incidents (incident_id) {
+        incident_id -> Text,
+        title -> Text,
+    }
+}
+
+diesel::table! {
     workstation_layout (singleton) {
         singleton -> Integer,
         layout_json -> Text,
@@ -444,6 +461,7 @@ diesel::joinable!(teams -> accounts (account_id));
 diesel::joinable!(teams -> organizations (organization_id));
 diesel::joinable!(workstation_batches -> target_submission_receipts (operation_id));
 diesel::joinable!(workstation_foregrounds -> devices (device_id));
+diesel::joinable!(workstation_incident_updates -> workstation_incidents (incident_id));
 diesel::joinable!(workstation_spares -> devices (device_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
@@ -484,6 +502,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     workstation_batches,
     workstation_environment,
     workstation_foregrounds,
+    workstation_incident_updates,
+    workstation_incidents,
     workstation_layout,
     workstation_replacements,
     workstation_spares,

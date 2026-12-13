@@ -105,7 +105,7 @@ pub(super) fn queue_latest_plan(
     target: ServerStateSnapshot,
     last_received: &mut Option<Instant>,
     next_plan: &mut u64,
-) -> Result<(), SnapshotError> {
+) -> Result<i64, SnapshotError> {
     let received_at = Instant::now();
     let metadata = TargetMetadata::new(
         target
@@ -116,8 +116,9 @@ pub(super) fn queue_latest_plan(
     let presentation = crate::reconcile::snapshot_presentation(&target);
     let mut target = target;
     let announcement = target.waiting.take();
+    let incidents = target.incidents.take();
     let target = Arc::new(validate_server_snapshot(target)?);
-    snapshots.accept_presentation(presentation, announcement)?;
+    let revision = snapshots.accept_presentation(presentation, announcement, incidents)?;
     let redundant = target_is_redundant(
         current.as_ref().map(|plan| plan.target.state.as_ref()),
         pending.as_ref().map(|plan| plan.target.state.as_ref()),
@@ -138,7 +139,7 @@ pub(super) fn queue_latest_plan(
     );
     *last_received = Some(received_at);
     if redundant {
-        return Ok(());
+        return Ok(revision);
     }
     let unchanged =
         retry.target.as_ref().map(|target| target.state.as_ref()) == Some(target.as_ref());
@@ -173,7 +174,7 @@ pub(super) fn queue_latest_plan(
             retry_wakes,
         ));
     }
-    Ok(())
+    Ok(revision)
 }
 
 pub(super) fn target_is_redundant(
