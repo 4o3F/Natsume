@@ -461,27 +461,40 @@ impl ActiveFixture {
 }
 
 async fn active_fixture(state: HelperState) -> Result<ActiveFixture, Box<dyn std::error::Error>> {
-    let resources = fixture(state).await?;
+    let mut active = start_active(fixture(state).await?, None).await?;
+    active.next_snapshot().await?;
+    Ok(active)
+}
+
+async fn start_active(
+    resources: Fixture,
+    local: Option<LocalSnapshotTask>,
+) -> io::Result<ActiveFixture> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let client = TcpStream::connect(listener.local_addr()?).await?;
     let (server, _) = listener.accept().await?;
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
     let client =
         WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
     let socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
     let session_id = *Uuid::now_v7().as_bytes();
     let snapshots = Arc::clone(&resources.snapshots);
+    let (started, ready) = tokio::sync::oneshot::channel();
     let pump = tokio::spawn(
-        async move { run_active(client, session_id, snapshots, None, &mut 0).await }
-            .with_current_subscriber(),
+        async move {
+            let _ = started.send(());
+            run_active(client, session_id, snapshots, local, &mut 0).await
+        }
+        .with_current_subscriber(),
     );
-    let mut fixture = ActiveFixture {
+    ready.await.map_err(io::Error::other)?;
+    Ok(ActiveFixture {
         resources,
         socket,
         pump,
         session_id,
-    };
-    fixture.next_snapshot().await?;
-    Ok(fixture)
+    })
 }
 
 #[tokio::test]
@@ -596,14 +609,16 @@ async fn active_stability_requires_valid_traffic_after_sixty_seconds()
         (26, "stale_pong", false),
         (26, "invalid_target", false),
     ] {
-        let mut active = active_fixture(HelperState::default()).await?;
-        // Advance only between I/O exchanges so virtual time cannot outrun
-        // the socket and Helper/Caddy fixture responses.
+        // Hold local observation so the clock jumps cannot expire an unrelated Helper call.
+        let resources = fixture(HelperState::default()).await?;
+        let local = tokio::spawn(std::future::pending());
+        let release = local.abort_handle();
+        let mut active = start_active(resources, Some(local)).await?;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(35)).await;
         tokio::time::resume();
         active.target(snapshot()).await?;
-        active.next_snapshot().await?;
+        active.resources.wait_for_plan().await?;
 
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(later_seconds)).await;
@@ -630,6 +645,11 @@ async fn active_stability_requires_valid_traffic_after_sixty_seconds()
         active.socket.feed(final_message).await?;
         active.socket.feed(WsMessage::Close(None)).await?;
         active.socket.flush().await?;
+        timeout(Duration::from_secs(10), async {
+            while matches!(active.socket.next().await, Some(Ok(_))) {}
+        })
+        .await?;
+        release.abort();
         let stable = timeout(Duration::from_secs(10), &mut active.pump).await??;
         assert_eq!(
             stable,
@@ -918,24 +938,7 @@ async fn silence_closes_transport_but_joins_owned_recovery_before_reconnect()
         wake.notified().await;
         recovery.recover_local().await
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let client = TcpStream::connect(listener.local_addr()?).await?;
-    let (server, _) = listener.accept().await?;
-    let client =
-        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
-    let socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-    let session_id = *Uuid::now_v7().as_bytes();
-    let snapshots = Arc::clone(&resources.snapshots);
-    let pump = tokio::spawn(
-        async move { run_active(client, session_id, snapshots, Some(local), &mut 0).await }
-            .with_current_subscriber(),
-    );
-    let mut active = ActiveFixture {
-        resources,
-        socket,
-        pump,
-        session_id,
-    };
+    let mut active = start_active(resources, Some(local)).await?;
     let mut newer = destructive_target();
     newer
         .target
