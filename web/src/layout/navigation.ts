@@ -17,6 +17,7 @@ import {
   Tv,
   Users,
   MonitorPlay,
+  Megaphone,
 } from "lucide-react";
 
 export interface NavItem {
@@ -67,6 +68,12 @@ export const navigation: NavGroup[] = [
         label: "Waiting screen",
         icon: MonitorPlay,
         description: "Contest name and manual announcement on workstations",
+      },
+      {
+        to: "/incidents",
+        label: "Incidents",
+        icon: Megaphone,
+        description: "Venue-wide incident notices and progress updates",
       },
       {
         to: "/enrollment",

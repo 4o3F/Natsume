@@ -6,6 +6,7 @@ import { AccountsPage } from "@/pages/accounts-page";
 import { DevicesPage } from "@/pages/devices-page";
 import { EnrollmentPage } from "@/pages/enrollment-page";
 import { EventsPage } from "@/pages/events-page";
+import { IncidentsPage } from "@/pages/incidents-page";
 import { LoginPage } from "@/pages/login-page";
 import { MonitorPage } from "@/pages/monitor-page";
 import { PhotoImportsPage } from "@/pages/photo-imports-page";
@@ -45,6 +46,7 @@ export function App() {
           <Route path="/enrollment" element={<EnrollmentPage />} />
           <Route path="/targets" element={<TargetsPage />} />
           <Route path="/waiting" element={<WaitingPage />} />
+          <Route path="/incidents" element={<IncidentsPage />} />
           <Route path="/events" element={<EventsPage />} />
           <Route path="/monitor" element={<MonitorPage />} />
           <Route path="/print" element={<PrintQueuePage />} />

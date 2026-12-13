@@ -605,7 +605,7 @@ Linux Firefox 不能只靠 ImportEnterpriseRoots=true 导入系统 CA；[Mozilla
 
 ### 7.4 启动并检查配套样机
 
-确认桌面集成、waiting/teams 和 Home 模板已完成。Daemon 与 Agent 需要一起升级到本地协议版本 5。在 waiting 账号创建后应用缓存目录权限，确认 waiting 可以读取和遍历合照目录，teams 无法进入该目录。
+确认桌面集成、waiting/teams 和 Home 模板已完成。Daemon 与 Agent 需要一起升级到本地协议版本 6。在 waiting 账号创建后应用缓存目录权限，确认 waiting 可以读取和遍历合照目录，teams 无法进入该目录。
 
 ~~~bash
 dpkg-query -W natsume-client
@@ -694,6 +694,22 @@ curl --show-error --silent --output /dev/null --write-out '%{http_code}\n' \
 测试 **Show waiting screen** → **Show contest desktop**，确认前台切换及比赛进程/Home 保留。在比赛终端运行 `echo "$XDG_SESSION_TYPE"` 应为 `wayland`。
 
 **Terminate** 终止并重建比赛会话，**Reset home** 重置比赛 Home。只在授权样机/维护窗口测试，先保存数据，不用在赛工位做破坏性验证。
+
+#### 验收全场事件通报
+
+在隔离的测试实例上验收。通报会发送到这套 Server 的所有在线工作站，离线工作站重连后也会收到当前状态。
+
+1. 在比赛桌面找到时钟旁的状态入口。启用 Dash to Panel 的比赛镜像默认将它放在屏幕底部。正常时显示绿色 `All Systems Operational`，窄屏可显示 `Operational`。在管理端打开 **Incidents**，查看员应只能阅读。
+2. 管理员选择 **New incident**，填写英文标题、状态和处理说明，检查确认框中的全场发布范围后发送。核对 Waiting 的公告区域和比赛桌面的状态、时间线与静音通知。通报期间照片和学校标志按原设置轮播。
+3. 用 **Post update** 补充进展，核对送达数。分母是启用的工作站数，分子是在线且已确认该事件最新进展的工作站数。工作站离线时分子下降，桌面显示灰色 `Status Unavailable`。重新连接后应直接显示最新进展。
+4. 用 **Resolve** 发布最终说明。全部事件解决后核对绿色 `Issue Resolved`，三分钟后确认桌面恢复正常状态、Waiting 恢复原公告、菜单仍可查最近的进展。
+
+若找不到状态入口，检查扩展文件、Ubuntu 会话模式的启用名单及当前登录用户。若显示灰色，在样机执行以下只读检查。正常且没有历史事件时，返回的结构体应包含 `true`、`operational` 和空事件列表。
+
+~~~bash
+test -f /usr/share/gnome-shell/extensions/system-status@natsume/metadata.json
+sudo -u teams busctl --system call org.natsume.Device1 /org/natsume/SystemStatus1 org.natsume.SystemStatus1 GetStatus
+~~~
 
 ### 7.7 完成后关闭窗口，注销会话
 
@@ -814,6 +830,8 @@ sudo systemctl start natsume-server.service
 | 升级 Deb | 先读迁移说明并完整备份；升级 Server 后显式重启；Client 与已应用的镜像/PAM/GDM/Home 模板共同验收 |
 
 包不生成、覆盖、改权限或删除部署方 config/CA，更新文件由部署方负责。配置在进程启动时重新加载，不依赖安装脚本自动修正。
+
+启用事件通报时先备份业务库，再升级并重启 Server，确认启动时已应用第 18 项业务迁移。同步更新 Web、Daemon、Agent 和比赛镜像的扩展名单。旧 Server 不提供通报数据，新桌面会显示灰色状态。旧 Client 不回报送达版本。
 
 Client 升级不会自动修改镜像项目维护的桌面配置或 Home 模板。升级/回退须遵守[运行环境的维护要求](client-environment.zh-CN.md#维护要求)，不能只降级 Deb 然后沿用不兼容状态。不要克隆运行过机器的身份、Control/Gateway key、Enrollment 或 Home reset 状态到其他机器。
 

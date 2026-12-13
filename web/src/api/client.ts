@@ -3,6 +3,7 @@ import type {
   BatchDetailResponse_Serialize as BatchDetailResponse,
   BatchSummary_Serialize as BatchSummary,
   BindingResponse,
+  CreateIncidentRequest,
   DeviceListState,
   DeviceResponse_Serialize as DeviceResponse,
   DeviceSummaries_Serialize as DeviceSummaries,
@@ -15,6 +16,7 @@ import type {
   EventPage_Serialize as EventPage,
   ImportPendingResponse_Serialize as ImportPendingResponse,
   ImportPreviewResponse_Serialize as ImportPreviewResponse,
+  IncidentOverview,
   OperatorAccountResponse,
   OperatorInvitationIssuedResponse,
   OperatorInvitationResponse,
@@ -34,6 +36,7 @@ import type {
   PhotoSource,
   PhotoSourceCreate,
   PhotoSourceStateUpdate,
+  PostIncidentUpdateRequest,
   PrintQueueEntry_Serialize as PrintQueueEntry,
   PrintExecution_Serialize as PrintExecution,
   PrintRequeue,
@@ -384,6 +387,21 @@ export function createApiClient(
       json<EnvironmentBaseline>(
         "PUT",
         `/api/v2/devices/${encodeURIComponent(id)}/environment-baseline`,
+        body,
+        options,
+      ),
+    listIncidents: (options?: RequestOptions) =>
+      request<IncidentOverview>("GET", "/api/v2/incidents", options),
+    createIncident: (body: CreateIncidentRequest, options?: RequestOptions) =>
+      json<void>("POST", "/api/v2/incidents", body, options),
+    postIncidentUpdate: (
+      id: string,
+      body: PostIncidentUpdateRequest,
+      options?: RequestOptions,
+    ) =>
+      json<void>(
+        "POST",
+        `/api/v2/incidents/${encodeURIComponent(id)}/updates`,
         body,
         options,
       ),
