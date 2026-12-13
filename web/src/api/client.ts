@@ -59,6 +59,7 @@ import type {
   WorkstationLayout,
   WorkstationReport_Serialize as WorkstationReport,
   WorkstationWaiting,
+  WorkstationWaitingStatus_Serialize as WorkstationWaitingStatus,
 } from "./generated/types";
 
 export interface ApiResult<T> {
@@ -387,7 +388,7 @@ export function createApiClient(
         options,
       ),
     getWorkstationWaiting: (options?: RequestOptions) =>
-      request<WorkstationWaiting>(
+      request<WorkstationWaitingStatus>(
         "GET",
         "/api/v2/workstation-waiting",
         options,
@@ -396,7 +397,7 @@ export function createApiClient(
       body: WorkstationWaiting,
       options?: RequestOptions,
     ) =>
-      json<WorkstationWaiting>(
+      json<WorkstationWaitingStatus>(
         "PUT",
         "/api/v2/workstation-waiting",
         body,

@@ -11,6 +11,7 @@ import {
   linesPerPage,
   pageCount,
   pageRegion,
+  photoCoverage,
   sharesPage,
   scalarCount,
   singleParagraph,
@@ -22,6 +23,7 @@ const saved = {
   contest_name: "Regional",
   announcement_zh: "请保持安静",
   announcement_en: "Please stay quiet",
+  photo_rotation_enabled: false,
 };
 
 describe("scalarCount", () => {
@@ -75,6 +77,7 @@ describe("waitingIssues", () => {
         contest_name: "x".repeat(129),
         announcement_zh: "ok",
         announcement_en: "a\tb",
+        photo_rotation_enabled: false,
       }),
     ).toEqual({ contest_name: "too_long", announcement_en: "control" });
   });
@@ -111,11 +114,13 @@ describe("helpers", () => {
         contest_name: " a ",
         announcement_zh: " b",
         announcement_en: "c ",
+        photo_rotation_enabled: true,
       }),
     ).toEqual({
       contest_name: "a",
       announcement_zh: "b",
       announcement_en: "c",
+      photo_rotation_enabled: true,
     });
   });
 
@@ -140,6 +145,7 @@ describe("describeChanges", () => {
           contest_name: " ",
           announcement_zh: "新的公告",
           announcement_en: "Hello",
+          photo_rotation_enabled: false,
         },
       ),
     ).toEqual([
@@ -159,10 +165,49 @@ describe("describeChanges", () => {
     ]);
   });
 
+  it("describes turning team photo rotation on and off", () => {
+    expect(
+      describeChanges(saved, { ...saved, photo_rotation_enabled: true }),
+    ).toEqual(["Team photo rotation is turned on."]);
+    expect(
+      describeChanges(
+        { ...saved, photo_rotation_enabled: true },
+        { ...saved, photo_rotation_enabled: false },
+      ),
+    ).toEqual(["Team photo rotation is turned off."]);
+  });
+
   it("returns nothing when only surrounding whitespace differs", () => {
     expect(
       describeChanges(saved, { ...saved, contest_name: " Regional " }),
     ).toEqual([]);
+  });
+});
+
+describe("rotation toggle", () => {
+  it("counts a toggle-only change as an edit", () => {
+    expect(
+      isWaitingUnchanged({ ...saved, photo_rotation_enabled: true }, saved),
+    ).toBe(false);
+  });
+});
+
+describe("photoCoverage", () => {
+  it("rounds the percentage and caps it at 100", () => {
+    expect(photoCoverage(1, 3)).toEqual({
+      percent: 33,
+      label: "1 / 3 teams have photos (33%)",
+    });
+    expect(photoCoverage(2, 3).percent).toBe(67);
+    expect(photoCoverage(0, 5).percent).toBe(0);
+    expect(photoCoverage(7, 5).percent).toBe(100);
+  });
+
+  it("does not divide when the roster has no teams", () => {
+    expect(photoCoverage(0, 0)).toEqual({
+      percent: null,
+      label: "No teams in roster",
+    });
   });
 });
 
