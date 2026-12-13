@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { openAccountMenu } from "./fixtures/ui";
+import { emptyApiBody } from "./fixtures/devices";
 
 interface ClipboardFixtureWindow extends Window {
   rejectPendingClipboard?: () => void;
@@ -65,7 +66,9 @@ async function mockNotifications(page: Page, deferredClipboard: boolean) {
         },
       });
     expect(request.method()).toBe("GET");
-    return route.fulfill({ json: [] });
+    return route.fulfill({
+      json: emptyApiBody(new URL(request.url()).pathname),
+    });
   });
   await page.goto("/print/printers");
   await page

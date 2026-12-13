@@ -42,6 +42,7 @@ pub(super) struct CurrentPlan {
 
 /// Latest validated target waiting for the canceled running plan to stop.
 pub(super) struct PendingPlan {
+    pub(super) queued_at: Instant,
     pub(super) fence: tokio_util::sync::CancellationToken,
     pub(super) target: ObservedTarget,
 }
@@ -64,7 +65,11 @@ impl RetrySchedule {
 
     pub(super) fn wake(&mut self, now: Instant) {
         if let Some(deadline) = &mut self.deadline {
-            *deadline = (*deadline).min(now + Duration::from_millis(75));
+            let earlier = now + Duration::from_millis(75);
+            if earlier < *deadline {
+                *deadline = earlier;
+                tracing::debug!("session event advanced retry");
+            }
         }
     }
 
@@ -109,8 +114,18 @@ pub(super) fn queue_latest_plan(
             .ok_or(SnapshotError::InvalidServerSnapshot)?,
     );
     let presentation = crate::reconcile::snapshot_presentation(&target);
+    let mut target = target;
+    let announcement =
+        target
+            .waiting
+            .take()
+            .map(|text| natsume_workstation_ipc::WaitingAnnouncement {
+                contest_name: text.contest_name,
+                announcement_zh: text.announcement_zh,
+                announcement_en: text.announcement_en,
+            });
     let target = Arc::new(validate_server_snapshot(target)?);
-    snapshots.accept_presentation(presentation)?;
+    snapshots.accept_presentation(presentation, announcement)?;
     let redundant = target_is_redundant(
         current.as_ref().map(|plan| plan.target.state.as_ref()),
         pending.as_ref().map(|plan| plan.target.state.as_ref()),
@@ -146,7 +161,11 @@ pub(super) fn queue_latest_plan(
     } else {
         snapshots.begin_plan(&fence)?;
     }
-    let latest = PendingPlan { fence, target };
+    let latest = PendingPlan {
+        fence,
+        target,
+        queued_at: received_at,
+    };
     if current.is_some() || observation_running {
         if let Some(current) = current.as_ref() {
             current.fence.cancel();
@@ -183,7 +202,11 @@ pub(super) fn start_plan(
     retry_wakes: &mut watch::Receiver<()>,
 ) -> CurrentPlan {
     drop(retry_wakes.borrow_and_update());
-    let PendingPlan { fence, target } = pending;
+    let PendingPlan {
+        fence,
+        target,
+        queued_at,
+    } = pending;
     let task_fence = fence.clone();
     *next_plan += 1;
     let context = PlanContext {
@@ -195,6 +218,11 @@ pub(super) fn start_plan(
     let task_target = Arc::clone(&target.state);
     let task = tokio::spawn(
         async move {
+            tracing::debug!(
+                plan = task_context.plan,
+                queue_us = u64::try_from(queued_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                "reconcile started"
+            );
             snapshots
                 .reconcile(&task_target, task_fence, &task_context)
                 .await

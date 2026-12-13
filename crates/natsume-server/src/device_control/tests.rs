@@ -7,10 +7,9 @@ use std::{collections::HashSet, fs, path::PathBuf, sync::Arc, time::Duration};
 use diesel::{
     Connection as _, ExpressionMethods, QueryDsl, RunQueryDsl, connection::SimpleConnection,
 };
-use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt as _, StreamExt as _};
 use natsume_workstation_protocol::{
-    CONTROL_ROUTE, CONTROL_SUBPROTOCOL,
+    CONTROL_ROUTE, CONTROL_SUBPROTOCOL, ControlSigningKey,
     generated::{
         ActualState, BindingAccessActualState, BindingArtifactState, ClientActiveEnvelope,
         ClientHandshakeEnvelope, ClientInputState, ClientProof, ClientStateSnapshot,
@@ -20,7 +19,6 @@ use natsume_workstation_protocol::{
         client_active_envelope, client_handshake_envelope, client_proof, server_active_envelope,
         server_handshake_envelope,
     },
-    sign_client_proof,
 };
 use prost::Message as _;
 use tokio::{
@@ -54,6 +52,10 @@ use super::actor::{
     TARGET_REFRESH_INTERVAL, TRANSIENT_FAILURE_LIMIT, TRANSIENT_RETRY_DELAY,
 };
 use crate::journal::JournalContext;
+
+pub(super) fn fixture_key(seed: u8) -> ControlSigningKey {
+    ControlSigningKey::from_seed(&[seed; 32]).unwrap_or_else(|error| panic!("test key: {error}"))
+}
 
 const MACHINE_HARDWARE_ID: &str = "a9aa9d04-3ece-5567-8260-910930ff5e03";
 const DOMJUDGE_ORIGIN: &str = "https://domjudge.example.test";
@@ -91,7 +93,7 @@ async fn assert_supervised_reattach(fixture: &Fixture) {
         .unwrap_or_else(|| panic!("authority"));
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) = control
-        .attach_device_lease(&admission(control), machine, authority, outbound)
+        .attach_device_lease(&admission(control), machine, &authority, outbound)
         .await
         .unwrap_or_else(|error| panic!("attach admission: {error}"))
         .unwrap_or_else(|| panic!("reattach failed"));
@@ -121,7 +123,7 @@ async fn supervision_reports_panics_without_payload_and_recovers_attachment() {
     let captured = CapturedLogs::default();
     let device_id = async {
         let fixture = Fixture::new().await;
-        let device_id = fixture.activate(&SigningKey::from_bytes(&[0x78; 32])).await;
+        let device_id = fixture.activate(&fixture_key(0x78)).await;
         let (_handle, supervisor) = super::actor::spawn_test_actor(
             &fixture.runtime.device_control().registry,
             device_id,
@@ -175,7 +177,7 @@ async fn supervision_closed_entry_is_replaced_once_and_late_cleanup_preserves_re
     let captured = CapturedLogs::default();
     async {
         let fixture = Fixture::new().await;
-        let device_id = fixture.activate(&SigningKey::from_bytes(&[0x79; 32])).await;
+        let device_id = fixture.activate(&fixture_key(0x79)).await;
         let registry = &fixture.runtime.device_control().registry;
         let (stale, supervisor) = super::actor::spawn_test_actor(registry, device_id, async {
             panic!("late_actor_secret_canary");
@@ -266,7 +268,7 @@ async fn supervision_respawn_waits_for_in_flight_disable_and_revoke_commits() {
 
 async fn assert_supervised_authority_commit(revoke: bool) {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x7a; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x7a)).await;
     let control = fixture.runtime.device_control();
     let machine =
         MachineHardwareId::parse(MACHINE_HARDWARE_ID).unwrap_or_else(|| panic!("machine ID"));
@@ -340,7 +342,7 @@ async fn assert_supervised_authority_commit(revoke: bool) {
     let (outbound, _outgoing) = mpsc::channel(1);
     assert!(
         control
-            .attach_device_lease(&admission(control), machine, authority, outbound)
+            .attach_device_lease(&admission(control), machine, &authority, outbound)
             .await
             .unwrap_or_else(|error| panic!("attach admission: {error}"))
             .is_none()
@@ -378,7 +380,7 @@ async fn supervision_authority_mutation_relocks_replacement_after_lookup_race() 
 async fn assert_replacement_fence_is_current(supervised: bool, revoke: bool) {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x7b; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x7b)).await;
     let control = fixture.runtime.device_control();
     let accepted = admission(control);
     let (exit, exited) = tokio::sync::oneshot::channel();
@@ -421,7 +423,7 @@ async fn assert_replacement_fence_is_current(supervised: bool, revoke: bool) {
         .unwrap_or_else(|| panic!("authority"));
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, attached) = control
-        .attach_device_lease(&accepted, machine, authority, outbound)
+        .attach_device_lease(&accepted, machine, &authority, outbound)
         .await
         .unwrap_or_else(|error| panic!("{error}"))
         .unwrap_or_else(|| panic!("replacement attach"));
@@ -469,7 +471,7 @@ async fn assert_replacement_fence_is_current(supervised: bool, revoke: bool) {
             .is_none()
     );
     let refused = control
-        .attach_device_lease(&accepted, machine, authority, mpsc::channel(1).0)
+        .attach_device_lease(&accepted, machine, &authority, mpsc::channel(1).0)
         .await;
     assert!(matches!(refused, Ok(None)));
     if !supervised {
@@ -491,7 +493,7 @@ async fn network_addresses_ignore_replaced_leases_and_survive_disconnect()
 -> Result<(), crate::test_error::TestError> {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x76; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x76)).await;
     let control = fixture.runtime.device_control();
     let authority = control
         .device
@@ -510,7 +512,7 @@ async fn network_addresses_ignore_replaced_leases_and_survive_disconnect()
     handle
         .record_network_addresses(
             session,
-            authority,
+            authority.clone(),
             "192.0.2.20".parse()?,
             Some("192.0.2.20".parse()?),
         )
@@ -564,7 +566,7 @@ async fn network_addresses_ignore_replaced_leases_and_survive_disconnect()
 #[tokio::test]
 async fn coordinator_survives_its_composition_and_leases_do_not_keep_it_alive() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x77; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x77)).await;
     // The fixture keeps database files alive, independently of this composition.
     // The whole assembly, including routes and the runtime owner, is released.
     let composition = Arc::new(
@@ -593,7 +595,7 @@ async fn coordinator_survives_its_composition_and_leases_do_not_keep_it_alive() 
         .attach_device_lease(
             &admission(&control),
             machine_hardware_id,
-            authority,
+            &authority,
             outbound,
         )
         .await
@@ -630,7 +632,7 @@ async fn coordinator_survives_its_composition_and_leases_do_not_keep_it_alive() 
 #[tokio::test]
 async fn actor_rejects_stale_and_invalid_frames_before_component_writes() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x61; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x61)).await;
 
     let (outbound, mut first_outgoing) = mpsc::channel(1);
     let (first_session, handle) =
@@ -656,6 +658,7 @@ async fn actor_rejects_stale_and_invalid_frames_before_component_writes() {
             .enqueue_client_state(
                 third_session,
                 ClientStateSnapshot {
+                    environment: None,
                     input: None,
                     actual: None,
                 },
@@ -686,7 +689,7 @@ async fn actor_rejects_stale_and_invalid_frames_before_component_writes() {
 async fn full_outbound_queue_terminates_the_current_lease() {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x62; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x62)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -730,7 +733,7 @@ async fn full_outbound_queue_terminates_the_current_lease() {
 #[tokio::test]
 async fn failure_transient_client_state_keeps_the_lease_and_retries() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x81; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x81)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -782,7 +785,7 @@ async fn failure_transient_client_state_keeps_the_lease_and_retries() {
 async fn failure_invalid_csr_still_terminates_the_lease() {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x82; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x82)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -819,7 +822,7 @@ async fn failure_invalid_csr_still_terminates_the_lease() {
 async fn failure_transient_limit_is_shared_by_refresh_and_client_state() {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x83; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x83)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -892,7 +895,7 @@ async fn failure_transient_limit_is_shared_by_refresh_and_client_state() {
 #[tokio::test]
 async fn failure_fencing_evicts_a_lease_with_pending_transient_work() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x84; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x84)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -953,7 +956,7 @@ async fn failure_fencing_evicts_a_lease_with_pending_transient_work() {
 async fn failure_newer_snapshot_replaces_pending_and_success_resets_the_limit() {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x85; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x85)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1039,7 +1042,7 @@ async fn failure_newer_snapshot_replaces_pending_and_success_resets_the_limit() 
 #[tokio::test]
 async fn failure_transient_refresh_retries_without_a_pending_client_snapshot() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x86; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x86)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1212,7 +1215,7 @@ async fn cancelled_http_mutation_commits_and_publishes_the_complete_target()
 
     let _guard = PasswordVerificationTestGuard::acquire().await;
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x77; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x77)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1336,9 +1339,58 @@ async fn await_query_failure(failures: &Notify) {
 }
 
 #[tokio::test]
+async fn publishing_and_withdrawing_waiting_text_preserves_the_control_target() {
+    let fixture = Fixture::new().await;
+    let device_id = fixture.activate(&fixture_key(0x61)).await;
+    let control = fixture.runtime.device_control();
+    let (outbound, mut outgoing) = mpsc::channel(1);
+    let (session_id, handle) = replace_current_lease(control, device_id, outbound).await;
+    assert!(
+        handle
+            .enqueue_client_state(session_id, valid_snapshot())
+            .await
+            .is_ok()
+    );
+    let mut next = async || {
+        let packet = timeout(Duration::from_secs(5), outgoing.recv())
+            .await
+            .unwrap_or_else(|_| panic!("target timeout"))
+            .unwrap_or_else(|| panic!("lease closed"));
+        let Some(server_active_envelope::Body::ServerState(snapshot)) = packet.envelope.body else {
+            panic!("expected complete server state");
+        };
+        snapshot
+    };
+    let initial = next().await;
+    assert!(initial.waiting.is_none());
+    let mut config = control
+        .waiting()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    config.announcement_zh = " 请稍候 ".into();
+    let mut saved = control
+        .replace_waiting(config)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut published = next().await;
+    assert_eq!(
+        published
+            .waiting
+            .take()
+            .map(|notice| notice.announcement_zh)
+            .as_deref(),
+        Some("请稍候")
+    );
+    assert_eq!(published, initial);
+    saved.announcement_zh.clear();
+    assert!(control.replace_waiting(saved).await.is_ok());
+    assert_eq!(next().await, initial);
+}
+
+#[tokio::test]
 async fn dirty_refreshes_the_complete_target_after_commit() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x63; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x63)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1391,7 +1443,7 @@ async fn dirty_refreshes_the_complete_target_after_commit() {
 #[tokio::test]
 async fn periodic_refresh_recovers_the_current_target_without_dirty() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x73; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x73)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1441,7 +1493,7 @@ async fn periodic_refresh_recovers_the_current_target_without_dirty() {
 #[tokio::test]
 async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x64; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x64)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1465,6 +1517,7 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
             .enqueue_client_state(
                 session_id,
                 ClientStateSnapshot {
+                    environment: None,
                     input: Some(ClientInputState {
                         gateway_credential: None,
                         binding: None,
@@ -1527,7 +1580,7 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
 #[tokio::test]
 async fn authority_commit_fences_a_waiting_old_client_state_before_component_writes() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x6b; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x6b)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1562,7 +1615,7 @@ async fn authority_commit_fences_a_waiting_old_client_state_before_component_wri
 #[tokio::test]
 async fn cancelled_request_does_not_cancel_authority_fence_completion() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x6c; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x6c)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (_session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1676,24 +1729,16 @@ async fn approval_uses_current_authority_instead_of_review_creation_state() {
         .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid"));
     let first_evidence = ValidatedEnrollmentEvidence::new(
         machine_hardware_id,
-        ControlPublicKey::parse(
-            &SigningKey::from_bytes(&[0x6d; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .unwrap_or_else(|| panic!("the first control key is valid")),
+        ControlPublicKey::parse(fixture_key(0x6d).public_key())
+            .unwrap_or_else(|| panic!("the first control key is valid")),
         EvidenceQuality::Strong,
         "2.0.0".to_owned(),
         "2.0.0".to_owned(),
     );
     let second_evidence = ValidatedEnrollmentEvidence::new(
         machine_hardware_id,
-        ControlPublicKey::parse(
-            &SigningKey::from_bytes(&[0x6e; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .unwrap_or_else(|| panic!("the second control key is valid")),
+        ControlPublicKey::parse(fixture_key(0x6e).public_key())
+            .unwrap_or_else(|| panic!("the second control key is valid")),
         EvidenceQuality::Strong,
         "2.0.0".to_owned(),
         "2.0.0".to_owned(),
@@ -1733,7 +1778,7 @@ async fn approval_uses_current_authority_instead_of_review_creation_state() {
         .await
         .unwrap_or_else(|error| panic!("first approval failed: {error:?}"));
     assert!(
-        matches!(first_activation.await, Ok(Ok(actual)) if actual == EnrollmentReviewDecision::Activated(first_authority))
+        matches!(first_activation.await, Ok(Ok(actual)) if actual == EnrollmentReviewDecision::Activated(first_authority.clone()))
     );
 
     let device_id = first_authority.device_id();
@@ -1776,7 +1821,7 @@ async fn approval_uses_current_authority_instead_of_review_creation_state() {
 #[tokio::test]
 async fn replacement_attach_clears_actual_and_old_session_cannot_restore_it() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x65; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x65)).await;
     let (first_outbound, mut first_outgoing) = mpsc::channel(1);
     let (first_session, first_handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, first_outbound).await;
@@ -1831,7 +1876,7 @@ async fn authority_change_after_precheck_is_rejected_after_attach() {
     let fixture = &recorded.fixture;
     let machine_hardware_id = MachineHardwareId::parse(MACHINE_HARDWARE_ID)
         .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid"));
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x66; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x66)).await;
     let authority = fixture
         .runtime
         .device_control()
@@ -1853,7 +1898,7 @@ async fn authority_change_after_precheck_is_rejected_after_attach() {
             .attach_device_lease(
                 &admission(&task_control),
                 machine_hardware_id,
-                authority,
+                &authority,
                 outbound,
             )
             .await
@@ -1916,7 +1961,7 @@ async fn authority_change_after_precheck_is_rejected_after_attach() {
 #[tokio::test]
 async fn failed_authority_commits_leave_the_current_lease_unfenced() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x76; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x76)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1976,7 +2021,7 @@ async fn failed_authority_commits_leave_the_current_lease_unfenced() {
 #[tokio::test]
 async fn approval_coordinator_evicts_the_old_lease_and_notifies() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x67; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x67)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -1994,12 +2039,8 @@ async fn approval_coordinator_evicts_the_old_lease_and_notifies() {
     let replacement = ValidatedEnrollmentEvidence::new(
         MachineHardwareId::parse(MACHINE_HARDWARE_ID)
             .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid")),
-        ControlPublicKey::parse(
-            &SigningKey::from_bytes(&[0x68; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .unwrap_or_else(|| panic!("the replacement control key is valid")),
+        ControlPublicKey::parse(fixture_key(0x68).public_key())
+            .unwrap_or_else(|| panic!("the replacement control key is valid")),
         EvidenceQuality::Strong,
         "2.0.0".to_owned(),
         "2.0.0".to_owned(),
@@ -2094,7 +2135,7 @@ async fn registry_accepts_six_hundred_devices() {
 #[tokio::test]
 async fn batch_and_single_active_device_status_have_the_same_convergence() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x70; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x70)).await;
     fixture
         .runtime
         .device_control()
@@ -2339,7 +2380,7 @@ async fn closing_window_restores_manual_review_for_new_connections() {
 #[tokio::test]
 async fn automatic_key_replacement_evicts_the_old_lease_before_activation_delivery() {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x72; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x72)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (_session_id, _handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
@@ -2680,7 +2721,7 @@ async fn handshake_capacity_rejects_before_upgrade_and_recovers_after_timeout() 
 #[tokio::test]
 async fn full_manual_review_capacity_does_not_block_resume_or_existing_control() {
     let fixture = Fixture::new().await;
-    let signing_key = SigningKey::from_bytes(&[0x72; 32]);
+    let signing_key = fixture_key(0x72);
     fixture.activate(&signing_key).await;
     let control = fixture.runtime.device_control();
     let held = Arc::clone(&control.handshakes)
@@ -2692,7 +2733,8 @@ async fn full_manual_review_capacity_does_not_block_resume_or_existing_control()
     assert_eq!(control.handshakes.available_permits(), 1);
     let evidence = ValidatedEnrollmentEvidence::new(
         MachineHardwareId::parse(MACHINE_HARDWARE_ID).unwrap_or_else(|| panic!("fixture HWID")),
-        ControlPublicKey::parse(&[0x61; 32]).unwrap_or_else(|| panic!("fixture key")),
+        ControlPublicKey::parse(fixture_key(0x61).public_key())
+            .unwrap_or_else(|| panic!("fixture key")),
         EvidenceQuality::Strong,
         "2.0.0".to_owned(),
         "2.0.0".to_owned(),
@@ -2735,20 +2777,21 @@ async fn full_manual_review_capacity_does_not_block_resume_or_existing_control()
     else {
         panic!("missing challenge")
     };
-    let proof = sign_client_proof(
-        &signing_key,
-        &challenge,
-        ClientProof {
-            client_ip: None,
-            daemon_version: "2.0.0".to_owned(),
-            agent_version: "2.0.0".to_owned(),
-            machine_hardware_id: MACHINE_HARDWARE_ID.to_owned(),
-            signature: Vec::new(),
-            purpose: Some(client_proof::Purpose::Resume(
-                natsume_workstation_protocol::generated::ResumeSession::default(),
-            )),
-        },
-    );
+    let proof = signing_key
+        .sign_client_proof(
+            &challenge,
+            ClientProof {
+                client_ip: None,
+                daemon_version: "2.0.0".to_owned(),
+                agent_version: "2.0.0".to_owned(),
+                machine_hardware_id: MACHINE_HARDWARE_ID.to_owned(),
+                signature: Vec::new(),
+                purpose: Some(client_proof::Purpose::Resume(
+                    natsume_workstation_protocol::generated::ResumeSession::default(),
+                )),
+            },
+        )
+        .unwrap_or_else(|error| panic!("sign proof: {error}"));
     send_handshake(
         &mut resumed,
         ClientHandshakeEnvelope {
@@ -2910,22 +2953,23 @@ async fn submit_enrollment_proof(socket: &mut TestSocket) {
     else {
         panic!("Server did not begin with a challenge");
     };
-    let signing_key = SigningKey::from_bytes(&[0x63; 32]);
-    let proof = sign_client_proof(
-        &signing_key,
-        &challenge,
-        ClientProof {
-            client_ip: Some("127.0.0.2".to_owned()),
-            daemon_version: "2.0.0".to_owned(),
-            agent_version: "2.0.0".to_owned(),
-            machine_hardware_id: MACHINE_HARDWARE_ID.to_owned(),
-            signature: Vec::new(),
-            purpose: Some(client_proof::Purpose::Enrollment(EnrollmentAttempt {
-                candidate_public_key: signing_key.verifying_key().to_bytes().to_vec(),
-                evidence_quality: EnrollmentEvidenceQuality::Strong.into(),
-            })),
-        },
-    );
+    let signing_key = fixture_key(0x63);
+    let proof = signing_key
+        .sign_client_proof(
+            &challenge,
+            ClientProof {
+                client_ip: Some("127.0.0.2".to_owned()),
+                daemon_version: "2.0.0".to_owned(),
+                agent_version: "2.0.0".to_owned(),
+                machine_hardware_id: MACHINE_HARDWARE_ID.to_owned(),
+                signature: Vec::new(),
+                purpose: Some(client_proof::Purpose::Enrollment(EnrollmentAttempt {
+                    candidate_public_key: signing_key.public_key().to_vec(),
+                    evidence_quality: EnrollmentEvidenceQuality::Strong.into(),
+                })),
+            },
+        )
+        .unwrap_or_else(|error| panic!("sign proof: {error}"));
     send_handshake(
         socket,
         ClientHandshakeEnvelope {
@@ -2958,6 +3002,7 @@ async fn replace_current_lease(
 
 fn valid_snapshot() -> ClientStateSnapshot {
     ClientStateSnapshot {
+        environment: None,
         input: Some(ClientInputState {
             gateway_credential: None,
             binding: None,
@@ -3052,7 +3097,7 @@ async fn receive_binary(socket: &mut TestSocket) -> Vec<u8> {
 async fn shutdown_closes_all_registry_leases_including_awaiting_actual_and_rejects_admission() {
     let mut recorded = journal::RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let first = fixture.activate(&SigningKey::from_bytes(&[0x31; 32])).await;
+    let first = fixture.activate(&fixture_key(0x31)).await;
     let (outbound, mut active) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), first, outbound).await;
@@ -3117,7 +3162,7 @@ async fn shutdown_closes_all_registry_leases_including_awaiting_actual_and_rejec
         fixture
             .runtime
             .device_control()
-            .attach_device_lease(&accepted, machine, authority, mpsc::channel(1).0)
+            .attach_device_lease(&accepted, machine, &authority, mpsc::channel(1).0)
             .await,
         Err(super::AdmissionUnavailable::ServerStopping)
     ));
@@ -3213,7 +3258,7 @@ async fn stalled_proof_handshake_is_interrupted_and_releases_its_admission()
 async fn registry_drain_owns_an_attach_already_waiting_on_the_actor_fence()
 -> Result<(), crate::test_error::TestError> {
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x41; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x41)).await;
     let control = fixture.runtime.device_control();
     let accepted = admission(control);
     let machine = MachineHardwareId::parse(MACHINE_HARDWARE_ID)
@@ -3229,7 +3274,7 @@ async fn registry_drain_owns_an_attach_already_waiting_on_the_actor_fence()
     let gate = handle.authority_fence.lock().await;
     let prior_weak_count = Arc::weak_count(control);
     let (outbound, mut receiver) = mpsc::channel(1);
-    let attached = control.attach_device_lease(&accepted, machine, authority, outbound);
+    let attached = control.attach_device_lease(&accepted, machine, &authority, outbound);
     tokio::pin!(attached);
     assert!(futures_util::poll!(&mut attached).is_pending());
     timeout(Duration::from_secs(2), async {
@@ -3304,7 +3349,7 @@ async fn closed_registry_cancels_mutations_before_business_commits()
 -> Result<(), crate::test_error::TestError> {
     use crate::component::device::EnrollmentApprovalError;
     let fixture = Fixture::new().await;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x42; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x42)).await;
     let control = fixture.runtime.device_control();
     let accepted = admission(control);
     let machine = MachineHardwareId::parse(MACHINE_HARDWARE_ID)
@@ -3312,12 +3357,8 @@ async fn closed_registry_cancels_mutations_before_business_commits()
     let authority = control.device.find_current_authority(machine).await?;
     let evidence = ValidatedEnrollmentEvidence::new(
         machine,
-        ControlPublicKey::parse(
-            &SigningKey::from_bytes(&[0x43; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .ok_or(crate::test_error::TestError::missing("key"))?,
+        ControlPublicKey::parse(fixture_key(0x43).public_key())
+            .ok_or(crate::test_error::TestError::missing("key"))?,
         EvidenceQuality::Strong,
         "2.0.0".into(),
         "2.0.0".into(),
@@ -3380,7 +3421,7 @@ async fn saturated_journal_does_not_change_device_convergence() {
     let (component, _unconsumed) = crate::journal::JournalComponent::channel(1);
     let journal = component.emitter();
     let fixture = Fixture::with_journal(Some(component)).await;
-    let first = fixture.activate(&SigningKey::from_bytes(&[0x32; 32])).await;
+    let first = fixture.activate(&fixture_key(0x32)).await;
     for attempt in 0..=9 {
         journal.emit(
             crate::journal::event::Event::ReconcileRetry(
@@ -3432,7 +3473,7 @@ async fn exclusively_locked_journal_does_not_block_device_disconnect_and_reconne
     crate::journal::tests::fast_busy(&component).await?;
     let journal = component.emitter();
     let fixture = Fixture::with_journal(Some(component)).await;
-    let first = fixture.activate(&SigningKey::from_bytes(&[0x33; 32])).await;
+    let first = fixture.activate(&fixture_key(0x33)).await;
     let mut lock = diesel::sqlite::SqliteConnection::establish(
         path.to_str()
             .ok_or(crate::test_error::TestError::missing("path"))?,
@@ -3575,11 +3616,11 @@ impl Fixture {
         failures
     }
 
-    async fn activate(&self, signing_key: &SigningKey) -> DeviceId {
+    async fn activate(&self, signing_key: &ControlSigningKey) -> DeviceId {
         let evidence = ValidatedEnrollmentEvidence::new(
             MachineHardwareId::parse(MACHINE_HARDWARE_ID)
                 .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid")),
-            ControlPublicKey::parse(&signing_key.verifying_key().to_bytes())
+            ControlPublicKey::parse(signing_key.public_key())
                 .unwrap_or_else(|| panic!("the fixture control key is valid")),
             EvidenceQuality::Strong,
             "2.0.0".to_owned(),
@@ -3614,7 +3655,7 @@ impl Fixture {
         let authority = approval.authority();
         approval.complete();
         assert!(
-            matches!(activation.await, Ok(Ok(actual)) if actual == super::EnrollmentReviewDecision::Activated(authority))
+            matches!(activation.await, Ok(Ok(actual)) if actual == super::EnrollmentReviewDecision::Activated(authority.clone()))
         );
         authority.device_id()
     }
@@ -3661,7 +3702,12 @@ async fn old_or_mixed_control_protocols_are_rejected_before_handshake() {
     let fixture = &recorded.fixture;
     let (mut socket, server) = connect(fixture).await;
     receive_handshake(&mut socket).await;
-    for protocol in ["natsume.control", "natsume.control, natsume.control.v3"] {
+    let rejected = [
+        "natsume.control",
+        "natsume.control.v3",
+        "natsume.control.v3, natsume.control.v4",
+    ];
+    for protocol in rejected {
         let mut request = repeat_connection_request(&socket);
         request.headers_mut().insert(
             "sec-websocket-protocol",
@@ -3676,7 +3722,8 @@ async fn old_or_mixed_control_protocols_are_rejected_before_handshake() {
         };
         assert_eq!(response.status(), 400);
         assert!(response.body().as_ref().is_some_and(|body| {
-            String::from_utf8_lossy(body).contains("incompatible_device_control_protocol")
+            String::from_utf8_lossy(body)
+                == format!("incompatible_device_control_protocol: expected {CONTROL_SUBPROTOCOL}")
         }));
     }
     assert_eq!(
@@ -3688,7 +3735,7 @@ async fn old_or_mixed_control_protocols_are_rejected_before_handshake() {
         63
     );
     let records = crate::journal::tests::drain_events(&mut recorded.receiver);
-    assert_eq!(records.iter().filter(|record| matches!(&record.event, crate::journal::event::Event::AdmissionRejected(event) if event.stage == crate::journal::event::types::AdmissionStage::ProtocolVersion)).count(), 2);
+    assert_eq!(records.iter().filter(|record| matches!(&record.event, crate::journal::event::Event::AdmissionRejected(event) if event.stage == crate::journal::event::types::AdmissionStage::ProtocolVersion)).count(), rejected.len());
     server.abort();
 }
 
@@ -3741,4 +3788,65 @@ async fn automatic_approval_failure_is_reported_once_when_activation_wins() {
     )));
     drop(socket);
     server.abort();
+}
+
+#[tokio::test]
+async fn environment_baseline_requires_a_live_complete_sample_and_survives_reconnect() {
+    let fixture = Fixture::new().await;
+    let id = fixture.activate(&fixture_key(0x64)).await;
+    let control = fixture.runtime.device_control();
+    let (outbound, mut outgoing) = mpsc::channel(2);
+    let (session, handle) = replace_current_lease(control, id, outbound).await;
+    let template = format!("sha256-{}", "a".repeat(64));
+    let mut state = valid_snapshot();
+    state.environment = Some(
+        natsume_workstation_protocol::generated::WorkstationEnvironment {
+            client_version: "2.13.1".into(),
+            template_version: Some(template.clone()),
+            sampled_at_unix_ms: 1234,
+        },
+    );
+    assert!(handle.enqueue_client_state(session, state).await.is_ok());
+    assert!(matches!(
+        timeout(Duration::from_secs(5), outgoing.recv()).await,
+        Ok(Some(_))
+    ));
+    assert!(matches!(
+        control
+            .set_environment_baseline(id, "old".into(), template.clone())
+            .await,
+        Ok(None)
+    ));
+    let saved = control
+        .set_environment_baseline(id, "2.13.1".into(), template.clone())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("baseline"));
+    assert_eq!(saved.template_version, template);
+    let overview = serde_json::to_value(
+        control
+            .environments()
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(overview["devices"][0]["comparison"], "matches");
+    let (next, _outgoing) = mpsc::channel(1);
+    let _lease = replace_current_lease(control, id, next).await;
+    let overview = serde_json::to_value(
+        control
+            .environments()
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(overview["devices"][0]["comparison"], "unknown");
+    assert_eq!(overview["baseline"]["template_version"], template);
+    assert!(matches!(
+        control
+            .set_environment_baseline(id, "2.13.1".into(), template)
+            .await,
+        Ok(None)
+    ));
 }

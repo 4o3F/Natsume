@@ -9,7 +9,7 @@ use std::{
 };
 
 use image::{ImageFormat, ImageReader};
-use natsume_workstation_ipc::WaitingTeam;
+use natsume_workstation_ipc::{WaitingAnnouncement, WaitingTeam};
 use natsume_workstation_protocol::generated::{BoundTarget, ServerStateSnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -129,6 +129,7 @@ struct Cache {
 
 struct State {
     cache: Cache,
+    announcement: Option<WaitingAnnouncement>,
     offline: bool,
     generation: u64,
 }
@@ -167,6 +168,7 @@ impl Presentation {
                     logo_digest: None,
                     etag: None,
                 },
+                announcement: None,
                 offline: true,
                 generation: 0,
             }),
@@ -205,13 +207,23 @@ impl Presentation {
             state.cache.logo_digest = None;
             state.cache.etag = None;
         }
+        state.announcement = None;
         state.offline = true;
         self.advance(&mut state)?;
         self.clean_images(&state.cache);
         Ok(())
     }
 
-    pub(super) fn accept(&self, team: Option<WaitingTeam>) -> Result<(), SnapshotError> {
+    #[cfg(test)]
+    fn accept(&self, team: Option<WaitingTeam>) -> Result<(), SnapshotError> {
+        self.accept_display(team, None)
+    }
+
+    pub(super) fn accept_display(
+        &self,
+        team: Option<WaitingTeam>,
+        announcement: Option<WaitingAnnouncement>,
+    ) -> Result<(), SnapshotError> {
         let mut state = self
             .state
             .lock()
@@ -238,11 +250,13 @@ impl Presentation {
             // In particular, persist an explicit unbound record before publishing it.
             self.persist(&next)?;
             state.cache = next;
-        }
-        if changed || state.offline {
+            state.announcement = announcement;
             state.offline = false;
             self.advance(&mut state)?;
             self.clean_images(&state.cache);
+        } else if state.announcement != announcement {
+            state.announcement = announcement;
+            self.publish_display(&state, false)?;
         }
         Ok(())
     }
@@ -253,21 +267,27 @@ impl Presentation {
             .lock()
             .map_err(|_| SnapshotError::PresentationCache)?;
         if !state.offline {
+            state.announcement = None;
             state.offline = true;
             self.advance(&mut state)?;
         }
         Ok(())
     }
 
-    fn advance(&self, state: &mut State) -> Result<(), SnapshotError> {
-        state.generation = state.generation.saturating_add(1);
+    fn publish_display(&self, state: &State, repaired: bool) -> Result<(), SnapshotError> {
         self.provider.set_display(
             state.cache.team.clone(),
             self.image_path(&state.cache)
                 .map(|p| p.to_string_lossy().into_owned()),
             state.offline,
-            false,
-        )?;
+            repaired,
+            state.announcement.clone(),
+        )
+    }
+
+    fn advance(&self, state: &mut State) -> Result<(), SnapshotError> {
+        state.generation = state.generation.saturating_add(1);
+        self.publish_display(state, false)?;
         self.changed.send_replace(state.generation);
         Ok(())
     }
@@ -368,13 +388,7 @@ impl Presentation {
         }
         self.persist(&next)?;
         state.cache = next;
-        self.provider.set_display(
-            state.cache.team.clone(),
-            self.image_path(&state.cache)
-                .map(|p| p.to_string_lossy().into_owned()),
-            state.offline,
-            repaired,
-        )?;
+        self.publish_display(&state, repaired)?;
         self.clean_images(&state.cache);
         Ok(())
     }
@@ -934,6 +948,45 @@ mod tests {
             .download()
             .unwrap_or_else(|| panic!("missing request"));
         checked(presentation.finish(&request, Some((png(), Some("\"etag\"".into())))));
+    }
+
+    #[test]
+    fn notice_changes_only_refresh_waiting_and_disconnect_clears_it() {
+        let (_directory, presentation) = fixture();
+        let session = natsume_workstation_ipc::GraphicalSession {
+            logind_session_id: "w1".into(),
+            boot_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        };
+        let snapshot = || {
+            checked(super::super::binding::tests::fixture_snapshot(
+                &presentation.provider,
+                session.clone(),
+            ))
+        };
+        let notice = WaitingAnnouncement {
+            contest_name: "Final".into(),
+            announcement_zh: "请稍候".into(),
+            announcement_en: "Please wait".into(),
+        };
+        checked(presentation.accept(None));
+        let generation = *presentation.changed.borrow();
+        let previous = snapshot().ui_revision;
+        checked(presentation.accept_display(None, Some(notice.clone())));
+        let published = snapshot();
+        assert_eq!(published.announcement.as_ref(), Some(&notice));
+        assert_eq!(published.ui_revision, previous + 1);
+        checked(presentation.accept_display(None, Some(notice.clone())));
+        assert_eq!(snapshot(), published);
+        checked(presentation.accept(None));
+        assert_eq!(snapshot().announcement, None);
+        assert_eq!(snapshot().ui_revision, previous + 2);
+        assert_eq!(*presentation.changed.borrow(), generation);
+        checked(presentation.accept_display(None, Some(notice.clone())));
+        checked(presentation.disconnect());
+        assert!(snapshot().offline);
+        assert_eq!(snapshot().announcement, None);
+        checked(presentation.accept_display(None, Some(notice.clone())));
+        assert_eq!(snapshot().announcement, Some(notice));
     }
 
     #[test]

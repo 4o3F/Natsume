@@ -6,7 +6,10 @@ use uuid::{Uuid, Variant, Version};
 use crate::{
     component::{contest::ContestComponent, device::DeviceId},
     db::{PersistenceError, Transaction},
-    diesel_schema::{binding_negotiations, device_bindings},
+    diesel_schema::{
+        binding_negotiations, device_bindings, workstation_replacements as replacements,
+        workstation_spares as spares,
+    },
 };
 
 type PersistedNegotiation = (String, Option<i64>, Option<String>, Option<String>);
@@ -365,4 +368,94 @@ fn require_uuid_v7(value: Uuid) -> Result<(), PersistenceError> {
     } else {
         Err(PersistenceError::invalid("persisted value"))
     }
+}
+
+pub(super) fn spare_baseline(
+    tx: &mut Transaction<'_>,
+    id: &DeviceId,
+) -> Result<Option<i64>, PersistenceError> {
+    spares::table
+        .find(id.as_text())
+        .select(spares::baseline_reset_epoch)
+        .first(tx.connection())
+        .optional()
+        .map_err(PersistenceError::from)
+}
+
+type PersistedSpare = (DeviceId, i64, Option<i64>);
+pub(super) fn spares(tx: &mut Transaction<'_>) -> Result<Vec<PersistedSpare>, PersistenceError> {
+    use crate::diesel_schema::device_power_targets as power;
+    use diesel::{JoinOnDsl as _, NullableExpressionMethods as _};
+    spares::table
+        .left_join(power::table.on(power::device_id.eq(spares::device_id)))
+        .select((
+            spares::device_id,
+            spares::baseline_reset_epoch,
+            power::expires_at_unix_ms.nullable(),
+        ))
+        .order(spares::device_id)
+        .load::<(String, i64, Option<i64>)>(tx.connection())
+        .map_err(PersistenceError::from)?
+        .into_iter()
+        .map(|(id, baseline, deadline)| {
+            DeviceId::parse(&id)
+                .map(|id| (id, baseline, deadline))
+                .ok_or_else(|| PersistenceError::invalid("spare device id"))
+        })
+        .collect()
+}
+
+pub(super) fn add_spare(
+    tx: &mut Transaction<'_>,
+    id: &DeviceId,
+    baseline: i64,
+) -> Result<usize, PersistenceError> {
+    diesel::insert_into(spares::table)
+        .values((
+            spares::device_id.eq(id.as_text()),
+            spares::baseline_reset_epoch.eq(baseline),
+        ))
+        .execute(tx.connection())
+        .map_err(PersistenceError::from)
+}
+pub(super) fn remove_spare(
+    tx: &mut Transaction<'_>,
+    id: &DeviceId,
+) -> Result<usize, PersistenceError> {
+    diesel::delete(spares::table.find(id.as_text()))
+        .execute(tx.connection())
+        .map_err(PersistenceError::from)
+}
+
+pub(super) fn receipt(
+    tx: &mut Transaction<'_>,
+    previous: Uuid,
+) -> Result<Option<(String, String, String)>, PersistenceError> {
+    replacements::table
+        .find(previous.to_string())
+        .select((
+            replacements::original_device_id,
+            replacements::replacement_device_id,
+            replacements::replacement_binding_id,
+        ))
+        .first(tx.connection())
+        .optional()
+        .map_err(PersistenceError::from)
+}
+pub(super) fn save_receipt(
+    tx: &mut Transaction<'_>,
+    request: super::Replacement,
+    new_binding: Uuid,
+    now: i64,
+) -> Result<usize, PersistenceError> {
+    diesel::insert_into(replacements::table)
+        .values((
+            replacements::previous_binding_id.eq(request.previous.to_string()),
+            replacements::original_device_id.eq(request.original.as_text()),
+            replacements::replacement_device_id.eq(request.spare.as_text()),
+            replacements::replacement_binding_id.eq(new_binding.to_string()),
+            replacements::replaced_at_unix_ms.eq(Some(now)),
+        ))
+        .execute(tx.connection())
+        .map_err(PersistenceError::from)
 }

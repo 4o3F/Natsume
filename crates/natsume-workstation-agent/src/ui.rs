@@ -32,6 +32,7 @@ pub mod school_logo;
 thread_local! {
     static WINDOW: RefCell<Option<SessionWindow>> = const { RefCell::new(None) };
     static CURRENT_SNAPSHOT: RefCell<Option<SessionUiSnapshot>> = const { RefCell::new(None) };
+    static SAVED_DEFAULT_LOGO: RefCell<Option<slint::Image>> = const { RefCell::new(None) };
     static VIEW_GENERATION: Cell<u64> = const { Cell::new(0) };
     static EVIDENCE: RefCell<crate::diagnostics::DiagnosticEvidence> = const { RefCell::new(crate::diagnostics::DiagnosticEvidence {
         latest: Err(crate::diagnostics::ReportReadError::Missing),
@@ -53,7 +54,7 @@ pub fn presentation_receiver() -> watch::Receiver<Option<SessionPresentation>> {
 }
 
 /// Revalidates native geometry and retries after monitor/window events settle.
-/// Healthy static pages do not redraw on the periodic Device1 refresh.
+/// Healthy static pages do not redraw on geometry checks.
 pub fn retry_presentation() {
     let _queued = slint::invoke_from_event_loop(|| {
         WINDOW.with(|window| {
@@ -150,6 +151,60 @@ pub fn seat_input_visible(snapshot: &SessionUiSnapshot) -> bool {
         && snapshot.screen == SessionScreenKind::BindingPrompt
         && snapshot.negotiation_id.is_some()
         && snapshot.submission_epoch.is_some_and(|epoch| epoch != 0)
+}
+
+/// Waiting-only text shown below the team area; empty when it must not appear.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AnnouncementView {
+    /// Whether the announcement band is shown at all.
+    visible: bool,
+    /// Contest name line; empty hides the line.
+    contest_name: String,
+    /// Chinese announcement paragraph; empty hides it.
+    announcement_zh: String,
+    /// English announcement paragraph; empty hides it.
+    announcement_en: String,
+}
+
+/// The announcement is visible only on an online Waiting page without diagnostics,
+/// so it can never cover Binding input or diagnostic evidence, nor outlive the connection.
+fn announcement_view(snapshot: &SessionUiSnapshot, diagnostic: bool) -> AnnouncementView {
+    match &snapshot.announcement {
+        Some(announcement)
+            if snapshot.screen == SessionScreenKind::Waiting
+                && !snapshot.offline
+                && !diagnostic =>
+        {
+            AnnouncementView {
+                visible: true,
+                contest_name: announcement.contest_name.clone(),
+                announcement_zh: announcement.announcement_zh.clone(),
+                announcement_en: announcement.announcement_en.clone(),
+            }
+        }
+        _ => AnnouncementView::default(),
+    }
+}
+
+fn current_announcement(window: &SessionWindow) -> AnnouncementView {
+    AnnouncementView {
+        visible: window.get_announcement_visible(),
+        contest_name: window.get_contest_name().into(),
+        announcement_zh: window.get_announcement_zh().into(),
+        announcement_en: window.get_announcement_en().into(),
+    }
+}
+
+/// Writes the announcement properties only when the content actually differs,
+/// so a repeated identical announcement leaves the window untouched.
+fn apply_announcement(window: &SessionWindow, view: AnnouncementView) {
+    if current_announcement(window) == view {
+        return;
+    }
+    window.set_announcement_visible(view.visible);
+    window.set_contest_name(view.contest_name.into());
+    window.set_announcement_zh(view.announcement_zh.into());
+    window.set_announcement_en(view.announcement_en.into());
 }
 
 fn snapshot_text(snapshot: &SessionUiSnapshot) -> (&'static str, &'static str, &'static str) {
@@ -303,7 +358,7 @@ fn load_author_avatar(window: &SessionWindow) {
 /// Returns a platform error when window creation, visibility, or presentation fails.
 pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     VIEW_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
-    CURRENT_SNAPSHOT.with(|current| *current.borrow_mut() = Some(snapshot.clone()));
+    let previous = CURRENT_SNAPSHOT.replace(Some(snapshot.clone()));
     PRESENTED.send_replace(None);
     let existing =
         WINDOW.with_borrow(|slot| slot.as_ref().map(slint::ComponentHandle::clone_strong));
@@ -371,11 +426,13 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
         window
     };
 
-    apply_team(&window, snapshot)?;
+    apply_team(&window, snapshot, previous.as_ref());
     window.set_offline(snapshot.offline);
     let (title, subtitle, message) = snapshot_text(snapshot);
     window.set_waiting_visible(snapshot.screen == SessionScreenKind::Waiting);
-    window.window().set_fullscreen(true);
+    if !window.window().is_fullscreen() {
+        window.window().set_fullscreen(true);
+    }
     window.set_binding_pending(snapshot.screen == SessionScreenKind::BindingPending);
     window
         .set_binding_error_text(binding_error_text(snapshot.binding_error_code.as_deref()).into());
@@ -384,6 +441,7 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     window.set_message_text(message.into());
     let diagnostic = EVIDENCE.with(|evidence| diagnostics::visible(snapshot, &evidence.borrow()));
     window.set_diagnostic_visible(diagnostic);
+    apply_announcement(&window, announcement_view(snapshot, diagnostic));
     window.set_seat_input_visible(seat_input_visible(snapshot) && !diagnostic);
     // Revoke the old frame immediately, including view changes within one UI revision.
     publish_frame(frame_geometry(&window).map(|mut frame| {
@@ -395,19 +453,26 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     if diagnostic {
         EVIDENCE.with(|evidence| diagnostics::apply(&window, snapshot, &evidence.borrow()));
     }
-    window.show()?;
+    if !window.window().is_visible() {
+        window.show()?;
+    }
     window.window().request_redraw();
     Ok(())
+}
+
+fn same_logo(previous: &SessionUiSnapshot, snapshot: &SessionUiSnapshot) -> bool {
+    // The daemon names each image by its content digest.
+    previous.session == snapshot.session
+        && previous.team == snapshot.team
+        && previous.logo_path == snapshot.logo_path
 }
 
 fn apply_team(
     window: &SessionWindow,
     snapshot: &SessionUiSnapshot,
-) -> Result<(), slint::PlatformError> {
+    previous: Option<&SessionUiSnapshot>,
+) {
     window.set_team_visible(snapshot.team.is_some());
-    // Reset the logo before resolving a new binding; a previous school is never a fallback.
-    let logo = slint::Image::load_from_svg_data(include_bytes!("../ui/school.svg"))
-        .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
     if let Some(team) = &snapshot.team {
         let (school, school_secondary) = display_names(&team.school_name_zh, &team.school_name_en);
         let (name, name_secondary) = display_names(&team.team_name_zh, &team.team_name_en);
@@ -420,10 +485,18 @@ fn apply_team(
         window.set_team_secondary(name_secondary.into());
         window.set_assigned_seat(team.seat_code.as_str().into());
         if let Some(path) = &snapshot.logo_path {
+            let custom = SAVED_DEFAULT_LOGO.with_borrow(Option::is_some);
+            if custom && previous.is_some_and(|old| same_logo(old, snapshot)) {
+                return;
+            }
             match slint::Image::load_from_path(std::path::Path::new(path)) {
                 Ok(image) => {
+                    let default = (!custom).then(|| window.get_school_logo());
                     if school_logo::install(window, &image).is_ok() {
-                        return Ok(());
+                        if let Some(default) = default {
+                            SAVED_DEFAULT_LOGO.set(Some(default));
+                        }
+                        return;
                     }
                     tracing::warn!("School logo pixels unavailable; displaying default icon");
                 }
@@ -433,8 +506,9 @@ fn apply_team(
             }
         }
     }
-    school_logo::reset(window, logo);
-    Ok(())
+    if let Some(default) = SAVED_DEFAULT_LOGO.take() {
+        school_logo::reset(window, default);
+    }
 }
 
 fn team_font_size(name: &str) -> f32 {
@@ -466,7 +540,10 @@ fn display_names<'a>(primary: &'a str, secondary: &'a str) -> (&'a str, &'a str)
 mod tests {
     use natsume_workstation_ipc::{GraphicalSession, SessionScreenKind, SessionUiSnapshot};
 
-    use super::{binding_error_text, binding_submission, seat_input_visible, snapshot_text};
+    use super::{
+        AnnouncementView, announcement_view, binding_error_text, binding_submission,
+        seat_input_visible, snapshot_text,
+    };
 
     fn snapshot(screen: SessionScreenKind) -> SessionUiSnapshot {
         SessionUiSnapshot {
@@ -478,12 +555,117 @@ mod tests {
             ui_revision: 1,
             screen,
             team: None,
+            announcement: None,
             logo_path: None,
             offline: false,
             binding_error_code: None,
             negotiation_id: None,
             submission_epoch: None,
         }
+    }
+
+    fn announced(screen: SessionScreenKind) -> SessionUiSnapshot {
+        let mut value = snapshot(screen);
+        value.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+            contest_name: "Contest".into(),
+            announcement_zh: "公告".into(),
+            announcement_en: "Notice".into(),
+        });
+        value
+    }
+
+    #[test]
+    fn announcement_is_shown_only_on_online_waiting_without_diagnostics() {
+        let waiting = announced(SessionScreenKind::Waiting);
+        let shown = announcement_view(&waiting, false);
+        assert!(shown.visible);
+        assert_eq!(shown.contest_name, "Contest");
+        assert_eq!(shown.announcement_zh, "公告");
+        assert_eq!(shown.announcement_en, "Notice");
+        assert_eq!(
+            announcement_view(&waiting, true),
+            AnnouncementView::default()
+        );
+        assert_eq!(
+            announcement_view(&snapshot(SessionScreenKind::Waiting), false),
+            AnnouncementView::default()
+        );
+    }
+
+    #[test]
+    fn announcement_never_covers_binding_input_and_keeps_seat_focus_state() {
+        for screen in [
+            SessionScreenKind::BindingPrompt,
+            SessionScreenKind::BindingPending,
+        ] {
+            let mut value = announced(screen);
+            value.negotiation_id = Some("negotiation".into());
+            value.submission_epoch = Some(1);
+            assert_eq!(
+                announcement_view(&value, false),
+                AnnouncementView::default()
+            );
+            // The seat input state does not depend on the announcement.
+            let mut without = value.clone();
+            without.announcement = None;
+            assert_eq!(seat_input_visible(&value), seat_input_visible(&without));
+        }
+    }
+
+    #[test]
+    fn offline_hides_a_stale_announcement() {
+        let mut value = announced(SessionScreenKind::Waiting);
+        value.offline = true;
+        assert_eq!(
+            announcement_view(&value, false),
+            AnnouncementView::default()
+        );
+    }
+
+    #[test]
+    fn identical_announcements_produce_equal_views_and_new_ones_differ() {
+        let first = announcement_view(&announced(SessionScreenKind::Waiting), false);
+        let mut next = announced(SessionScreenKind::Waiting);
+        next.ui_revision += 1;
+        // Equal views make `apply_announcement` skip every property write; window
+        // show and fullscreen stay guarded by the existing visibility checks.
+        assert_eq!(announcement_view(&next, false), first);
+        if let Some(announcement) = &mut next.announcement {
+            announcement.announcement_en.push('!');
+        }
+        assert_ne!(announcement_view(&next, false), first);
+    }
+
+    #[test]
+    fn logo_reuse_requires_matching_session_team_and_content() {
+        let mut previous = snapshot(SessionScreenKind::Waiting);
+        previous.team = Some(natsume_workstation_ipc::WaitingTeam {
+            binding_id: "binding".into(),
+            account_id: "team".into(),
+            organization_id: "school".into(),
+            seat_code: "B-12".into(),
+            team_name_zh: String::new(),
+            team_name_en: "Stars".into(),
+            school_name_zh: String::new(),
+            school_name_en: "University".into(),
+        });
+        previous.logo_path = Some("image.png".into());
+        let mut next = previous.clone();
+        next.offline = true;
+        next.ui_revision += 1;
+        assert!(super::same_logo(&previous, &next));
+        next.logo_path = Some("updated.png".into());
+        assert!(!super::same_logo(&previous, &next));
+        next.logo_path.clone_from(&previous.logo_path);
+        next.session.logind_session_id.push('2');
+        assert!(!super::same_logo(&previous, &next));
+        next.session.clone_from(&previous.session);
+        if let Some(team) = &mut next.team {
+            team.binding_id.push('2');
+        }
+        assert!(!super::same_logo(&previous, &next));
+        next.team = None;
+        assert!(!super::same_logo(&previous, &next));
     }
 
     #[test]

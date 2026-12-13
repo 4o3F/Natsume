@@ -27,6 +27,14 @@ pub(crate) struct PowerControlComponent {
 }
 
 impl PowerControlComponent {
+    pub(in crate::component) fn pending_shutdown(
+        tx: &mut Transaction<'_>,
+        id: &DeviceId,
+        now: i64,
+    ) -> Result<bool, PersistenceError> {
+        Ok(db::find(tx, id)?.is_some_and(|(_, deadline)| deadline.is_some_and(|end| end >= now)))
+    }
+
     pub(crate) const fn new(database: Database) -> Self {
         Self { database }
     }

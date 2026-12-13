@@ -5,7 +5,7 @@ use axum::{
     Extension, Json,
     extract::{State, rejection::JsonRejection},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,8 +19,9 @@ use crate::component::{
     operator::OperatorIdentity,
     session::ForegroundTarget,
     target_submission::{
-        TargetAction, TargetRejection, TargetScope, TargetSubmissionComponent,
-        TargetSubmissionError, TargetSubmissionRequest, TargetSubmissionResult,
+        BatchDetail, BatchSummary, TargetAction, TargetRejection, TargetScope,
+        TargetSubmissionComponent, TargetSubmissionError, TargetSubmissionRequest,
+        TargetSubmissionResult,
     },
 };
 
@@ -30,10 +31,16 @@ use super::{
 };
 
 pub(crate) fn operator_routes() -> Routes<TargetSubmissionState> {
-    vec![(
-        "/target-submissions",
-        middleware::require_admin(post(submit_targets)),
-    )]
+    vec![
+        (
+            "/target-submissions",
+            middleware::require_admin(post(submit_targets).get(recent_batches)),
+        ),
+        (
+            "/target-submissions/{operation_id}",
+            middleware::require_admin(get(batch_detail)),
+        ),
+    ]
 }
 
 #[derive(Clone)]
@@ -245,6 +252,74 @@ pub(in crate::http) async fn submit_targets(
         Err(error @ TargetSubmissionError::PersistenceFailed { .. }) => {
             ApiError::internal_error_from(error, "target_submission_persistence_failed")
                 .into_response()
+        }
+    }
+}
+
+#[derive(Serialize, specta::Type)]
+pub(crate) struct BatchDetailResponse {
+    summary: Option<BatchSummary>,
+    receipt: TargetSubmissionResponse,
+    versions: Vec<BatchVersionResponse>,
+}
+
+#[derive(Serialize, specta::Type)]
+pub(crate) struct BatchVersionResponse {
+    device_id: String,
+    submitted_version: String,
+    current_version: Option<String>,
+}
+
+impl From<BatchDetail> for BatchDetailResponse {
+    fn from(detail: BatchDetail) -> Self {
+        Self {
+            summary: detail.summary,
+            receipt: detail.result.into(),
+            versions: detail
+                .versions
+                .into_iter()
+                .map(|(device_id, v)| BatchVersionResponse {
+                    current_version: detail.current.get(&device_id).map(ToString::to_string),
+                    submitted_version: v.to_string(),
+                    device_id,
+                })
+                .collect(),
+        }
+    }
+}
+
+async fn recent_batches(
+    State(state): State<TargetSubmissionState>,
+    Extension(identity): Extension<OperatorIdentity>,
+) -> Response {
+    match state.target_submission.recent(identity.operator_id()).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => {
+            ApiError::internal_error_from(error, "batch_history_unavailable").into_response()
+        }
+    }
+}
+
+async fn batch_detail(
+    State(state): State<TargetSubmissionState>,
+    Extension(identity): Extension<OperatorIdentity>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let Some(operation) = Uuid::parse_str(&id)
+        .ok()
+        .filter(|u| !u.is_nil() && u.to_string() == id)
+    else {
+        return ApiError::invalid_request("invalid_operation_id").into_response();
+    };
+    match state
+        .target_submission
+        .history(identity.operator_id(), operation)
+        .await
+    {
+        Ok(Some(detail)) => Json(BatchDetailResponse::from(detail)).into_response(),
+        Ok(None) => ApiError::not_found("batch_not_found").into_response(),
+        Err(error) => {
+            ApiError::internal_error_from(error, "batch_history_unavailable").into_response()
         }
     }
 }

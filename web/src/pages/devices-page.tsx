@@ -1,6 +1,6 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import {
   Activity,
   Ban,
@@ -9,6 +9,7 @@ import {
   Clock3,
   History,
   Monitor,
+  PackageCheck,
   RotateCcw,
   Search,
   TriangleAlert,
@@ -69,9 +70,13 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatOffset, formatTimestamp } from "@/lib/time";
 import { DeviceActions, type DeviceActionHandlers } from "./device-actions";
+import { useReplacementFlow } from "./use-replacement-flow";
 import { DeviceConvergence } from "./device-convergence";
+import { classifyIssues } from "./device-issues";
+import { DeviceIssuesView } from "./device-issues-view";
 import {
   FLAPPING_DISCONNECTS,
   SUMMARY_WINDOW_MS,
@@ -79,6 +84,20 @@ import {
   lastSeen,
 } from "./device-summaries";
 import { DeviceTimeline } from "./device-timeline";
+import {
+  countEnvironments,
+  spareEnvironmentLabel,
+  describeEnvironment,
+  environmentTone,
+} from "./environment";
+import {
+  EnvironmentBadge,
+  EnvironmentBar,
+  EnvironmentSection,
+} from "./environment-views";
+import { countSpares, readySpareIds, spareDisplays } from "./spares";
+import { useEnvironments } from "./use-environments";
+import { SPARES_KEY, useSpares } from "./use-spares";
 
 type Device = DeviceResponse;
 type Convergence = DeviceConvergenceResponse;
@@ -148,7 +167,7 @@ function errorTitle(error: unknown, fallback: string) {
 
 export function DevicesPage() {
   const toast = usePageToast();
-  const { api } = useSessionScope();
+  const { api, targetSubmission } = useSessionScope();
   const session = useSession().data;
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
@@ -160,6 +179,13 @@ export function DevicesPage() {
   const [search, setSearch] = useState(() => searchParams.get("q") ?? "");
   const [attentionOnly, setAttentionOnly] = useState(false);
   const [flappingOnly, setFlappingOnly] = useState(false);
+  const [sparesOnly, setSparesOnly] = useState(
+    () => searchParams.get("spares") === "1",
+  );
+  const [environmentOnly, setEnvironmentOnly] = useState(
+    () => searchParams.get("environment") === "different",
+  );
+  const [view, setView] = useState<"devices" | "issues">("devices");
   const [sheetView, setSheetView] = useState<SheetView>("state");
   const sheetTabs = useId();
   const [connectionFilter, setConnectionFilter] = useState(
@@ -177,6 +203,16 @@ export function DevicesPage() {
     refetchInterval: LIST_POLL_MS,
     enabled: states.length > 0,
   });
+  // Issues cover enabled devices only. The main query already holds them
+  // unless the Lifecycle filter excludes enabled; then fetch them on demand.
+  const ownEnabled = useQuery({
+    queryKey: [...DEVICES_KEY, ["enabled"]],
+    queryFn: async ({ signal }) =>
+      unwrap<Device[]>(await api.listDevices(["enabled"], { signal })),
+    refetchInterval: LIST_POLL_MS,
+    enabled: !states.includes("enabled") && view === "issues",
+  });
+  const issueDevices = states.includes("enabled") ? devices : ownEnabled;
   const summaries = useQuery({
     queryKey: ["journal", "device-summaries", SUMMARY_WINDOW_MS],
     queryFn: async ({ signal }) =>
@@ -197,12 +233,35 @@ export function DevicesPage() {
         : null,
     [summaries.data],
   );
+  const issues = useMemo(
+    () =>
+      issueDevices.data
+        ? classifyIssues(issueDevices.data, summaries.data?.devices ?? null)
+        : null,
+    [issueDevices.data, summaries.data],
+  );
+  const spareList = useSpares();
+  const spareById = spareList.byId;
+  const environments = useEnvironments();
+  const environmentById = environments.byId;
+  const environmentBaseline = environments.baseline;
+  const replacement = useReplacementFlow();
+  const startReplacement = replacement.start;
+  const submission = useSyncExternalStore(
+    targetSubmission.subscribe,
+    targetSubmission.getSnapshot,
+  );
+  const targetsBusy =
+    submission.pending !== null ||
+    submission.sending ||
+    !submission.storageReady;
   // A failed refresh keeps the last summaries; they are shown as stale.
   const summariesStale = summaries.isError && summaries.data !== undefined;
   const invalidate = () =>
     Promise.all([
       queryClient.invalidateQueries({ queryKey: ["bindings"] }),
       queryClient.invalidateQueries({ queryKey: DEVICES_KEY }),
+      queryClient.invalidateQueries({ queryKey: SPARES_KEY }),
     ]);
   const lifecycle = useMutation({
     mutationFn: async ({
@@ -227,6 +286,52 @@ export function DevicesPage() {
       await invalidate();
     },
     onError: (error) => toast.error(errorTitle(error, "Unbind failed")),
+  });
+  const spareMutation = useMutation({
+    mutationFn: async ({
+      deviceId,
+      reserved,
+    }: {
+      deviceId: string;
+      reserved: boolean;
+    }) => unwrap<void>(await api.setSpare(deviceId, { reserved })),
+    onSuccess: async (_, { reserved }) => {
+      toast.success(reserved ? "Marked as spare" : "Spare removed", {
+        description: reserved
+          ? "Request a Home reset before this spare can become ready."
+          : undefined,
+      });
+      await invalidate();
+    },
+    onError: async (error) => {
+      toast.error(errorTitle(error, "Spare update failed"));
+      // Another admin may have changed the device; show the server's state.
+      await invalidate();
+    },
+  });
+  const resetHomeMutation = useMutation({
+    mutationFn: async (deviceId: string) => {
+      await targetSubmission.submit(
+        { kind: "reset_home" },
+        { kind: "devices", device_ids: [deviceId] },
+      );
+      return deviceId;
+    },
+    onSettled: async (deviceId) => {
+      const { completed, pending, error } = targetSubmission.getSnapshot();
+      const row = completed?.response.results.find(
+        (result) => result.device_id === deviceId,
+      );
+      if (row?.status === "submitted") toast.success("Home reset requested");
+      else if (row)
+        toast.error("Home reset rejected", { description: row.message });
+      else if (pending)
+        toast.warning("Home reset result not confirmed", {
+          description: "Open Targets to retry the saved request.",
+        });
+      else if (error) toast.error(error);
+      await invalidate();
+    },
   });
   const bulk = useMutation({
     mutationFn: async ({
@@ -268,13 +373,32 @@ export function DevicesPage() {
     [states.length, devices.data],
   );
   const query = search.trim().toLowerCase();
+  // Same rule as the Without seat count: only fresh spare data excludes
+  // ready spares.
+  const readySpareIdSet = useMemo(
+    () =>
+      spareList.spares && !spareList.stale
+        ? readySpareIds(spareList.spares)
+        : new Set<string>(),
+    [spareList.spares, spareList.stale],
+  );
+  const unboundOnly =
+    !bindingFilter.bound && bindingFilter.unbound && bindingFilter.unknown;
   const visibleDevices = listedDevices.filter((device) => {
     const binding = device.convergence.binding.target;
     return (
+      !(
+        unboundOnly &&
+        binding?.state !== "bound" &&
+        readySpareIdSet.has(device.device_id)
+      ) &&
       connectionFilter[device.convergence.connection_state] &&
       bindingFilter[binding?.state ?? "unknown"] &&
       (!attentionOnly || needsAttention(device)) &&
       (!flappingOnly || isFlapping(summaryById?.get(device.device_id))) &&
+      (!sparesOnly || spareById?.has(device.device_id)) &&
+      (!environmentOnly ||
+        environmentById?.get(device.device_id)?.comparison === "different") &&
       (!query ||
         [seatOf(device), device.device_id, device.machine_hardware_id].some(
           (value) => value?.toLowerCase().includes(query),
@@ -282,6 +406,7 @@ export function DevicesPage() {
     );
   });
   const stats = useMemo(() => {
+    const readyIds = readySpareIdSet;
     const count = (predicate: (device: Device) => boolean) =>
       listedDevices.filter(predicate).length;
     return {
@@ -292,16 +417,29 @@ export function DevicesPage() {
       ),
       offline: count((d) => d.convergence.connection_state === "offline"),
       attention: count(needsAttention),
-      unbound: count((d) => d.convergence.binding.target?.state !== "bound"),
+      // Ready spares are confirmed available, not missing a seat. Stale or
+      // unknown spare data never hides an unbound device.
+      unbound: count(
+        (d) =>
+          d.convergence.binding.target?.state !== "bound" &&
+          !readyIds.has(d.device_id),
+      ),
+      readyExcluded: count(
+        (d) =>
+          d.convergence.binding.target?.state !== "bound" &&
+          readyIds.has(d.device_id),
+      ),
       flapping: summaryById
         ? count((d) => isFlapping(summaryById.get(d.device_id)))
         : null,
     };
-  }, [listedDevices, summaryById]);
+  }, [listedDevices, summaryById, readySpareIdSet]);
   const hasActiveFilters =
     search !== "" ||
     attentionOnly ||
     flappingOnly ||
+    sparesOnly ||
+    environmentOnly ||
     connectionStates.some((state) => !connectionFilter[state]) ||
     bindingOptions.some(({ value }) => !bindingFilter[value]) ||
     stateFilter.enabled !== defaultDeviceStateFilter.enabled ||
@@ -311,6 +449,8 @@ export function DevicesPage() {
     setSearch("");
     setAttentionOnly(false);
     setFlappingOnly(false);
+    setSparesOnly(false);
+    setEnvironmentOnly(false);
     setStateFilter(defaultDeviceStateFilter);
     setConnectionFilter(defaultConnectionFilter);
     setBindingFilter(defaultBindingFilter);
@@ -323,11 +463,17 @@ export function DevicesPage() {
       isOnly ? defaultConnectionFilter : only(connectionStates, state),
     );
   }
-  const unboundOnly =
-    !bindingFilter.bound && bindingFilter.unbound && bindingFilter.unknown;
 
   const isAdmin = session?.role === "admin";
   const handlers: DeviceActionHandlers = {
+    isUpdatingSpare: spareMutation.isPending,
+    setSpare: spareMutation.mutate,
+    isResettingHome: targetsBusy,
+    resetSpareHome: resetHomeMutation.mutate,
+    replaceDevice: (deviceId) => {
+      setSelectedDeviceId(null);
+      startReplacement(deviceId);
+    },
     isUnbinding: unbind.isPending,
     unbindDevice: unbind.mutate,
     isUpdatingLifecycle: lifecycle.isPending,
@@ -335,8 +481,13 @@ export function DevicesPage() {
   };
   const { isPending: isUpdatingLifecycle, mutate: updateLifecycle } = lifecycle;
   const { isPending: isUnbinding, mutate: unbindDevice } = unbind;
+  const { isPending: isUpdatingSpare, mutate: setSpare } = spareMutation;
+  const resetHome = resetHomeMutation.mutate;
   const selectedDevice =
     listedDevices.find((device) => device.device_id === selectedDeviceId) ??
+    issueDevices.data?.find(
+      (device) => device.device_id === selectedDeviceId,
+    ) ??
     null;
   if (
     selectedDeviceId !== null &&
@@ -349,6 +500,35 @@ export function DevicesPage() {
   );
   const checkedBound = checkedDevices.filter((device) => seatOf(device));
 
+  const spareCounts = spareList.spares ? countSpares(spareList.spares) : null;
+  const environmentCounts = useMemo(
+    () =>
+      environmentById
+        ? countEnvironments(
+            listedDevices
+              .filter((device) => device.state === "enabled")
+              .map((device) => device.device_id),
+            environmentById,
+          )
+        : null,
+    [environmentById, listedDevices],
+  );
+  const baselineSource = environmentBaseline
+    ? listedDevices.find(
+        (device) => device.device_id === environmentBaseline.source_device_id,
+      )
+    : undefined;
+  const baselineSourceLabel = environmentBaseline
+    ? baselineSource
+      ? [seatOf(baselineSource), baselineSource.machine_hardware_id]
+          .filter(Boolean)
+          .join(" · ")
+      : environmentBaseline.source_device_id.slice(0, 8)
+    : undefined;
+  const selectedSpare = selectedDevice
+    ? spareById?.get(selectedDevice.device_id)
+    : undefined;
+
   const summaryOffset = summaries.data?.journal.server_utc_offset_minutes ?? 0;
   const columns = useMemo(() => {
     const columns: DataTableColumnDef<Device>[] = [
@@ -360,12 +540,32 @@ export function DevicesPage() {
         sortFn: "alphanumeric",
         sortUndefined: "last",
         sortDescFirst: false,
-        cell: ({ getValue }) => {
+        cell: ({ row, getValue }) => {
           const seat = getValue<string | undefined>();
-          return seat ? (
-            <span className="font-mono text-sm font-semibold">{seat}</span>
-          ) : (
-            <span className="text-muted-foreground">—</span>
+          const spare = spareById?.get(row.original.device_id);
+          return (
+            <div className="flex flex-col items-start gap-0.5 leading-tight">
+              {seat ? (
+                <span className="font-mono text-sm font-semibold">{seat}</span>
+              ) : (
+                !spare && <span className="text-muted-foreground">—</span>
+              )}
+              {spare && (
+                <>
+                  <Badge variant="secondary">Spare</Badge>
+                  <span className="text-xs text-muted-foreground">
+                    {spareDisplays[spare.status].label}
+                  </span>
+                  <SpareEnvironment
+                    label={spareEnvironmentLabel(
+                      environmentById?.get(row.original.device_id),
+                      environmentBaseline !== null,
+                    )}
+                    environment={environmentById?.get(row.original.device_id)}
+                  />
+                </>
+              )}
+            </div>
           );
         },
       },
@@ -409,10 +609,23 @@ export function DevicesPage() {
         header: "Lifecycle",
         cell: ({ row }) => {
           const badge = lifecycleBadges[row.original.state];
-          return (
+          const env = environmentById?.get(row.original.device_id);
+          const envLabel =
+            row.original.state === "enabled" && environmentById
+              ? describeEnvironment(env).listLabel
+              : null;
+          const lifecycleBadge = (
             <Badge variant={badge.variant} dot>
               {badge.label}
             </Badge>
+          );
+          return envLabel ? (
+            <div className="flex flex-col items-start gap-1">
+              {lifecycleBadge}
+              <EnvironmentBadge label={envLabel} tone={environmentTone(env)} />
+            </div>
+          ) : (
+            lifecycleBadge
           );
         },
       },
@@ -538,6 +751,13 @@ export function DevicesPage() {
               unbindDevice={unbindDevice}
               isUpdatingLifecycle={isUpdatingLifecycle}
               updateLifecycle={updateLifecycle}
+              isUpdatingSpare={isUpdatingSpare}
+              setSpare={setSpare}
+              isResettingHome={targetsBusy}
+              resetSpareHome={resetHome}
+              replaceDevice={startReplacement}
+              spare={spareById?.get(row.original.device_id)}
+              sparesKnown={spareById !== null && !spareList.stale}
             />
           </div>
         ),
@@ -545,6 +765,15 @@ export function DevicesPage() {
     }
     return columns;
   }, [
+    spareById,
+    environmentById,
+    environmentBaseline,
+    spareList.stale,
+    isUpdatingSpare,
+    setSpare,
+    targetsBusy,
+    resetHome,
+    startReplacement,
     summaryById,
     summaryOffset,
     isAdmin,
@@ -585,7 +814,34 @@ export function DevicesPage() {
         </p>
       )}
 
-      <StatGrid className="xl:grid-cols-7">
+      {spareList.failed && (
+        <p className="text-xs text-warning-strong">
+          The spare list failed to load. Spare status is unknown; unbound
+          devices are not assumed to be spares.
+        </p>
+      )}
+      {spareList.stale && spareList.query.data && (
+        <p className="text-xs text-warning-strong">
+          The spare list failed to refresh. Spare badges show data from{" "}
+          {formatTimestamp(spareList.query.dataUpdatedAt, summaryOffset)}{" "}
+          {formatOffset(summaryOffset)}; Without seat does not exclude spares
+          until it refreshes.
+        </p>
+      )}
+      {isAdmin && replacement.notice}
+      {isAdmin && replacement.dialog}
+      {isAdmin && (submission.pending || submission.error) && (
+        <p className="text-xs text-warning-strong">
+          A target request is unresolved
+          {submission.error ? `: ${submission.error}` : "."}{" "}
+          <Link to="/targets" className="underline">
+            Open Targets
+          </Link>{" "}
+          to retry or review it.
+        </p>
+      )}
+
+      <StatGrid className="xl:grid-cols-4">
         <StatTile
           label="Listed"
           value={stats.total}
@@ -641,6 +897,13 @@ export function DevicesPage() {
           value={stats.unbound}
           tone={stats.unbound ? "info" : "muted"}
           icon={<Unlink aria-hidden="true" />}
+          hint={
+            spareList.failed || spareList.stale
+              ? "Spares unknown"
+              : stats.readyExcluded > 0
+                ? `excl. ${stats.readyExcluded} ready ${stats.readyExcluded === 1 ? "spare" : "spares"}`
+                : undefined
+          }
           active={unboundOnly}
           onClick={() =>
             setBindingFilter(
@@ -648,6 +911,31 @@ export function DevicesPage() {
                 ? defaultBindingFilter
                 : { bound: false, unbound: true, unknown: true },
             )
+          }
+        />
+        <StatTile
+          label="Spares"
+          value={
+            spareList.failed ? "Unknown" : spareCounts ? spareCounts.ready : "…"
+          }
+          hint={
+            spareCounts
+              ? `${spareList.stale ? "Stale · " : ""}of ${spareCounts.total} ready`
+              : spareList.failed
+                ? "Not loaded"
+                : undefined
+          }
+          tone={
+            spareCounts?.ready
+              ? "success"
+              : spareCounts?.total
+                ? "warning"
+                : "muted"
+          }
+          icon={<PackageCheck aria-hidden="true" />}
+          active={sparesOnly}
+          onClick={
+            spareCounts ? () => setSparesOnly((value) => !value) : undefined
           }
         />
         <StatTile
@@ -665,112 +953,156 @@ export function DevicesPage() {
         />
       </StatGrid>
 
-      <section aria-label="Device list" className="space-y-3">
-        <div
-          role="search"
-          aria-label="Device filters"
-          className="flex flex-wrap items-center gap-2"
-        >
-          <InputGroup
-            type="search"
-            aria-label="Search devices"
-            placeholder="Seat, device ID, or hardware ID"
-            icon={<Search aria-hidden="true" />}
-            className="w-full sm:w-72"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          <MultiSelectFilter
-            label="Lifecycle"
-            options={lifecycleOptions}
-            value={stateFilter}
-            onChange={setStateFilter}
-          />
-          <MultiSelectFilter
-            label="Connection"
-            options={connectionOptions}
-            value={connectionFilter}
-            onChange={setConnectionFilter}
-          />
-          <MultiSelectFilter
-            label="Binding"
-            options={bindingOptions}
-            value={bindingFilter}
-            onChange={setBindingFilter}
-          />
-          {hasActiveFilters && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={resetFilters}
-            >
-              <RotateCcw aria-hidden="true" />
-              Reset
-            </Button>
-          )}
-          {(states.length === 0 || devices.data) && (
-            <p
-              role="status"
-              className="ml-auto text-xs text-muted-foreground tabular-nums"
-            >
-              {visibleDevices.length} of {listedDevices.length} devices
-            </p>
-          )}
-        </div>
+      <EnvironmentBar
+        baseline={environmentBaseline}
+        failed={environments.failed}
+        stale={environments.stale}
+        loading={environments.query.isLoading}
+        counts={environmentCounts}
+        sourceLabel={baselineSourceLabel}
+        updatedAt={environments.query.dataUpdatedAt}
+        offset={summaryOffset}
+        active={environmentOnly}
+        onToggle={() => setEnvironmentOnly((value) => !value)}
+      />
 
-        <DataState
-          isLoading={devices.isLoading}
-          error={devices.data ? null : devices.error}
-          isEmpty={!visibleDevices.length}
-          emptyLabel="No devices match"
-          emptyDescription={
-            hasActiveFilters
-              ? "Try widening the filters or clearing the search."
-              : "Devices appear here after they enroll."
+      <ToggleGroup
+        type="single"
+        value={view}
+        onValueChange={(value) => value && setView(value as typeof view)}
+        aria-label="Devices view"
+      >
+        <ToggleGroupItem value="devices">Devices</ToggleGroupItem>
+        <ToggleGroupItem value="issues">
+          Current issues{issues ? ` (${issues.counts.devices})` : ""}
+        </ToggleGroupItem>
+      </ToggleGroup>
+
+      {view === "issues" ? (
+        <DeviceIssuesView
+          issues={issues}
+          isLoading={issueDevices.isLoading}
+          error={issueDevices.data ? null : issueDevices.error}
+          refreshFailed={
+            issueDevices.isError && issueDevices.data !== undefined
           }
-          emptyAction={
-            hasActiveFilters ? (
+          summariesUnavailable={summaries.isError && !summaries.data}
+          journal={summaries.data?.journal}
+          updatedAt={summaries.dataUpdatedAt}
+          selectedId={selectedDeviceId}
+          onSelect={(deviceId) => {
+            setSheetView("timeline");
+            setSelectedDeviceId(deviceId);
+          }}
+        />
+      ) : (
+        <section aria-label="Device list" className="space-y-3">
+          <div
+            role="search"
+            aria-label="Device filters"
+            className="flex flex-wrap items-center gap-2"
+          >
+            <InputGroup
+              type="search"
+              aria-label="Search devices"
+              placeholder="Seat, device ID, or hardware ID"
+              icon={<Search aria-hidden="true" />}
+              className="w-full sm:w-72"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            <MultiSelectFilter
+              label="Lifecycle"
+              options={lifecycleOptions}
+              value={stateFilter}
+              onChange={setStateFilter}
+            />
+            <MultiSelectFilter
+              label="Connection"
+              options={connectionOptions}
+              value={connectionFilter}
+              onChange={setConnectionFilter}
+            />
+            <MultiSelectFilter
+              label="Binding"
+              options={bindingOptions}
+              value={bindingFilter}
+              onChange={setBindingFilter}
+            />
+            {hasActiveFilters && (
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="sm"
                 onClick={resetFilters}
               >
                 <RotateCcw aria-hidden="true" />
-                Reset filters
+                Reset
               </Button>
-            ) : undefined
-          }
-        >
-          <DataTable
-            label="Devices"
-            virtualized
-            columns={columns}
-            data={visibleDevices}
-            getRowId={(device) => device.device_id}
-            onRowClick={(device) => setSelectedDeviceId(device.device_id)}
-            activeRowId={selectedDeviceId}
-            selection={
-              isAdmin
-                ? {
-                    selected: checked,
-                    onChange: setChecked,
-                    isSelectable: (id) =>
-                      listedDevices.find((device) => device.device_id === id)
-                        ?.state !== "revoked",
-                  }
-                : undefined
+            )}
+            {(states.length === 0 || devices.data) && (
+              <p
+                role="status"
+                className="ml-auto text-xs text-muted-foreground tabular-nums"
+              >
+                {visibleDevices.length} of {listedDevices.length} devices
+              </p>
+            )}
+          </div>
+
+          <DataState
+            isLoading={devices.isLoading}
+            error={devices.data ? null : devices.error}
+            isEmpty={!visibleDevices.length}
+            emptyLabel="No devices match"
+            emptyDescription={
+              hasActiveFilters
+                ? "Try widening the filters or clearing the search."
+                : "Devices appear here after they enroll."
             }
-            rowClassName={(device) =>
-              device.state !== "enabled"
-                ? "text-muted-foreground"
-                : connections[device.convergence.connection_state].row
+            emptyAction={
+              hasActiveFilters ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={resetFilters}
+                >
+                  <RotateCcw aria-hidden="true" />
+                  Reset filters
+                </Button>
+              ) : undefined
             }
-          />
-          <Legend />
-        </DataState>
-      </section>
+          >
+            <DataTable
+              label="Devices"
+              virtualized
+              columns={columns}
+              data={visibleDevices}
+              getRowId={(device) => device.device_id}
+              onRowClick={(device) => setSelectedDeviceId(device.device_id)}
+              activeRowId={selectedDeviceId}
+              selection={
+                isAdmin
+                  ? {
+                      selected: checked,
+                      onChange: setChecked,
+                      isSelectable: (id) =>
+                        listedDevices.find((device) => device.device_id === id)
+                          ?.state !== "revoked",
+                    }
+                  : undefined
+              }
+              rowClassName={(device) =>
+                device.state !== "enabled"
+                  ? "text-muted-foreground"
+                  : connections[device.convergence.connection_state].row
+              }
+            />
+            <Legend />
+          </DataState>
+        </section>
+      )}
 
       <Sheet
         open={selectedDevice !== null}
@@ -821,6 +1153,32 @@ export function DevicesPage() {
                 </SheetDescription>
               </SheetHeader>
               <SheetBody>
+                {selectedSpare && (
+                  <div
+                    role="group"
+                    aria-label="Spare status"
+                    className="space-y-1 border p-3 text-sm"
+                  >
+                    <div className="flex items-center gap-2">
+                      <Badge variant="secondary">Spare</Badge>
+                      <span className="font-medium">
+                        {spareDisplays[selectedSpare.status].label}
+                      </span>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {spareDisplays[selectedSpare.status].explanation}
+                    </p>
+                    <SpareEnvironment
+                      label={spareEnvironmentLabel(
+                        environmentById?.get(selectedDevice.device_id),
+                        environmentBaseline !== null,
+                      )}
+                      environment={environmentById?.get(
+                        selectedDevice.device_id,
+                      )}
+                    />
+                  </div>
+                )}
                 <ViewTabs
                   scope={sheetTabs}
                   label="Device view"
@@ -830,7 +1188,21 @@ export function DevicesPage() {
                 />
                 <ViewTabPanel scope={sheetTabs} value={sheetView}>
                   {sheetView === "state" ? (
-                    <DeviceConvergence device={selectedDevice} />
+                    <div className="space-y-6">
+                      <EnvironmentSection
+                        deviceId={selectedDevice.device_id}
+                        deviceEnabled={selectedDevice.state === "enabled"}
+                        environment={environmentById?.get(
+                          selectedDevice.device_id,
+                        )}
+                        baseline={environmentBaseline}
+                        failed={environments.failed}
+                        stale={environments.stale}
+                        isAdmin={isAdmin}
+                        offset={summaryOffset}
+                      />
+                      <DeviceConvergence device={selectedDevice} />
+                    </div>
                   ) : (
                     <DeviceTimeline deviceId={selectedDevice.device_id} />
                   )}
@@ -841,6 +1213,8 @@ export function DevicesPage() {
                   <DeviceActions
                     device={selectedDevice}
                     layout="buttons"
+                    spare={spareById?.get(selectedDevice.device_id)}
+                    sparesKnown={spareById !== null && !spareList.stale}
                     {...handlers}
                   />
                 </SheetFooter>
@@ -940,6 +1314,18 @@ export function DevicesPage() {
       )}
     </div>
   );
+}
+
+function SpareEnvironment({
+  label,
+  environment,
+}: {
+  label: string | null;
+  environment: Parameters<typeof environmentTone>[0];
+}) {
+  return label ? (
+    <EnvironmentBadge label={label} tone={environmentTone(environment)} />
+  ) : null;
 }
 
 function Legend() {

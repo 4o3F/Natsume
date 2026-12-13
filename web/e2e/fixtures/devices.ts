@@ -95,6 +95,15 @@ export function fulfillJson(route: Route, status: number, body?: unknown) {
   });
 }
 
+/** Empty default body for an unmocked API path in catch-all route mocks. */
+export function emptyApiBody(path: string): unknown {
+  if (path === "/api/v2/workstation-layout")
+    return { areas: [], positions: [], device_groups: [] };
+  return path === "/api/v2/workstation-environments"
+    ? { baseline: null, devices: [] }
+    : [];
+}
+
 type TargetBody = TargetSubmissionBody;
 type TargetReply = TargetSubmissionResponse;
 
@@ -322,6 +331,24 @@ export async function mockTargets(
     }
     if (path === "/api/v2/target-submissions" && request.method() === "POST")
       return fulfillJson(route, 200, apply(request.postDataJSON()));
+    if (path === "/api/v2/target-submissions" && request.method() === "GET")
+      return fulfillJson(route, 200, []);
+    const batch = path.match(/^\/api\/v2\/target-submissions\/([^/]+)$/);
+    if (batch && request.method() === "GET") {
+      // Default: a receipt without a stored batch, as for older operations.
+      const stored = receipts.get(decodeURIComponent(batch[1]));
+      return stored
+        ? fulfillJson(route, 200, {
+            summary: null,
+            receipt: stored.reply,
+            versions: [],
+          })
+        : fulfillJson(route, 404, {
+            code: "batch_not_found",
+            status: 404,
+            title: "Operation not found",
+          });
+    }
     return fulfillJson(route, 404, {});
   });
   return { writes, apply, rejections, reads };

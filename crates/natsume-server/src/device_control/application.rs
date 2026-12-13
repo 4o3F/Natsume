@@ -10,6 +10,7 @@ use crate::component::device::{
     EnrollmentApprovalMode, EnrollmentReviewId, LifecycleOutcome, MachineHardwareId,
 };
 
+use crate::component::runtime::{WaitingError, WorkstationWaiting};
 use crate::journal::{JournalContext, event::types::DisconnectReason};
 
 use super::{
@@ -19,6 +20,22 @@ use super::{
 };
 
 impl DeviceControl {
+    pub(crate) async fn waiting(&self) -> Result<WorkstationWaiting, WaitingError> {
+        self.runtime.waiting().await
+    }
+
+    pub(crate) async fn replace_waiting(
+        &self,
+        next: WorkstationWaiting,
+    ) -> Result<WorkstationWaiting, WaitingError> {
+        let (saved, changed) = self.runtime.replace_waiting(next).await?;
+        if changed {
+            self.publish(crate::component::TargetChange::all_connected())
+                .await;
+        }
+        Ok(saved)
+    }
+
     pub(crate) async fn active_device_ids(&self) -> Vec<DeviceId> {
         self.registry.active_device_ids().await
     }
@@ -85,6 +102,13 @@ impl DeviceControl {
             .list_devices(filter)
             .await
             .map_err(|source| DeviceConvergenceError::Device { source })?;
+        self.statuses_for(devices).await
+    }
+
+    pub(super) async fn statuses_for(
+        &self,
+        devices: Vec<crate::component::device::DeviceProjection>,
+    ) -> Result<Vec<DeviceStatus>, DeviceConvergenceError> {
         if devices.is_empty() {
             return Ok(Vec::new());
         }
@@ -336,6 +360,7 @@ impl DeviceControl {
             .map_err(|source| EnrollmentApprovalError::Authority {
                 source: std::sync::Arc::new(source),
             })?
+            .as_ref()
             .map(ControlAuthority::device_id);
         let (handle, mut fenced) = match current_device_id {
             Some(device_id) => {
@@ -402,7 +427,7 @@ impl DeviceControl {
         self: &Arc<Self>,
         _admission: &crate::lifecycle::Admission,
         machine_hardware_id: MachineHardwareId,
-        authority: ControlAuthority,
+        authority: &ControlAuthority,
         outbound: mpsc::Sender<super::OutboundSnapshot>,
     ) -> Result<Option<(Uuid, DeviceHandle)>, super::AdmissionUnavailable> {
         if self.registry.is_closed().await {
@@ -413,8 +438,8 @@ impl DeviceControl {
             .find_current_authority(machine_hardware_id)
             .await
             .inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device lease authority lookup failed"))
-            .ok()
-            != Some(Some(authority))
+            .ok().flatten().as_ref()
+            != Some(authority)
         {
             return Ok(None);
         }
@@ -435,7 +460,7 @@ impl DeviceControl {
         };
         let current = self.device.find_current_authority(machine_hardware_id).await
             .inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device lease authority lookup failed"));
-        if current.as_ref().ok() != Some(&Some(authority)) {
+        if current.as_ref().ok().and_then(Option::as_ref) != Some(authority) {
             let reason = match current {
                 Ok(Some(current)) => match current.device_state() {
                     crate::component::device::DeviceState::Disabled => DisconnectReason::Disabled,
@@ -465,7 +490,7 @@ impl DeviceControl {
     }
 }
 
-fn lifecycle_task_failure(source: impl Into<crate::task::TaskFailure>) -> DeviceError {
+pub(super) fn lifecycle_task_failure(source: impl Into<crate::task::TaskFailure>) -> DeviceError {
     DeviceError::PersistenceFailed {
         source: crate::db::PersistenceError::Executor {
             source: source.into(),

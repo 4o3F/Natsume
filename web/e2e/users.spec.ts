@@ -4,6 +4,7 @@ import type {
   OperatorInvitationResponse,
   SessionResponse,
 } from "../src/api/generated/types";
+import { emptyApiBody } from "./fixtures/devices";
 
 type Identity = SessionResponse;
 type Account = OperatorAccountResponse;
@@ -223,7 +224,7 @@ async function mockUsers(page: Page, identity: Identity | null = admin) {
         token: `invite_${String(state.counter).repeat(64)}`,
       });
     }
-    return json(route, 200, []);
+    return json(route, 200, emptyApiBody(path));
   });
   return state;
 }

@@ -596,6 +596,7 @@ fn power_actual(
 
 fn initial() -> ClientStateSnapshot {
     ClientStateSnapshot {
+        environment: None,
         input: Some(ClientInputState::default()),
         actual: Some(ActualState {
             gateway: Some(GatewayActualState {
@@ -657,6 +658,7 @@ mod tests {
     fn target() -> ServerStateSnapshot {
         let id = Uuid::now_v7().to_string();
         ServerStateSnapshot {
+            waiting: None,
             intent: Some(ServerIntentState {
                 gateway_credential: Some(GatewayCredentialIntent {
                     credential_id: id.clone(),

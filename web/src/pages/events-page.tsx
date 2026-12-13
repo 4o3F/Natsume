@@ -101,6 +101,7 @@ import {
   type EventRange,
   type TimeRange,
 } from "./event-filters";
+import { EventsViewToggle, ReportView } from "./report-view";
 
 /** Scroll offset under which the reader counts as "at the newest events". */
 const TOP_THRESHOLD_PX = 64;
@@ -144,6 +145,16 @@ function selected<T extends string>(
 }
 
 export function EventsPage() {
+  const isAdmin = useSession().data?.role === "admin";
+  const [searchParams] = useSearchParams();
+  return isAdmin && searchParams.get("view") === "report" ? (
+    <ReportView />
+  ) : (
+    <EventsFeedPage />
+  );
+}
+
+function EventsFeedPage() {
   const { api } = useSessionScope();
   const isAdmin = useSession().data?.role === "admin";
   const [searchParams, setSearchParams] = useSearchParams();
@@ -299,21 +310,25 @@ export function EventsPage() {
         title="Events"
         description="Journal of device connections, state changes and operator activity, newest first."
         actions={
-          isAdmin &&
-          (data ? (
-            <Button asChild variant="outline" size="sm">
-              <a href={journalExportHref(data.query)} download>
-                <Download aria-hidden="true" />
-                Export JSONL
-              </a>
-            </Button>
-          ) : (
-            // The link needs the resolved range, known with the first page.
-            <Button type="button" variant="outline" size="sm" disabled>
-              <Download aria-hidden="true" />
-              Export JSONL
-            </Button>
-          ))
+          isAdmin && (
+            <>
+              <EventsViewToggle view="events" />
+              {data ? (
+                <Button asChild variant="outline" size="sm">
+                  <a href={journalExportHref(data.query)} download>
+                    <Download aria-hidden="true" />
+                    Export JSONL
+                  </a>
+                </Button>
+              ) : (
+                // The link needs the resolved range, known with the first page.
+                <Button type="button" variant="outline" size="sm" disabled>
+                  <Download aria-hidden="true" />
+                  Export JSONL
+                </Button>
+              )}
+            </>
+          )
         }
       />
 

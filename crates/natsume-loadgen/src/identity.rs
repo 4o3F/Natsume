@@ -4,13 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ed25519_dalek::SigningKey;
 use natsume_workstation_protocol::{
+    ControlSigningKey,
     generated::{
         ClientProof, EnrollmentAttempt, EnrollmentEvidenceQuality, ResumeSession, ServerChallenge,
         client_proof,
     },
-    sign_client_proof,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -48,6 +47,7 @@ pub(crate) struct Durable {
 pub(crate) struct Identity {
     pub(crate) state: Durable,
     path: PathBuf,
+    key: ControlSigningKey,
 }
 
 impl Identity {
@@ -62,7 +62,7 @@ impl Identity {
             Ok(encoded) => {
                 let encoded = Zeroizing::new(encoded);
                 let state: Durable = serde_json::from_slice(&encoded).context(error::JsonSnafu)?;
-                if state.version != 1
+                if state.version != 2
                     || state.seed != seed
                     || state.index != index
                     || state.seat != seat
@@ -76,7 +76,7 @@ impl Identity {
                 state
             }
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Durable {
-                version: 1,
+                version: 2,
                 seed,
                 index,
                 seat,
@@ -89,7 +89,9 @@ impl Identity {
             },
             Err(source) => return Err(Error::Io { source }),
         };
-        let identity = Self { state, path };
+        let key =
+            ControlSigningKey::from_seed(&state.control_key).context(error::ControlProofSnafu)?;
+        let identity = Self { state, path, key };
         identity.save()?;
         Ok(identity)
     }
@@ -106,33 +108,37 @@ impl Identity {
         )
     }
 
-    pub(crate) fn proof(&self, challenge: &ServerChallenge, client_ip: String) -> ClientProof {
-        let key = SigningKey::from_bytes(&self.state.control_key);
-        sign_client_proof(
-            &key,
-            challenge,
-            ClientProof {
-                daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
-                machine_hardware_id: self.state.hardware_id.clone(),
-                signature: Vec::new(),
-                purpose: Some(if self.state.device_id.is_some() {
-                    client_proof::Purpose::Resume(ResumeSession {})
-                } else {
-                    client_proof::Purpose::Enrollment(EnrollmentAttempt {
-                        candidate_public_key: key.verifying_key().to_bytes().to_vec(),
-                        evidence_quality: EnrollmentEvidenceQuality::Strong.into(),
-                    })
-                }),
-                client_ip: Some(client_ip),
-            },
-        )
+    pub(crate) fn proof(
+        &self,
+        challenge: &ServerChallenge,
+        client_ip: String,
+    ) -> Result<ClientProof> {
+        self.key
+            .sign_client_proof(
+                challenge,
+                ClientProof {
+                    daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    machine_hardware_id: self.state.hardware_id.clone(),
+                    signature: Vec::new(),
+                    purpose: Some(if self.state.device_id.is_some() {
+                        client_proof::Purpose::Resume(ResumeSession {})
+                    } else {
+                        client_proof::Purpose::Enrollment(EnrollmentAttempt {
+                            candidate_public_key: self.key.public_key().to_vec(),
+                            evidence_quality: EnrollmentEvidenceQuality::Strong.into(),
+                        })
+                    }),
+                    client_ip: Some(client_ip),
+                },
+            )
+            .context(error::ControlProofSnafu)
     }
 }
 
 fn key_seed(seed: u64, index: usize) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"natsume-loadgen-control-key-v1");
+    hash.update(b"natsume-loadgen-control-key-v2");
     hash.update(seed.to_le_bytes());
     hash.update((index as u64).to_le_bytes());
     hash.finalize().into()
@@ -202,7 +208,7 @@ mod tests {
             challenge_nonce: vec![7; 32],
         };
         let mut identity = Identity::load(directory.path(), 42, 3, "003".to_owned())?;
-        let proof = identity.proof(&challenge, "127.0.0.1".to_owned());
+        let proof = identity.proof(&challenge, "127.0.0.1".to_owned())?;
         let Some(Purpose::Enrollment(attempt)) = proof.purpose.as_ref() else {
             return Err(Error::Invalid {
                 code: "TEST_ENROLLMENT",
@@ -213,10 +219,10 @@ mod tests {
         identity.save()?;
         let resumed = Identity::load(directory.path(), 42, 3, "003".to_owned())?;
         assert_eq!(resumed.state.device_id, identity.state.device_id);
-        assert!(matches!(
-            resumed.proof(&challenge, "127.0.0.1".to_owned()).purpose,
-            Some(Purpose::Resume(_))
-        ));
+        let resume = resumed.proof(&challenge, "127.0.0.1".to_owned())?;
+        assert!(matches!(&resume.purpose, Some(Purpose::Resume(_))));
+        verify_client_proof(&attempt.candidate_public_key, &challenge, &resume)
+            .context(error::ControlProofSnafu)?;
         assert!(Identity::load(directory.path(), 43, 3, "003".to_owned()).is_err());
         Ok(())
     }

@@ -288,6 +288,17 @@ async fn empty_and_all_rejected_submissions_are_replayable() {
         .submit(fixture.owner, rejected.clone())
         .await
         .unwrap_or_else(|error| panic!("rejected: {error}"));
+    for expected in [&a, &b] {
+        let detail = fixture
+            .component
+            .history(fixture.owner, expected.operation_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("batch"));
+        assert_eq!(&detail.result, expected);
+        assert!(detail.versions.is_empty());
+    }
     assert_eq!(a.results, []);
     assert_eq!(
         b.results[0].rejection,
@@ -497,4 +508,113 @@ async fn submitted_targets_record_each_device_and_receipt_replay_without_reapply
         assert!(records.iter().any(|record| record.device_id == Some(device) && matches!(&record.event, Event::TargetSubmitted(event) if event.result == TargetResult::Accepted)));
     }
     assert_eq!(fixture.home_epochs().await, vec![Some(1)]);
+}
+
+#[tokio::test]
+async fn batch_history_tracks_foreground_changes_without_advancing_on_replay_or_terminate() {
+    let f = Fixture::new(1).await;
+    let first = Fixture::request(TargetAction::SetForeground(ForegroundTarget::Waiting));
+    let id = first.operation_id;
+    assert!(f.submit(f.owner, first.clone()).await.is_ok());
+    for action in [
+        first.action,
+        TargetAction::TerminateSession,
+        TargetAction::SetForeground(ForegroundTarget::Contest),
+        first.action,
+    ] {
+        assert!(f.submit(f.owner, Fixture::request(action)).await.is_ok());
+    }
+    assert!(f.submit(f.owner, first).await.is_ok());
+    let detail = f
+        .component
+        .history(f.owner, id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("batch"));
+    assert_eq!(detail.versions.get(&f.ids[0].as_text()), Some(&0));
+    assert_eq!(detail.current.get(&f.ids[0].as_text()), Some(&2));
+    assert_eq!(
+        f.component.recent(f.owner).await.ok().map(|v| v.len()),
+        Some(5)
+    );
+    let other = Uuid::now_v7();
+    assert!(matches!(f.component.history(other, id).await, Ok(None)));
+    assert!(
+        f.component
+            .recent(other)
+            .await
+            .is_ok_and(|rows| rows.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn batch_history_preserves_epochs_and_power_deadline() {
+    let f = Fixture::new(2).await;
+    for action in [
+        TargetAction::ResetHome,
+        TargetAction::TerminateSession,
+        TargetAction::PowerOff {
+            expires_at_unix_ms: 12345,
+        },
+    ] {
+        let mut req = Fixture::request(action);
+        if matches!(action, TargetAction::PowerOff { .. }) {
+            req.scope = TargetScope::AllOnlineEnabled(f.ids.clone());
+        }
+        let id = req.operation_id;
+        assert!(f.submit(f.owner, req.clone()).await.is_ok());
+        req.operation_id = Uuid::now_v7();
+        assert!(f.submit(f.owner, req).await.is_ok());
+        let detail = f
+            .component
+            .history(f.owner, id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("detail"));
+        assert_eq!(detail.versions.len(), 2);
+        assert!(detail.versions.values().all(|v| *v == 1));
+        assert!(detail.current.values().all(|v| *v == 2));
+        if matches!(action, TargetAction::PowerOff { .. }) {
+            assert_eq!(
+                detail.summary.and_then(|s| s.expires_at_unix_ms),
+                Some(12345)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_history_keeps_legacy_receipts_and_rolls_back_if_version_storage_fails() {
+    let f = Fixture::new(1).await;
+    let req = Fixture::request(TargetAction::ResetHome);
+    let old = req.operation_id;
+    let owner = f.owner;
+    let canonical = req.canonical().unwrap_or_else(|e| panic!("{e}"));
+    f.database
+        .write(move |tx| db::insert(tx, &old.to_string(), &owner.to_string(), &canonical, "[]"))
+        .await
+        .unwrap_or_else(|e| panic!("legacy: {e:?}"));
+    let detail = f
+        .component
+        .history(owner, old)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("legacy batch"));
+    assert!(detail.summary.is_none() && detail.versions.is_empty());
+    assert!(
+        f.submit(owner, req)
+            .await
+            .is_ok_and(|v| v.results.is_empty())
+    );
+    f.sql("CREATE TRIGGER fail_history BEFORE INSERT ON workstation_batches BEGIN SELECT RAISE(ABORT, 'fault'); END;".into()).await;
+    assert!(
+        f.submit(owner, Fixture::request(TargetAction::ResetHome))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.receipts().await, 1);
+    assert_eq!(f.home_epochs().await, []);
 }

@@ -4002,7 +4002,6 @@ name = "natsume-loadgen"
 version = "2.13.1"
 dependencies = [
  "clap",
- "ed25519-dalek",
  "flate2",
  "futures-util",
  "hex",
@@ -4266,6 +4265,7 @@ dependencies = [
 name = "natsume-workstation-agent"
 version = "2.13.1"
 dependencies = [
+ "futures-util",
  "image",
  "natsume-workstation-ipc",
  "natsume-workstation-protocol",
@@ -4290,7 +4290,6 @@ version = "2.13.1"
 dependencies = [
  "base64 0.23.1",
  "clap",
- "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
  "hex",
@@ -4359,11 +4358,12 @@ dependencies = [
 name = "natsume-workstation-protocol"
 version = "2.13.1"
 dependencies = [
- "ed25519-dalek",
+ "aws-lc-rs",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
  "sha2",
+ "snafu 0.9.2",
 ]
 
 [[package]]

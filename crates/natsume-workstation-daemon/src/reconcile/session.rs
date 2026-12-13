@@ -561,7 +561,7 @@ impl SessionReconciler {
         }
         check_cancellation(cancellation)?;
         let proxy = self.proxy().await?;
-        let observed = proxy
+        let mut observed = proxy
             .query_managed_sessions()
             .await
             .map_err(|_| SnapshotError::LocalControl)?;
@@ -587,33 +587,33 @@ impl SessionReconciler {
                     &error,
                 ));
             }
+            // Preparing a login may change both the session and foreground.
+            observed = proxy
+                .query_managed_sessions()
+                .await
+                .map_err(|_| SnapshotError::LocalControl)?;
         }
-        let observed = proxy
-            .query_managed_sessions()
-            .await
-            .map_err(|_| SnapshotError::LocalControl)?;
-        let actual = self.observation_actual(&observed, None).await;
-        let waiting_available = self.waiting_available(&observed).await;
         let effective = if bound {
             target.foreground_target
         } else {
             SessionRole::Waiting
         };
-        let (session, ready, foreground) = match effective {
-            SessionRole::Waiting => (
-                observed.waiting.session,
-                waiting_available,
-                SessionForeground::Waiting,
-            ),
-            SessionRole::Contest => (
-                observed.contest.session,
-                actual.contest_ready,
-                SessionForeground::Contest,
-            ),
+        let activate = match effective {
+            SessionRole::Waiting
+                if observed.foreground != SessionForeground::Waiting
+                    && self.waiting_available(&observed).await =>
+            {
+                observed.waiting.session
+            }
+            SessionRole::Contest
+                if observed.foreground != SessionForeground::Contest
+                    && observation_actual(&observed, None).contest_ready =>
+            {
+                observed.contest.session
+            }
+            _ => None,
         };
-        if let Some(session) = session.filter(|_| ready)
-            && observed.foreground != foreground
-        {
+        if let Some(session) = activate {
             check_cancellation(cancellation)?;
             if let Err(error) = session_call(
                 context,

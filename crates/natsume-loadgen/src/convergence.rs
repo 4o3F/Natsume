@@ -347,6 +347,7 @@ mod tests {
         tracker.target("device", 3, &target, &metrics)?;
         tokio::time::advance(std::time::Duration::from_millis(20)).await;
         let actual = ClientStateSnapshot {
+            environment: None,
             actual: Some(ActualState {
                 session_control: Some(SessionControlActualState {
                     session_state: SessionState::Running.into(),

@@ -1,5 +1,6 @@
 import { type ReactNode, useMemo, useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router";
 import {
   ArrowRight,
   FolderSync,
@@ -7,11 +8,21 @@ import {
   MonitorPlay,
   RotateCcw,
   Search,
+  WifiOff,
+  CircleCheck,
+  CircleSlash,
+  Clock,
+  LoaderCircle,
+  OctagonX,
+  TriangleAlert,
 } from "lucide-react";
 
 import { useSessionScope } from "@/auth/session-context";
 import { unwrap } from "@/api/errors";
-import type { DeviceResponse_Serialize as DeviceResponse } from "@/api/generated/types";
+import type {
+  DeviceResponse_Serialize as DeviceResponse,
+  DeviceSummaries_Serialize as DeviceSummaries,
+} from "@/api/generated/types";
 import { LIST_POLL_MS } from "@/api/polling";
 import { useSession } from "@/auth/use-session";
 import { BulkActionBar } from "@/components/bulk-action-bar";
@@ -46,9 +57,23 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
 
+import { SUMMARY_WINDOW_MS, lastSeen } from "./device-summaries";
+import { BatchHistory } from "./batch-history";
+import { mergeObservedDevices } from "./batch-progress";
 import { BulkTargetActions } from "./target-bulk-actions";
+import { useSpares } from "./use-spares";
+import { TargetImpactPreview } from "./target-impact-preview";
+import {
+  matchesView,
+  resetStatus,
+  resetStatusLabel,
+  seatCodeOf,
+  type ResetStatus,
+  type TargetView,
+} from "./target-review";
 import { TargetSubmissionResult } from "./target-submission-result";
 import {
   targetAction,
@@ -72,6 +97,7 @@ export function TargetsPage() {
   const [search, setSearch] = useState("");
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const [confirm, setConfirm] = useState<"terminate" | "reset" | null>(null);
+  const [view, setView] = useState<TargetView>("all");
   const [stateFilter, setStateFilter] = useState<DeviceStateFilterValue>(
     defaultDeviceStateFilter,
   );
@@ -98,16 +124,75 @@ export function TargetsPage() {
     enabled: isAdmin,
     refetchInterval: LIST_POLL_MS,
   });
+  const observedDevices = useMemo(
+    () =>
+      mergeObservedDevices([
+        {
+          devices: enabledDevices.data ?? [],
+          fetchedAtMs: enabledDevices.dataUpdatedAt,
+        },
+        { devices: devices.data ?? [], fetchedAtMs: devices.dataUpdatedAt },
+      ]),
+    [
+      enabledDevices.data,
+      enabledDevices.dataUpdatedAt,
+      devices.data,
+      devices.dataUpdatedAt,
+    ],
+  );
+  const observationsCurrent =
+    !devices.isError && !(isAdmin && enabledDevices.isError);
+  const spareList = useSpares(isAdmin);
+  const spareIds = useMemo(
+    () =>
+      spareList.byId && !spareList.stale
+        ? new Set(spareList.byId.keys())
+        : null,
+    [spareList.byId, spareList.stale],
+  );
+  const reviewing = view !== "all";
+  const summaries = useQuery({
+    queryKey: ["journal", "device-summaries", SUMMARY_WINDOW_MS],
+    queryFn: async ({ signal }) =>
+      unwrap<DeviceSummaries>(
+        await api.listDeviceSummaries(SUMMARY_WINDOW_MS, { signal }),
+      ),
+    refetchInterval: LIST_POLL_MS,
+    enabled: reviewing,
+  });
+  const summaryById = useMemo(
+    () =>
+      summaries.data
+        ? new Map(
+            summaries.data.devices.map((summary) => [
+              summary.device_id,
+              summary,
+            ]),
+          )
+        : null,
+    [summaries.data],
+  );
+  const viewCounts = useMemo(() => {
+    const listed = states.length === 0 ? [] : (devices.data ?? []);
+    return {
+      all: listed.length,
+      offline: listed.filter((device) => matchesView(device, "offline")).length,
+      reset_unconfirmed: listed.filter((device) =>
+        matchesView(device, "reset_unconfirmed"),
+      ).length,
+    };
+  }, [devices.data, states.length]);
   const rows = useMemo(() => {
     const query = search.trim().toLowerCase();
     return (states.length === 0 ? [] : (devices.data ?? [])).filter(
       (device) =>
-        !query ||
-        [seatCode(device), device.device_id, device.machine_hardware_id].some(
-          (value) => value?.toLowerCase().includes(query),
-        ),
+        matchesView(device, view) &&
+        (!query ||
+          [seatCode(device), device.device_id, device.machine_hardware_id].some(
+            (value) => value?.toLowerCase().includes(query),
+          )),
     );
-  }, [devices.data, search, states.length]);
+  }, [devices.data, search, states.length, view]);
   const selectedDevice =
     devices.data?.find((device) => device.device_id === deviceId) ?? null;
   if (
@@ -116,11 +201,10 @@ export function TargetsPage() {
   ) {
     setDeviceId("");
   }
-  const checkedIds = (devices.data ?? [])
-    .filter(
-      (device) => checked.has(device.device_id) && device.state === "enabled",
-    )
-    .map((device) => device.device_id);
+  const checkedDevices = (devices.data ?? []).filter(
+    (device) => checked.has(device.device_id) && device.state === "enabled",
+  );
+  const checkedIds = checkedDevices.map((device) => device.device_id);
 
   function submitSelected(operation: TargetOperation) {
     void targetSubmission.submit(targetAction(operation), {
@@ -223,6 +307,40 @@ export function TargetsPage() {
         ),
       },
     ];
+    if (reviewing) {
+      // Target replaces Foreground (its actual is empty for offline devices)
+      // and Reset replaces Home, which keeps Reset and Last observation on
+      // screen at 1280px. The Sheet still shows Session and Home status.
+      for (const id of ["foreground", "session", "home"]) {
+        columns.splice(
+          columns.findIndex((column) => column.id === id),
+          1,
+        );
+      }
+      columns.push(
+        {
+          id: "target",
+          header: "Target",
+          cell: ({ row }) => <TargetCell device={row.original} />,
+        },
+        {
+          id: "reset",
+          header: "Reset",
+          cell: ({ row }) => <ResetBadge device={row.original} />,
+        },
+        {
+          id: "observation",
+          header: "Last observation",
+          cell: ({ row }) => (
+            <ObservationCell
+              device={row.original}
+              summary={summaryById?.get(row.original.device_id)}
+              known={summaryById !== null}
+            />
+          ),
+        },
+      );
+    }
     if (results?.length) {
       const byDevice = new Map(
         results.map((result) => [result.device_id, result]),
@@ -252,7 +370,7 @@ export function TargetsPage() {
       });
     }
     return columns;
-  }, [results]);
+  }, [results, reviewing, summaryById]);
 
   const feedback = (
     <div className="space-y-3">
@@ -300,7 +418,8 @@ export function TargetsPage() {
               "error"
             }
             submission={submission}
-            devices={[...(enabledDevices.data ?? []), ...(devices.data ?? [])]}
+            devices={observedDevices}
+            observationsCurrent={observationsCurrent}
             onRetry={() => void targetSubmission.retry()}
           >
             {submission.completed &&
@@ -346,6 +465,7 @@ export function TargetsPage() {
       {isAdmin && (
         <BulkTargetActions
           devices={enabledDevices.data ?? []}
+          spareIds={spareIds}
           disabled={
             targetsPending || !enabledDevices.data || enabledDevices.isError
           }
@@ -355,6 +475,12 @@ export function TargetsPage() {
                 operation === "poweroff" ? "all_online_enabled" : "all_enabled",
             })
           }
+        />
+      )}
+      {isAdmin && (
+        <BatchHistory
+          devices={observedDevices}
+          observationsCurrent={observationsCurrent}
         />
       )}
 
@@ -370,6 +496,22 @@ export function TargetsPage() {
             onChange={(event) => setSearch(event.target.value)}
           />
           <DeviceStateFilter value={stateFilter} onChange={setStateFilter} />
+          <ToggleGroup
+            type="single"
+            value={view}
+            onValueChange={(value) => value && setView(value as TargetView)}
+            aria-label="Target view"
+          >
+            <ToggleGroupItem value="all">
+              All devices ({viewCounts.all})
+            </ToggleGroupItem>
+            <ToggleGroupItem value="offline">
+              Offline ({viewCounts.offline})
+            </ToggleGroupItem>
+            <ToggleGroupItem value="reset_unconfirmed">
+              Reset unconfirmed ({viewCounts.reset_unconfirmed})
+            </ToggleGroupItem>
+          </ToggleGroup>
           <p
             role="status"
             className="ml-auto text-xs text-muted-foreground tabular-nums"
@@ -379,6 +521,21 @@ export function TargetsPage() {
               : `${rows.length} of ${devices.data?.length ?? 0} devices`}
           </p>
         </div>
+        {reviewing && (
+          <div className="space-y-1 text-xs text-muted-foreground">
+            <p>
+              Offline means there is no current confirmation. It does not prove
+              the command was not delivered. Targets are kept and may run after
+              the device reconnects.
+            </p>
+            {summaries.isError && (
+              <p role="status">
+                Connection history is unavailable; last connection times are
+                unknown.
+              </p>
+            )}
+          </div>
+        )}
         <DataState
           isLoading={devices.isLoading}
           error={devices.data ? null : devices.error}
@@ -436,6 +593,15 @@ export function TargetsPage() {
                     {lifecycleBadges[selectedDevice.state].label}
                   </Badge>
                 </div>
+                <Button asChild variant="outline" size="sm" className="w-fit">
+                  <Link
+                    to={`/devices?q=${encodeURIComponent(
+                      seatCode(selectedDevice) ?? selectedDevice.device_id,
+                    )}`}
+                  >
+                    Open in Devices
+                  </Link>
+                </Button>
                 <SheetDescription
                   asChild
                   className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs"
@@ -530,13 +696,21 @@ export function TargetsPage() {
             }
             description={
               confirm === "reset"
-                ? "This deletes the contest user's Home data on the selected devices and restores the default Home. Contest sessions will restart."
-                : "Contest sessions on the selected devices will end and restart. Home files are preserved."
+                ? "This deletes the contest user's Home data on the selected devices and restores the default Home. Contest sessions will restart and unsaved work is lost."
+                : "Contest sessions on the selected devices will end and restart. Unsaved work in open applications may be lost. Home files are preserved."
             }
             confirmLabel={confirm ? targetOperations[confirm] : "Confirm"}
             disabled={targetsPending}
             onConfirm={() => confirm && submitSelected(confirm)}
-          />
+          >
+            {confirm && (
+              <TargetImpactPreview
+                operation={confirm}
+                scope={`${checkedIds.length} selected ${checkedIds.length === 1 ? "device" : "devices"}`}
+                devices={checkedDevices}
+              />
+            )}
+          </ConfirmDialog>
         </>
       )}
     </div>
@@ -590,9 +764,99 @@ function RetryRejected({
   );
 }
 
-function seatCode(device: Device) {
-  const target = device.convergence.binding.target;
-  return target?.state === "bound" ? target.context.seat_code : undefined;
+const seatCode = seatCodeOf;
+
+const resetIcons = {
+  not_requested: CircleSlash,
+  completed: CircleCheck,
+  offline: WifiOff,
+  awaiting_report: Clock,
+  failed: OctagonX,
+  resetting: LoaderCircle,
+  older_epoch: TriangleAlert,
+  mismatch: TriangleAlert,
+} as const satisfies Record<ResetStatus["kind"], unknown>;
+
+const resetVariants = {
+  not_requested: "muted",
+  completed: "success",
+  offline: "warning",
+  awaiting_report: "warning",
+  failed: "destructive",
+  resetting: "info",
+  older_epoch: "warning",
+  mismatch: "destructive",
+} as const satisfies Record<ResetStatus["kind"], string>;
+
+function ResetBadge({ device }: { device: Device }) {
+  const status = resetStatus(device);
+  const Icon = resetIcons[status.kind];
+  return (
+    <Badge
+      variant={resetVariants[status.kind]}
+      className="h-auto min-h-5 whitespace-normal py-0.5"
+      title={resetStatusLabel(status)}
+    >
+      <Icon aria-hidden="true" />
+      {resetStatusLabel(status)}
+    </Badge>
+  );
+}
+
+function TargetCell({ device }: { device: Device }) {
+  const { session_control: session, home } = device.convergence;
+  return (
+    <span className="flex flex-col text-xs">
+      <span>
+        Foreground:{" "}
+        <ForegroundLabel value={session.target?.foreground_target} />
+      </span>
+      <span className="text-muted-foreground">
+        Reset epoch:{" "}
+        {home.target_reset_epoch === null
+          ? "none"
+          : `#${home.target_reset_epoch}`}
+      </span>
+    </span>
+  );
+}
+
+function ObservationCell({
+  device,
+  summary,
+  known,
+}: {
+  device: Device;
+  summary: Parameters<typeof lastSeen>[0];
+  known: boolean;
+}) {
+  const { connection_state: connection, received_at_unix_ms: received } =
+    device.convergence;
+  const state = connections[connection];
+  let detail: string;
+  let title: string | undefined;
+  if (connection === "active") {
+    detail = `Report ${formatTimestamp(received)}`;
+  } else if (connection === "awaiting_fresh_state") {
+    detail = "No current report yet";
+  } else {
+    const seen = lastSeen(summary, connection);
+    if (!known) detail = "Last seen unknown";
+    else if (seen === null || seen === "now") detail = "Not recorded";
+    else {
+      detail = `Last seen ${formatTimestamp(seen)}`;
+      title = "Last connection from journal history, not a state report";
+    }
+  }
+  return (
+    <span className="flex flex-col gap-0.5 text-xs" title={title}>
+      <span className="flex items-center gap-1.5 font-medium">
+        <StatusDot tone={state.key} />
+        {state.label}
+      </span>
+      <span className="text-muted-foreground tabular-nums">{detail}</span>
+    </span>
+  );
 }
 
 function DeviceTargets({
@@ -724,6 +988,9 @@ function DeviceTargets({
         <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border">
           <TargetFact name="Actual home" emphasis>
             {home.actual ? label(home.actual.state) : "not received"}
+          </TargetFact>
+          <TargetFact name="Reset status">
+            {resetStatusLabel(resetStatus(device))}
           </TargetFact>
           <TargetFact name="Reset epoch (target / completed)">
             {`${home.target_reset_epoch ?? "none"} / ${home.actual?.completed_reset_epoch ?? "none"}`}

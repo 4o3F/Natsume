@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 
 import { targetActionLabel, type TargetResponse } from "./target-operations";
+import { BatchProgressPanel } from "./batch-progress-view";
 import type { TargetSubmissionState } from "./target-submission-store";
 
 type Device = DeviceResponse;
@@ -26,17 +27,21 @@ type Result = TargetResponse["results"][number];
 export function TargetSubmissionResult({
   submission,
   devices,
+  observationsCurrent,
   onRetry,
   children,
 }: {
   submission: TargetSubmissionState;
   devices: Device[];
+  /** False when the device lists failed to refresh. */
+  observationsCurrent: boolean;
   onRetry: () => void;
   children: ReactNode;
 }) {
   const [onlyRejected, setOnlyRejected] = useState(false);
   const request = submission.pending ?? submission.completed?.request;
   const results = submission.completed?.response.results;
+  const operationId = submission.completed?.response.operation_id;
   const rejected = results?.filter((result) => result.status === "rejected");
   const rejectedCount = rejected?.length ?? 0;
   const submittedCount = (results?.length ?? 0) - rejectedCount;
@@ -172,6 +177,16 @@ export function TargetSubmissionResult({
               ? "Check devices to confirm shutdown."
               : "Check device convergence for completion."}
           </p>
+          {operationId && results.length > 0 && (
+            <div className="border-t px-5 py-4">
+              <BatchProgressPanel
+                operationId={operationId}
+                devices={devices}
+                observationsCurrent={observationsCurrent}
+                showSubmission={false}
+              />
+            </div>
+          )}
           {results.length === 0 ? (
             <p className="border-t px-5 py-4 text-sm text-muted-foreground">
               No eligible devices were included when the Server processed this

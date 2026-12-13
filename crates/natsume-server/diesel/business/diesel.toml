@@ -37,6 +37,13 @@ filter.only_tables = [
   "^site_identity$",
   "^target_submission_receipts$",
   "^teams$",
+  "^workstation_batches$",
+  "^workstation_foregrounds$",
+  "^workstation_environment$",
+  "^workstation_spares$",
+  "^workstation_replacements$",
+  "^workstation_waiting$",
+  "^workstation_layout$",
 ]
 
 [migrations_directory]

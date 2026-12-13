@@ -9,9 +9,10 @@ publish.workspace = true
 build = "build.rs"
 
 [dependencies]
-ed25519-dalek.workspace = true
+aws-lc-rs.workspace = true
 prost.workspace = true
 sha2.workspace = true
+snafu.workspace = true
 
 [build-dependencies]
 prost-build = "=0.14.6"

@@ -89,6 +89,7 @@ pub(crate) enum DeviceConvergenceError {
 /// Complete validated Actual retained only for the current Device lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ObservedActualState {
+    pub(super) environment: Option<crate::component::device::EnvironmentSample>,
     gateway: GatewayActual,
     binding: BindingActual,
     runtime_config: RuntimeConfigActual,
@@ -119,6 +120,7 @@ pub(super) fn parse_actual(
     Some((
         gateway_component_actual,
         ObservedActualState {
+            environment: None,
             gateway,
             binding,
             runtime_config,

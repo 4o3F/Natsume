@@ -12,12 +12,14 @@ use super::{
     },
 };
 
-pub(super) async fn desktop_ready(
+/// Returns the captured seat0 foreground only when all desktop checks pass.
+pub(super) async fn ready_desktop_foreground(
     connection: &Connection,
     root: &Path,
     role: SessionRole,
     session: &GraphicalSession,
-) -> bool {
+) -> Option<String> {
+    let started = std::time::Instant::now();
     let operation = async {
         let expected = account(root, account_name(role))
             .map_err(|_| zbus::Error::Failure("account unavailable".to_owned()))?;
@@ -38,7 +40,7 @@ pub(super) async fn desktop_ready(
         .await?;
         let (user_display, _): (String, OwnedObjectPath) = user.get_property("Display").await?;
         if user_display != session.logind_session_id {
-            return Ok(false);
+            return Ok(None);
         }
         let active_before = active_session(connection)
             .await
@@ -74,16 +76,22 @@ pub(super) async fn desktop_ready(
             b"false\n"
         };
         Ok::<_, zbus::Error>(
-            output.status.success()
+            (output.status.success()
                 && output.stdout == expected_foreground
                 && active_before == active_after
-                && display_after == session.logind_session_id,
+                && display_after == session.logind_session_id)
+                .then_some(active_after),
         )
     };
-    matches!(
-        timeout(Duration::from_secs(2), operation).await,
-        Ok(Ok(true))
-    )
+    let result = timeout(Duration::from_secs(2), operation).await;
+    tracing::debug!(
+        role = role_name(role),
+        elapsed_ms = started.elapsed().as_millis(),
+        timed_out = result.is_err(),
+        ready = matches!(result, Ok(Ok(Some(_)))),
+        "desktop probe completed"
+    );
+    result.ok()?.ok()?
 }
 
 async fn role_foreground(uid: u32) -> Result<bool, ResourceControlError> {

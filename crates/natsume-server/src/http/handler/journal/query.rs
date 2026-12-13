@@ -12,11 +12,11 @@ use crate::{
 };
 use uuid::Uuid;
 
-pub(super) struct Window {
+pub(in crate::http::handler) struct Window {
     /// Inclusive wall-clock lower bound, in Unix milliseconds.
-    pub(super) from: i64,
+    pub(in crate::http::handler) from: i64,
     /// Inclusive wall-clock upper bound, in Unix milliseconds.
-    pub(super) to: i64,
+    pub(in crate::http::handler) to: i64,
 }
 pub(super) fn events(raw: Option<&str>) -> Result<ReadRequest, QueryError> {
     let mut request = ReadRequest {
@@ -98,7 +98,7 @@ pub(super) fn events(raw: Option<&str>) -> Result<ReadRequest, QueryError> {
     }
     Ok(request)
 }
-pub(super) fn window(raw: Option<&str>) -> Result<Window, QueryError> {
+pub(in crate::http::handler) fn window(raw: Option<&str>) -> Result<Window, QueryError> {
     if url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
         .any(|(key, _)| !matches!(key.as_ref(), "from" | "to"))
     {

@@ -32,6 +32,7 @@ message ConcreteTargetState {
 message ServerStateSnapshot {
   ServerIntentState   intent = 1;
   ConcreteTargetState target = 2;
+  WaitingAnnouncement waiting = 3;
 }
 
 // Complete current Client-owned input. Message absence clears the corresponding
@@ -55,4 +56,19 @@ message ActualState {
 message ClientStateSnapshot {
   ClientInputState input  = 1;
   ActualState      actual = 2;
+  WorkstationEnvironment environment = 3;
+}
+
+// Optional diagnostics for this connection. Never authorizes access.
+message WorkstationEnvironment {
+  string client_version = 1;
+  optional string template_version = 2;
+  int64 sampled_at_unix_ms = 3;
+}
+
+// Presentation only. Absence withdraws the current waiting screen text.
+message WaitingAnnouncement {
+  string contest_name = 1;
+  string announcement_zh = 2;
+  string announcement_en = 3;
 }

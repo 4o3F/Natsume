@@ -14,6 +14,16 @@ pub(crate) struct SessionControlComponent {
 }
 
 impl SessionControlComponent {
+    pub(in crate::component) fn matches_waiting(
+        tx: &mut Transaction<'_>,
+        id: &DeviceId,
+        terminate: Option<u64>,
+    ) -> Result<bool, PersistenceError> {
+        Ok(db::find_target(tx, id)?.is_some_and(|(target, epoch)| {
+            target == "waiting" && epoch.map(i64::cast_unsigned) == terminate
+        }))
+    }
+
     pub(crate) const fn new(database: Database) -> Self {
         Self { database }
     }

@@ -602,3 +602,62 @@ pub(super) fn account_matches_username(
     .get_result::<bool>(transaction.connection())
     .map_err(PersistenceError::from)
 }
+
+pub(super) fn read_workstation_layout(
+    transaction: &mut Transaction<'_>,
+) -> Result<super::WorkstationLayout, PersistenceError> {
+    use crate::diesel_schema::workstation_layout;
+    let json = workstation_layout::table
+        .filter(workstation_layout::singleton.eq(1))
+        .select(workstation_layout::layout_json)
+        .first::<String>(transaction.connection())
+        .optional()?;
+    json.map_or_else(
+        || Ok(super::WorkstationLayout::default()),
+        |json| {
+            serde_json::from_str(&json).map_err(|source| PersistenceError::Json {
+                field: "workstation layout",
+                source,
+            })
+        },
+    )
+}
+
+type LayoutObjects = (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+);
+
+pub(super) fn layout_objects(
+    transaction: &mut Transaction<'_>,
+) -> Result<LayoutObjects, PersistenceError> {
+    use crate::diesel_schema::devices;
+    let seats = seats::table
+        .select(seats::seat_id)
+        .load::<String>(transaction.connection())?;
+    let devices = devices::table
+        .select(devices::device_id)
+        .load::<String>(transaction.connection())?;
+    Ok((seats.into_iter().collect(), devices.into_iter().collect()))
+}
+
+pub(super) fn write_workstation_layout(
+    transaction: &mut Transaction<'_>,
+    layout: &super::WorkstationLayout,
+) -> Result<(), PersistenceError> {
+    use crate::diesel_schema::workstation_layout;
+    let json = serde_json::to_string(layout).map_err(|source| PersistenceError::Json {
+        field: "workstation layout",
+        source,
+    })?;
+    diesel::insert_into(workstation_layout::table)
+        .values((
+            workstation_layout::singleton.eq(1),
+            workstation_layout::layout_json.eq(&json),
+        ))
+        .on_conflict(workstation_layout::singleton)
+        .do_update()
+        .set(workstation_layout::layout_json.eq(&json))
+        .execute(transaction.connection())?;
+    Ok(())
+}

@@ -4,6 +4,7 @@ import {
   openAccountMenu,
   openNavigation,
 } from "./fixtures/ui";
+import { emptyApiBody } from "./fixtures/devices";
 
 const operator = {
   operator_id: "01912345-6789-7abc-8def-0123456789ab",
@@ -48,7 +49,11 @@ test("successful login reaches the authenticated shell", async ({ page }) => {
         authenticated ? operator : unauthorized,
       );
     }
-    return fulfillJson(route, 200, []);
+    return fulfillJson(
+      route,
+      200,
+      emptyApiBody(new URL(request.url()).pathname),
+    );
   });
   await page.goto("/");
   await page.getByLabel("Login name").fill("operator");
@@ -104,7 +109,7 @@ for (const role of ["admin", "viewer"])
                 { seat_id: "seat-001", seat_code: "A-01" },
                 { seat_id: "seat-002", seat_code: "A-02" },
               ]
-            : [],
+            : emptyApiBody(path),
         );
       });
       await page.goto("/seats");
@@ -185,7 +190,7 @@ test("navbar highlights only the current page across navigation and reloads", as
           ? { pending: null }
           : path === "/api/v2/provisioning-window"
             ? { state: "closed" }
-            : [],
+            : emptyApiBody(path),
     );
   });
   await page.goto("/preparation");
@@ -210,15 +215,15 @@ test("navbar highlights only the current page across navigation and reloads", as
       .getByRole("link")
       .filter({ hasNotText: name })
       .first();
-    expect(
-      await link.evaluate(
-        (element) => getComputedStyle(element).backgroundColor,
-      ),
-    ).not.toBe(
-      await inactive.evaluate(
-        (element) => getComputedStyle(element).backgroundColor,
-      ),
+    const inactiveBackground = await inactive.evaluate(
+      (element) => getComputedStyle(element).backgroundColor,
     );
+    // The link background animates (transition-colors); wait for it to settle.
+    await expect
+      .poll(() =>
+        link.evaluate((element) => getComputedStyle(element).backgroundColor),
+      )
+      .not.toBe(inactiveBackground);
     await expect(
       page.getByRole("navigation", { name: "Breadcrumb", exact: true }),
     ).toContainText(name);
@@ -239,15 +244,16 @@ test("long usernames stay within the mobile header and menu", async ({
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const username = "用户名".repeat(14);
-  await page.route("**/api/v2/**", (route) =>
-    fulfillJson(
+  await page.route("**/api/v2/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    return fulfillJson(
       route,
       200,
-      new URL(route.request().url()).pathname === "/api/v2/session"
+      path === "/api/v2/session"
         ? { ...operator, username }
-        : [],
-    ),
-  );
+        : emptyApiBody(path),
+    );
+  });
   await page.goto("/seats");
   await openNavigation(page);
   const trigger = page.getByRole("button", {
@@ -282,12 +288,11 @@ for (const width of [1440, 390]) {
         heldLogout = route;
         return;
       }
+      const path = new URL(route.request().url()).pathname;
       return fulfillJson(
         route,
         200,
-        new URL(route.request().url()).pathname === "/api/v2/session"
-          ? operator
-          : [],
+        path === "/api/v2/session" ? operator : emptyApiBody(path),
       );
     });
     await page.goto("/seats");
@@ -353,7 +358,7 @@ test("seats page renders rows", async ({ page }) => {
               { seat_id: "seat-001", seat_code: "A-01" },
               { seat_id: "seat-002", seat_code: "A-02" },
             ]
-          : [],
+          : emptyApiBody(path),
     );
   });
   await page.goto("/seats");
@@ -378,7 +383,7 @@ test("expired session redirects to login during polling", async ({ page }) => {
         ? operator
         : path === "/api/v2/seats"
           ? [{ seat_id: "seat-001", seat_code: "A-01" }]
-          : [],
+          : emptyApiBody(path),
     );
   });
   await page.goto("/seats");

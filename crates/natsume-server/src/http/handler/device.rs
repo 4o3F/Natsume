@@ -7,9 +7,12 @@ use super::super::error::ApiError;
 
 pub(crate) mod binding;
 pub(crate) mod convergence;
+mod environment;
 pub(crate) mod home;
 pub(crate) mod lifecycle;
 pub(crate) mod session;
+mod spares;
+mod waiting;
 
 #[derive(Deserialize)]
 pub(crate) struct DevicePath {

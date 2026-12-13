@@ -20,7 +20,7 @@ use natsume_workstation_protocol::generated::{
     client_active_envelope, server_active_envelope,
 };
 use prost::Message as _;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::RootCertStore;
 use tokio::{
     net::TcpStream,
     task::JoinHandle,
@@ -166,12 +166,7 @@ async fn tls_connect_fixture(
     if trusted {
         roots.add(certificate.cert.der().clone())?;
     }
-    let client = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let client = ConnectionSettings::client_tls(roots)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let settings = ConnectionSettings {
@@ -206,6 +201,49 @@ async fn real_tls_certificate_rejection_is_classified_without_relaxing_trust()
     ));
     assert!(peer.await?.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn control_socket_uses_hybrid_tls_and_sends_small_frames_immediately() {
+    use natsume_workstation_protocol::CONTROL_SUBPROTOCOL;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let (settings, listener, acceptor) = tls_connect_fixture(true)
+        .await
+        .unwrap_or_else(|error| panic!("TLS fixture: {error}"));
+    let peer = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await?;
+        let tls = acceptor.accept(tcp).await?;
+        tokio_tungstenite::accept_hdr_async(tls, |_: &Request, mut response: Response| {
+            response.headers_mut().insert(
+                "sec-websocket-protocol",
+                tokio_tungstenite::tungstenite::http::HeaderValue::from_static(CONTROL_SUBPROTOCOL),
+            );
+            Ok(response)
+        })
+        .await
+        .map_err(io::Error::other)
+    });
+    let socket = settings
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("control connect: {error:?}"));
+    let MaybeTlsStream::Rustls(tls) = socket.get_ref() else {
+        panic!("control requires TLS");
+    };
+    let (tcp, connection) = tls.get_ref();
+    assert!(matches!(tcp.nodelay(), Ok(true)));
+    assert_eq!(
+        connection.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        connection
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert!(matches!(peer.await, Ok(Ok(_))));
 }
 
 #[tokio::test]
@@ -345,12 +383,7 @@ async fn connect_keeps_one_deadline_for_a_silent_tls_peer() -> Result<(), Box<dy
 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let tls = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(RootCertStore::empty())
-    .with_no_client_auth();
+    let tls = ConnectionSettings::client_tls(RootCertStore::empty())?;
     let settings = ConnectionSettings {
         endpoint: CanonicalEndpoint {
             ip: address.ip(),
@@ -428,27 +461,40 @@ impl ActiveFixture {
 }
 
 async fn active_fixture(state: HelperState) -> Result<ActiveFixture, Box<dyn std::error::Error>> {
-    let resources = fixture(state).await?;
+    let mut active = start_active(fixture(state).await?, None).await?;
+    active.next_snapshot().await?;
+    Ok(active)
+}
+
+async fn start_active(
+    resources: Fixture,
+    local: Option<LocalSnapshotTask>,
+) -> io::Result<ActiveFixture> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let client = TcpStream::connect(listener.local_addr()?).await?;
     let (server, _) = listener.accept().await?;
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
     let client =
         WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
     let socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
     let session_id = *Uuid::now_v7().as_bytes();
     let snapshots = Arc::clone(&resources.snapshots);
+    let (started, ready) = tokio::sync::oneshot::channel();
     let pump = tokio::spawn(
-        async move { run_active(client, session_id, snapshots, None, &mut 0).await }
-            .with_current_subscriber(),
+        async move {
+            let _ = started.send(());
+            run_active(client, session_id, snapshots, local, &mut 0).await
+        }
+        .with_current_subscriber(),
     );
-    let mut fixture = ActiveFixture {
+    ready.await.map_err(io::Error::other)?;
+    Ok(ActiveFixture {
         resources,
         socket,
         pump,
         session_id,
-    };
-    fixture.next_snapshot().await?;
-    Ok(fixture)
+    })
 }
 
 #[tokio::test]
@@ -563,14 +609,16 @@ async fn active_stability_requires_valid_traffic_after_sixty_seconds()
         (26, "stale_pong", false),
         (26, "invalid_target", false),
     ] {
-        let mut active = active_fixture(HelperState::default()).await?;
-        // Advance only between I/O exchanges so virtual time cannot outrun
-        // the socket and Helper/Caddy fixture responses.
+        // Hold local observation so the clock jumps cannot expire an unrelated Helper call.
+        let resources = fixture(HelperState::default()).await?;
+        let local = tokio::spawn(std::future::pending());
+        let release = local.abort_handle();
+        let mut active = start_active(resources, Some(local)).await?;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(35)).await;
         tokio::time::resume();
         active.target(snapshot()).await?;
-        active.next_snapshot().await?;
+        active.resources.wait_for_plan().await?;
 
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(later_seconds)).await;
@@ -597,6 +645,11 @@ async fn active_stability_requires_valid_traffic_after_sixty_seconds()
         active.socket.feed(final_message).await?;
         active.socket.feed(WsMessage::Close(None)).await?;
         active.socket.flush().await?;
+        timeout(Duration::from_secs(10), async {
+            while matches!(active.socket.next().await, Some(Ok(_))) {}
+        })
+        .await?;
+        release.abort();
         let stable = timeout(Duration::from_secs(10), &mut active.pump).await??;
         assert_eq!(
             stable,
@@ -885,24 +938,7 @@ async fn silence_closes_transport_but_joins_owned_recovery_before_reconnect()
         wake.notified().await;
         recovery.recover_local().await
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let client = TcpStream::connect(listener.local_addr()?).await?;
-    let (server, _) = listener.accept().await?;
-    let client =
-        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
-    let socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-    let session_id = *Uuid::now_v7().as_bytes();
-    let snapshots = Arc::clone(&resources.snapshots);
-    let pump = tokio::spawn(
-        async move { run_active(client, session_id, snapshots, Some(local), &mut 0).await }
-            .with_current_subscriber(),
-    );
-    let mut active = ActiveFixture {
-        resources,
-        socket,
-        pump,
-        session_id,
-    };
+    let mut active = start_active(resources, Some(local)).await?;
     let mut newer = destructive_target();
     newer
         .target
@@ -1054,55 +1090,74 @@ async fn wake_shortens_only_pending_retry_without_resetting_backoff() {
 
 #[tokio::test]
 async fn running_plan_hint_survives_duplicate_target_and_wakes_retry() {
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let mut active = active_fixture(HelperState {
-        terminate_failures: 1,
-        termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
-        ..HelperState::default()
-    })
-    .await
-    .unwrap_or_else(|e| panic!("active fixture: {e}"));
-    let target = destructive_target();
-    active
-        .target(target.clone())
+    use crate::reconcile::observability::tests::{Capture, assert_text, subscriber_guard};
+    let _guard = subscriber_guard();
+    let capture = Capture::default();
+    async {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut active = active_fixture(HelperState {
+            terminate_failures: 1,
+            termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
+            ..HelperState::default()
+        })
         .await
-        .unwrap_or_else(|e| panic!("target: {e}"));
-    timeout(Duration::from_secs(2), entered.notified())
-        .await
-        .unwrap_or_else(|error| panic!("plan enters termination: {error}"));
-    active.resources.wake_retry();
-    active
-        .target(target)
-        .await
-        .unwrap_or_else(|e| panic!("duplicate: {e}"));
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    release.notify_one();
-    timeout(Duration::from_millis(450), async {
-        loop {
-            let snapshot = active
-                .next_snapshot()
-                .await
-                .unwrap_or_else(|e| panic!("snapshot: {e}"));
-            if snapshot
-                .actual
-                .and_then(|a| a.session_control)
-                .and_then(|s| s.completed_terminate_epoch)
-                == Some(7)
-            {
-                break;
+        .unwrap_or_else(|e| panic!("active fixture: {e}"));
+        let target = destructive_target();
+        active
+            .target(target.clone())
+            .await
+            .unwrap_or_else(|e| panic!("target: {e}"));
+        timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap_or_else(|error| panic!("plan enters termination: {error}"));
+        active.resources.wake_retry();
+        active
+            .target(target)
+            .await
+            .unwrap_or_else(|e| panic!("duplicate: {e}"));
+        timeout(Duration::from_secs(5), async {
+            while capture.records("target received").len() < 2 {
+                tokio::task::yield_now().await;
             }
-        }
-    })
-    .await
-    .unwrap_or_else(|error| panic!("hint retries before the minimum 500 ms backoff: {error}"));
-    let state = active
-        .resources
-        .helper
-        .lock()
-        .unwrap_or_else(|error| panic!("helper state: {error}"));
-    assert_eq!(state.termination_calls.len(), 2);
-    assert_eq!(state.termination_calls[0], state.termination_calls[1]);
+        })
+        .await
+        .unwrap_or_else(|error| panic!("duplicate target not processed: {error}"));
+        assert_text(
+            &capture.records("target received")[1],
+            "action",
+            "coalesced",
+        );
+        release.notify_one();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = active
+                    .next_snapshot()
+                    .await
+                    .unwrap_or_else(|e| panic!("snapshot: {e}"));
+                if snapshot
+                    .actual
+                    .and_then(|a| a.session_control)
+                    .and_then(|s| s.completed_terminate_epoch)
+                    == Some(7)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!("retry did not complete: {error}"));
+        let state = active
+            .resources
+            .helper
+            .lock()
+            .unwrap_or_else(|error| panic!("helper state: {error}"));
+        assert_eq!(state.termination_calls.len(), 2);
+        assert_eq!(state.termination_calls[0], state.termination_calls[1]);
+        assert_eq!(capture.records("session event advanced retry").len(), 1);
+    }
+    .with_subscriber(capture.subscriber())
+    .await;
 }
 
 #[tokio::test]
@@ -1393,6 +1448,7 @@ fn changed_actual_allows_the_same_idle_target_to_run_again() {
 fn target(foreground_target: ForegroundTarget) -> ValidatedSnapshot {
     let credential_id = "01900000-0000-7000-8000-000000000001".to_owned();
     validate_server_snapshot(ServerStateSnapshot {
+        waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {
                 credential_id: credential_id.clone(),

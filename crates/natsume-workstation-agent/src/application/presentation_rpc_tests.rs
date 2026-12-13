@@ -290,6 +290,57 @@ async fn assert_confirmed(
     ));
 }
 
+fn notification(revision: u64) -> SessionUiChanged {
+    let message = zbus::Message::signal(DEVICE1_PATH, "org.natsume.Device1", "SessionUiChanged")
+        .build(&revision)
+        .unwrap_or_else(|error| panic!("notification: {error}"));
+    SessionUiChanged::from_message(message).unwrap_or_else(|| panic!("unexpected signal"))
+}
+
+#[tokio::test]
+async fn notifications_fetch_latest_once_and_ignore_covered_revisions() {
+    let (service, lease, frame) = fixture();
+    let (_server, client) = peer(service.clone()).await;
+    let proxy = Device1Proxy::new(&client)
+        .await
+        .unwrap_or_else(|error| panic!("proxy: {error}"));
+    let mut signals = futures_util::stream::iter([10, 11, 12, 11, 12].map(notification));
+    let mut fallback = tokio::time::interval(Duration::from_secs(60));
+    fallback.reset();
+    service.state().snapshot.ui_revision = 12;
+    assert!(
+        next_refresh(&mut signals, &mut fallback, frame.ui_revision)
+            .await
+            .is_ok()
+    );
+    let Ok(snapshot) =
+        fetch_snapshot(&proxy, &lease, Instant::now() + Duration::from_secs(2)).await
+    else {
+        panic!("failed to fetch updated snapshot");
+    };
+    assert_eq!(snapshot.ui_revision, 12);
+    assert!(matches!(
+        next_refresh(&mut signals, &mut fallback, snapshot.ui_revision).await,
+        Err(ConnectionEnd::Disconnected(_))
+    ));
+    assert_eq!(service.state().gets, 1);
+}
+
+#[tokio::test]
+async fn fallback_refreshes_without_a_notification() {
+    let mut signals = futures_util::stream::pending();
+    let mut fallback = tokio::time::interval(Duration::from_millis(10));
+    fallback.reset();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            next_refresh(&mut signals, &mut fallback, 10)
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+    );
+}
+
 #[tokio::test]
 async fn superseded_frame_refreshes_same_lease_and_waits_for_actual_current_frame() {
     let (_guard, capture, dispatch) = capture();
@@ -615,6 +666,10 @@ async fn expired_deadline_prevents_confirmation_or_recovery() {
         .unwrap_or_else(|error| panic!("proxy: {error}"));
     assert!(matches!(
         confirm_presentation(&proxy, &lease, Instant::now(), &frame, &mut timing).await,
+        Err(ConnectionEnd::Disconnected(_))
+    ));
+    assert!(matches!(
+        fetch_snapshot(&proxy, &lease, Instant::now()).await,
         Err(ConnectionEnd::Disconnected(_))
     ));
     let state = service.state();

@@ -178,7 +178,7 @@ impl EnrollmentReadyBarrier {
                 if authority == self.expected_authority =>
             {
                 if self.authority.device_state().is_enabled() {
-                    Ok(self.authority)
+                    Ok(self.authority.clone())
                 } else {
                     Err(AdmissionError::EnrollmentAuthorityInactive)
                 }
@@ -208,7 +208,7 @@ fn classify_proof(
         .map(|ip| ip.to_canonical());
     match proof
         .purpose
-        .clone()
+        .as_ref()
         .ok_or(AdmissionError::MissingProofPurpose)?
     {
         client_proof::Purpose::Enrollment(attempt) => {

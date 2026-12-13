@@ -49,7 +49,7 @@ async fn network_addresses_survive_restart_and_replace_the_complete_pair()
     fixture
         .component
         .record_network_addresses(
-            authority,
+            authority.clone(),
             "::ffff:192.0.2.10".parse()?,
             Some("2001:db8:0:0::1".parse()?),
         )
@@ -79,7 +79,7 @@ async fn network_addresses_survive_restart_and_replace_the_complete_pair()
         Some(saved)
     );
     restarted
-        .record_network_addresses(authority, "192.0.2.11".parse()?, None)
+        .record_network_addresses(authority.clone(), "192.0.2.11".parse()?, None)
         .await?;
     let replaced = restarted
         .find_device(device_id)
@@ -132,18 +132,28 @@ async fn first_activation_is_atomic_and_exact_replay_is_a_no_op() {
     let fixture = Fixture::new().await;
     let machine = machine(FIRST_MACHINE);
     let candidate = key(0x11);
-    let activated = activate(&fixture, machine, candidate, EvidenceQuality::Strong)
-        .await
-        .unwrap_or_else(|error| panic!("first activation failed: {error}"));
+    let activated = activate(
+        &fixture,
+        machine,
+        candidate.clone(),
+        EvidenceQuality::Strong,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first activation failed: {error}"));
     let device_id = activated.device_id();
 
     let current = current_authority(&fixture, machine).await;
     assert_eq!(current.device_id(), device_id);
-    assert_eq!(current.control_public_key(), candidate);
+    assert_eq!(current.control_public_key(), &candidate);
     assert_eq!(current.device_state(), DeviceState::Enabled);
-    let replayed = activate(&fixture, machine, candidate, EvidenceQuality::Medium)
-        .await
-        .unwrap_or_else(|error| panic!("exact authority replay failed: {error}"));
+    let replayed = activate(
+        &fixture,
+        machine,
+        candidate.clone(),
+        EvidenceQuality::Medium,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("exact authority replay failed: {error}"));
     assert_eq!(replayed, activated);
 
     let devices = fixture.device_rows().await;
@@ -188,21 +198,21 @@ async fn replacement_keeps_the_device_and_retires_the_old_key() {
     let machine = machine(FIRST_MACHINE);
     let old_key = key(0x21);
     let new_key = key(0x22);
-    let activated = activate(&fixture, machine, old_key, EvidenceQuality::Strong)
+    let activated = activate(&fixture, machine, old_key.clone(), EvidenceQuality::Strong)
         .await
         .unwrap_or_else(|error| panic!("first activation failed: {error}"));
     let device_id = activated.device_id();
 
-    let replaced = activate(&fixture, machine, new_key, EvidenceQuality::Medium)
+    let replaced = activate(&fixture, machine, new_key.clone(), EvidenceQuality::Medium)
         .await
         .unwrap_or_else(|error| panic!("replacement activation failed: {error}"));
     assert_eq!(replaced.device_id(), device_id);
-    assert_eq!(replaced.control_public_key(), new_key);
+    assert_eq!(replaced.control_public_key(), &new_key);
     assert_eq!(
         current_authority(&fixture, machine)
             .await
             .control_public_key(),
-        new_key
+        &new_key
     );
     let devices = fixture.device_rows().await;
     assert_eq!(devices.len(), 1);
@@ -230,33 +240,44 @@ async fn a_key_already_owned_by_another_device_cannot_replace_authority() {
     let second_machine = machine(SECOND_MACHINE);
     let first_key = key(0x31);
     let second_key = key(0x32);
-    activate(&fixture, first_machine, first_key, EvidenceQuality::Strong)
-        .await
-        .unwrap_or_else(|error| panic!("first Device activation failed: {error}"));
+    activate(
+        &fixture,
+        first_machine,
+        first_key.clone(),
+        EvidenceQuality::Strong,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("first Device activation failed: {error}"));
     activate(
         &fixture,
         second_machine,
-        second_key,
+        second_key.clone(),
         EvidenceQuality::Strong,
     )
     .await
     .unwrap_or_else(|error| panic!("second Device activation failed: {error}"));
 
     assert!(matches!(
-        activate(&fixture, first_machine, second_key, EvidenceQuality::Medium).await,
+        activate(
+            &fixture,
+            first_machine,
+            second_key.clone(),
+            EvidenceQuality::Medium
+        )
+        .await,
         Err(ActivationError::CandidateKeyRejected)
     ));
     assert_eq!(
         current_authority(&fixture, first_machine)
             .await
             .control_public_key(),
-        first_key
+        &first_key
     );
     assert_eq!(
         current_authority(&fixture, second_machine)
             .await
             .control_public_key(),
-        second_key
+        &second_key
     );
 }
 
@@ -265,7 +286,7 @@ async fn disabled_authority_is_retained_and_revoke_is_terminal() {
     let mut fixture = Fixture::new().await;
     let machine = machine(FIRST_MACHINE);
     let old_key = key(0x41);
-    let activated = activate(&fixture, machine, old_key, EvidenceQuality::Strong)
+    let activated = activate(&fixture, machine, old_key.clone(), EvidenceQuality::Strong)
         .await
         .unwrap_or_else(|error| panic!("first activation failed: {error}"));
     let device_id = activated.device_id();
@@ -274,7 +295,7 @@ async fn disabled_authority_is_retained_and_revoke_is_terminal() {
         matches!(fixture.component.disable(device_id, JournalContext::default()).await, Ok(actual) if actual == LifecycleOutcome::Changed)
     );
     let disabled = current_authority(&fixture, machine).await;
-    assert_eq!(disabled.control_public_key(), old_key);
+    assert_eq!(disabled.control_public_key(), &old_key);
     assert_eq!(disabled.device_state(), DeviceState::Disabled);
     assert!(
         matches!(fixture.component.disable(device_id, JournalContext::default()).await, Ok(actual) if actual == LifecycleOutcome::Unchanged)
@@ -301,7 +322,7 @@ async fn disabled_authority_is_retained_and_revoke_is_terminal() {
     ));
 
     let new_key = key(0x42);
-    let new_authority = activate(&fixture, machine, new_key, EvidenceQuality::Medium)
+    let new_authority = activate(&fixture, machine, new_key.clone(), EvidenceQuality::Medium)
         .await
         .unwrap_or_else(|error| panic!("replacement activation failed: {error}"));
     let new_device_id = new_authority.device_id();
@@ -310,7 +331,7 @@ async fn disabled_authority_is_retained_and_revoke_is_terminal() {
         current_authority(&fixture, machine)
             .await
             .control_public_key(),
-        new_key
+        &new_key
     );
     let devices = fixture.device_rows().await;
     assert_eq!(devices.len(), 2);
@@ -340,13 +361,14 @@ async fn old_authority_remains_visible_until_replacement_commit() {
     let machine = machine(FIRST_MACHINE);
     let old_key = key(0x51);
     let new_key = key(0x52);
-    activate(&fixture, machine, old_key, EvidenceQuality::Strong)
+    activate(&fixture, machine, old_key.clone(), EvidenceQuality::Strong)
         .await
         .unwrap_or_else(|error| panic!("first activation failed: {error}"));
 
     let (retired_sender, retired_receiver) = tokio::sync::oneshot::channel();
     let (continue_sender, continue_receiver) = mpsc::channel();
     let writer_database = fixture.database.clone();
+    let replacement = new_key.clone();
     let writer = tokio::spawn(async move {
         writer_database
             .write(move |transaction| -> Result<(), PersistenceError> {
@@ -364,7 +386,7 @@ async fn old_authority_remains_visible_until_replacement_commit() {
                 continue_receiver
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap_or_else(|error| panic!("{}", snafu::Report::from_error(error)));
-                if db::insert_current(transaction, &new_key, &device.device_id(), now)? != 1 {
+                if db::insert_current(transaction, &replacement, &device.device_id(), now)? != 1 {
                     return Err(PersistenceError::invalid("persisted value"));
                 }
                 Ok(())
@@ -390,13 +412,13 @@ async fn old_authority_remains_visible_until_replacement_commit() {
             .unwrap_or_else(|error| panic!("pre-commit authority read failed: {error}"))
             .unwrap_or_else(|| panic!("old authority disappeared before commit"))
             .control_public_key(),
-        old_key
+        &old_key
     );
     assert_eq!(
         current_authority(&fixture, machine)
             .await
             .control_public_key(),
-        new_key
+        &new_key
     );
 }
 
@@ -486,9 +508,14 @@ async fn exact_replay_skips_review_but_a_new_candidate_waits() {
     let fixture = Fixture::new().await;
     let machine = machine(FIRST_MACHINE);
     let current_key = key(0x71);
-    let current = activate(&fixture, machine, current_key, EvidenceQuality::Strong)
-        .await
-        .unwrap_or_else(|error| panic!("authority fixture activation failed: {error}"));
+    let current = activate(
+        &fixture,
+        machine,
+        current_key.clone(),
+        EvidenceQuality::Strong,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("authority fixture activation failed: {error}"));
 
     let replay = fixture
         .component
@@ -526,7 +553,7 @@ async fn approval_claims_the_review_once() {
     let pending = fixture
         .component
         .start_enrollment(
-            evidence(machine, candidate),
+            evidence(machine, candidate.clone()),
             std::net::IpAddr::from([127, 0, 0, 1]),
             JournalContext::default(),
         )
@@ -554,11 +581,11 @@ async fn approval_claims_the_review_once() {
         .await
         .unwrap_or_else(|error| panic!("fenced approval failed: {error:?}"));
     let activated = approval.authority();
-    assert_eq!(activated.control_public_key(), candidate);
+    assert_eq!(activated.control_public_key(), &candidate);
     approval.complete();
     assert!(matches!(activation
             .await
-            .unwrap_or_else(|error| panic!("activation notification failed: {error}")), Ok(actual) if actual == super::EnrollmentReviewDecision::Activated(activated)));
+            .unwrap_or_else(|error| panic!("activation notification failed: {error}")), Ok(actual) if actual == super::EnrollmentReviewDecision::Activated(activated.clone())));
     assert_eq!(fixture.component.pending_enrollment_reviews().await, []);
     assert!(matches!(
         fixture
@@ -587,12 +614,12 @@ async fn approval_claims_the_review_once() {
 async fn pre_activation_disconnect_restarts_review_and_post_commit_disconnect_replays() {
     let mut fixture = Fixture::new().await;
     let machine = machine(FIRST_MACHINE);
-    let candidate = key(0x74);
+    let candidate = evidence(machine, key(0x74));
     let peer_ip = std::net::IpAddr::from([127, 0, 0, 1]);
     let context = JournalContext::default();
     let first = fixture
         .component
-        .start_enrollment(evidence(machine, candidate), peer_ip, context.clone())
+        .start_enrollment(candidate.clone(), peer_ip, context.clone())
         .await
         .unwrap_or_else(|error| panic!("first review creation failed: {error:?}"));
     let EnrollmentStartOutcome::Pending(first, first_activation) = first else {
@@ -626,7 +653,7 @@ async fn pre_activation_disconnect_restarts_review_and_post_commit_disconnect_re
 
     let second = fixture
         .component
-        .start_enrollment(evidence(machine, candidate), peer_ip, context.clone())
+        .start_enrollment(candidate.clone(), peer_ip, context.clone())
         .await
         .unwrap_or_else(|error| panic!("second review creation failed: {error:?}"));
     let EnrollmentStartOutcome::Pending(second, second_activation) = second else {
@@ -645,11 +672,11 @@ async fn pre_activation_disconnect_restarts_review_and_post_commit_disconnect_re
     approval.complete();
     assert!(matches!(second_activation
             .await
-            .unwrap_or_else(|error| panic!("activation notification failed: {error}")), Ok(actual) if actual == super::EnrollmentReviewDecision::Activated(activated)));
+            .unwrap_or_else(|error| panic!("activation notification failed: {error}")), Ok(actual) if actual == super::EnrollmentReviewDecision::Activated(activated.clone())));
 
     let replay = fixture
         .component
-        .start_enrollment(evidence(machine, candidate), peer_ip, context.clone())
+        .start_enrollment(candidate, peer_ip, context.clone())
         .await;
     assert!(matches!(
         replay,
@@ -769,7 +796,7 @@ fn machine(value: &str) -> MachineHardwareId {
 }
 
 fn key(seed: u8) -> ControlPublicKey {
-    ControlPublicKey::parse(&[seed; 32])
+    ControlPublicKey::parse(&[seed; natsume_workstation_protocol::CONTROL_PUBLIC_KEY_BYTES])
         .unwrap_or_else(|| panic!("the fixture control key is valid"))
 }
 

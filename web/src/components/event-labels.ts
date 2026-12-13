@@ -205,6 +205,8 @@ const targetResultLabels = {
 } as const satisfies Record<TargetResult, string>;
 
 const auditRouteLabels = {
+  workstation_waiting: "Waiting screen",
+  workstation_layout: "Workstation layout",
   session: "Session",
   device: "Device",
   device_binding: "Device binding",

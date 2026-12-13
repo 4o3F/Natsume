@@ -9,7 +9,7 @@ use zbus::{Connection, OwnedObjectPath};
 
 use super::{
     account::{account, account_name, read_boot_id, rejected, unavailable},
-    compositor::desktop_ready,
+    compositor::ready_desktop_foreground,
     logind::{
         LOGIN1_SERVICE, LOGIN1_SESSION_INTERFACE, MANAGED_SEAT, contest_user_absent,
         exact_termination_path, fresh_proxy, listed_sessions, local_graphical_sessions,
@@ -55,7 +55,11 @@ pub(crate) async fn waiting_replacement_ready(
     // This additionally rejects other waiting UID sessions, including TTY/SSH
     // which the graphical observation intentionally does not enumerate.
     require_captured_role(connection, root, SessionRole::Waiting, Some(replacement)).await?;
-    Ok(desktop_ready(connection, root, SessionRole::Waiting, replacement).await)
+    Ok(
+        ready_desktop_foreground(connection, root, SessionRole::Waiting, replacement)
+            .await
+            .is_some(),
+    )
 }
 
 /// A timed-out GDM worker can leave an empty failed scope keeping the captured

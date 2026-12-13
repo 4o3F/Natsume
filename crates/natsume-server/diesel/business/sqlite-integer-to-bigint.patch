@@ -123,3 +123,24 @@
 @@ -351 +351 @@ diesel::table! {
 -        organization_id -> Integer,
 +        organization_id -> BigInt,
+@@ -362 +362 @@ diesel::table! {
+-        submitted_at_unix_ms -> Integer,
++        submitted_at_unix_ms -> BigInt,
+@@ -364 +364 @@ diesel::table! {
+-        expires_at_unix_ms -> Nullable<Integer>,
++        expires_at_unix_ms -> Nullable<BigInt>,
+@@ -373 +373 @@ diesel::table! {
+-        saved_at_unix_ms -> Integer,
++        saved_at_unix_ms -> BigInt,
+@@ -382 +382 @@ diesel::table! {
+-        revision -> Integer,
++        revision -> BigInt,
+@@ -399 +399 @@ diesel::table! {
+-        replaced_at_unix_ms -> Nullable<Integer>,
++        replaced_at_unix_ms -> Nullable<BigInt>,
+@@ -406 +406 @@ diesel::table! {
+-        baseline_reset_epoch -> Integer,
++        baseline_reset_epoch -> BigInt,
+@@ -413 +413 @@ diesel::table! {
+-        revision -> Integer,
++        revision -> BigInt,

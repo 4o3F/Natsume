@@ -109,7 +109,7 @@ async fn committed_fence_reason_wins_over_connection_eviction_shutdown_and_repla
         ] {
             let mut recorded = RecordedFixture::new().await;
             let fixture = &recorded.fixture;
-            let device = fixture.activate(&SigningKey::from_bytes(&[0x51; 32])).await;
+            let device = fixture.activate(&fixture_key(0x51)).await;
             let (outbound, mut outgoing) = mpsc::channel(1);
             let (session, handle) =
                 replace_current_lease(fixture.runtime.device_control(), device, outbound).await;
@@ -154,7 +154,7 @@ async fn committed_fence_reason_wins_over_connection_eviction_shutdown_and_repla
 async fn first_actor_terminal_transition_wins_and_late_notifications_are_ignored() {
     let mut recorded = RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device = fixture.activate(&SigningKey::from_bytes(&[0x52; 32])).await;
+    let device = fixture.activate(&fixture_key(0x52)).await;
     let control = fixture.runtime.device_control();
     let (outbound, _outgoing) = mpsc::channel(1);
     let (session, handle) =
@@ -194,7 +194,7 @@ async fn first_actor_terminal_transition_wins_and_late_notifications_are_ignored
 async fn actual_baseline_is_emitted_once_then_only_closed_state_changes_are_recorded() {
     let mut recorded = RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device = fixture.activate(&SigningKey::from_bytes(&[0x53; 32])).await;
+    let device = fixture.activate(&fixture_key(0x53)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
     let (session, handle) =
         replace_current_lease(fixture.runtime.device_control(), device, outbound).await;
@@ -281,7 +281,7 @@ async fn actual_baseline_is_emitted_once_then_only_closed_state_changes_are_reco
 async fn lifecycle_changes_and_review_terminal_claims_emit_only_for_winners() {
     let mut recorded = RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device = fixture.activate(&SigningKey::from_bytes(&[0x54; 32])).await;
+    let device = fixture.activate(&fixture_key(0x54)).await;
     let control = fixture.runtime.device_control();
     let accepted = admission(control);
     assert_eq!(
@@ -373,7 +373,7 @@ async fn lifecycle_changes_and_review_terminal_claims_emit_only_for_winners() {
 async fn panicking_actor_reports_its_real_current_session_without_panic_contents() {
     let mut recorded = RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device = fixture.activate(&SigningKey::from_bytes(&[0x58; 32])).await;
+    let device = fixture.activate(&fixture_key(0x58)).await;
     let (trigger, triggered) = tokio::sync::oneshot::channel();
     let (_handle, supervisor) = super::super::actor::spawn_panicking_actor(
         &fixture.runtime.device_control().registry,
@@ -411,12 +411,8 @@ async fn approval_commit_does_not_record_the_connection_activation_exchange() {
     let control = recorded.fixture.runtime.device_control();
     let evidence = ValidatedEnrollmentEvidence::new(
         MachineHardwareId::parse(MACHINE_HARDWARE_ID).unwrap_or_else(|| panic!("machine ID")),
-        ControlPublicKey::parse(
-            &SigningKey::from_bytes(&[0x71; 32])
-                .verifying_key()
-                .to_bytes(),
-        )
-        .unwrap_or_else(|| panic!("control key")),
+        ControlPublicKey::parse(fixture_key(0x71).public_key())
+            .unwrap_or_else(|| panic!("control key")),
         EvidenceQuality::Strong,
         "2.0.0".to_owned(),
         "2.0.0".to_owned(),
@@ -556,7 +552,7 @@ async fn narrow_live_lease_view_tracks_attach_clear_and_registry_shutdown() {
 async fn pending_session_ready_is_tracked_and_rejected_before_shutdown_disconnects() {
     let mut recorded = RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x61; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x61)).await;
     let control = fixture.runtime.device_control();
     let (session_id, handle) = replace_current_lease(
         fixture.runtime.device_control(),
@@ -628,7 +624,7 @@ async fn queued_client_close_wins_over_a_permanent_reconcile_failure()
 -> Result<(), crate::test_error::TestError> {
     let mut recorded = RecordedFixture::new().await;
     let fixture = &recorded.fixture;
-    let device_id = fixture.activate(&SigningKey::from_bytes(&[0x62; 32])).await;
+    let device_id = fixture.activate(&fixture_key(0x62)).await;
     let (outbound, _outgoing) = mpsc::channel(1);
     let (session_id, handle) =
         replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;

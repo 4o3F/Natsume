@@ -6,12 +6,14 @@ use super::super::middleware;
 
 pub(crate) mod account;
 pub(crate) mod binding;
+pub(crate) mod layout;
 pub(crate) mod organization;
 pub(crate) mod seat;
 
 pub(crate) fn operator_routes() -> Routes<Arc<ContestComponent>> {
     [
         seat::operator_routes(),
+        layout::operator_routes(),
         account::operator_routes(),
         binding::operator_routes(),
         organization::operator_routes(),

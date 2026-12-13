@@ -467,7 +467,7 @@ pub(crate) mod tests {
         b"GET /api/v2/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 
     #[tokio::test]
-    async fn accepted_connection_has_nodelay() -> Result<(), TestFailure> {
+    async fn accepted_connection_uses_hybrid_key_exchange_and_nodelay() -> Result<(), TestFailure> {
         let identity = TestIdentity::new(LOCALHOST)
             .map_err(|source| TestFailure::from(crate::test_error::TestError::from(source)))?;
         let mut listener = bind_identity(&identity).await?;
@@ -486,7 +486,15 @@ pub(crate) mod tests {
         })
         .await
         .map_err(|source| TestFailure::from(crate::test_error::TestError::from(source)))?;
-        let _client = client?;
+        let client = client?;
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
         let enabled = accepted
             .0
             .get_ref()

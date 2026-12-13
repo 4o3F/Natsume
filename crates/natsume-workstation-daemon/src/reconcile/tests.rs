@@ -37,6 +37,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct HelperState {
+    pub(crate) session_queries: usize,
     pub(crate) session_state: Option<GraphicalSessionState>,
     pub(crate) foreground: Option<SessionForeground>,
     pub(crate) waiting_observation: Option<GraphicalSessionObservation>,
@@ -129,10 +130,11 @@ impl FaultyHelper {
 
     #[zbus(name = "QueryManagedSessions")]
     fn query_managed_sessions(&self) -> ManagedSessionsObservation {
-        let state = self
+        let mut state = self
             .0
             .lock()
             .unwrap_or_else(|e| panic!("fixture lock: {e}"));
+        state.session_queries += 1;
         let lifecycle = state
             .session_state
             .unwrap_or(GraphicalSessionState::Running);
@@ -869,6 +871,7 @@ pub(super) async fn ready_fixture()
 pub(crate) fn snapshot() -> ServerStateSnapshot {
     let credential_id = Uuid::now_v7().hyphenated().to_string();
     ServerStateSnapshot {
+        waiting: None,
         intent: Some(ServerIntentState {
             gateway_credential: Some(GatewayCredentialIntent {
                 credential_id: credential_id.clone(),
@@ -1994,16 +1997,47 @@ async fn binding_keeps_waiting_until_the_operator_selects_contest()
     })
     .await?;
     let cancellation = CancellationToken::new();
-    for (foreground, bound, expected) in [
-        (ForegroundTarget::Waiting, false, SessionForeground::Waiting),
-        (ForegroundTarget::Waiting, true, SessionForeground::Waiting),
-        (ForegroundTarget::Contest, true, SessionForeground::Contest),
+    for (foreground, bound, expected, activations) in [
+        (
+            ForegroundTarget::Waiting,
+            false,
+            SessionForeground::Waiting,
+            0,
+        ),
+        (
+            ForegroundTarget::Waiting,
+            true,
+            SessionForeground::Waiting,
+            0,
+        ),
+        (
+            ForegroundTarget::Contest,
+            true,
+            SessionForeground::Contest,
+            1,
+        ),
+        (
+            ForegroundTarget::Contest,
+            true,
+            SessionForeground::Contest,
+            1,
+        ),
+        (
+            ForegroundTarget::Waiting,
+            true,
+            SessionForeground::Waiting,
+            2,
+        ),
     ] {
         let target = session::validate_target(SessionControlTarget {
             foreground_target: foreground.into(),
             terminate_epoch: None,
         })
         .ok_or("invalid target")?;
+        let (before, previous) = {
+            let state = fixture.helper.lock().map_err(|_| "fixture lock")?;
+            (state.session_queries, state.foreground)
+        };
         let outcome = fixture
             .snapshots
             .session
@@ -2012,9 +2046,15 @@ async fn binding_keeps_waiting_until_the_operator_selects_contest()
         assert!(!outcome.retry);
         let state = fixture.helper.lock().map_err(|_| "fixture lock")?;
         assert_eq!(state.foreground, Some(expected));
+        assert_eq!(state.activation_calls.len(), activations);
+        // Three daemon observations plus the fixture's boot and optional activation checks.
         assert_eq!(
-            state.activation_calls.len(),
-            usize::from(expected == SessionForeground::Contest)
+            state.session_queries - before,
+            4 + usize::from(previous != Some(expected))
+        );
+        assert_eq!(
+            state.preparation_calls,
+            [] as [natsume_workstation_ipc::SessionRole; 0]
         );
         assert_eq!(state.termination_calls, []);
         assert_eq!(state.home_calls, [] as [u64; 0]);
@@ -2250,7 +2290,7 @@ async fn old_local_agent_contract_is_rejected_before_registration()
     .await?;
     let proxy = Device1Proxy::new(&fixture.service).await?;
     let error = proxy
-        .register_session_agent(2, &waiting_session())
+        .register_session_agent(3, &waiting_session())
         .await
         .err()
         .ok_or("old version was accepted")?;
@@ -2294,9 +2334,8 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
     );
     let context = &target.binding_target.bound.as_ref().ok_or("bound")?.context;
     for name in ["第一队名", "更新队名"] {
-        fixture
-            .snapshots
-            .accept_presentation(Some(natsume_workstation_ipc::WaitingTeam {
+        fixture.snapshots.accept_presentation(
+            Some(natsume_workstation_ipc::WaitingTeam {
                 binding_id: context.binding_id.clone(),
                 account_id: context.account_id.clone(),
                 seat_code: context.seat_code.clone(),
@@ -2305,7 +2344,9 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
                 team_name_en: String::new(),
                 school_name_zh: "大学".into(),
                 school_name_en: String::new(),
-            }))?;
+            }),
+            None,
+        )?;
         fixture.snapshots.observe(Some(&target)).await?;
         let display =
             binding::tests::fixture_snapshot(&fixture.snapshots.binding_input, waiting_session())?;

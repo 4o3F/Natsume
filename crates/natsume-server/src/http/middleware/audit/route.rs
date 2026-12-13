@@ -10,8 +10,14 @@ pub(in crate::http) fn classify(path: &str) -> Option<AuditRoute> {
     let path = path.strip_prefix("/api/v2").unwrap_or(path);
     Some(match path {
         "/session" => AuditRoute::Session,
-        "/devices/{device_id}" => AuditRoute::Device,
-        "/devices/{device_id}/binding" => AuditRoute::DeviceBinding,
+        "/workstation-waiting" => AuditRoute::WorkstationWaiting,
+        "/workstation-layout" => AuditRoute::WorkstationLayout,
+        "/devices/{device_id}"
+        | "/devices/{device_id}/spare"
+        | "/devices/{device_id}/environment-baseline" => AuditRoute::Device,
+        "/devices/{device_id}/binding" | "/devices/{device_id}/replacement" => {
+            AuditRoute::DeviceBinding
+        }
         "/enrollment-reviews/{review_id}/actions/approve" => AuditRoute::ReviewApprove,
         "/enrollment-reviews/{review_id}/actions/deny" => AuditRoute::ReviewDeny,
         "/imports" => AuditRoute::Imports,
@@ -119,6 +125,8 @@ pub(super) fn path_target(route: AuditRoute, params: &RawPathParams) -> Option<A
         | AuditRoute::PhotoImage
         | AuditRoute::PhotoExports
         | AuditRoute::Provisioning
+        | AuditRoute::WorkstationLayout
+        | AuditRoute::WorkstationWaiting
         | AuditRoute::TargetSubmission => None,
     }
 }

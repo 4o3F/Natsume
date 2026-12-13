@@ -49,7 +49,7 @@ async fn upgrade(
         );
         return (
             StatusCode::BAD_REQUEST,
-            "incompatible_device_control_protocol: expected natsume.control.v3",
+            format!("incompatible_device_control_protocol: expected {CONTROL_SUBPROTOCOL}"),
         )
             .into_response();
     }

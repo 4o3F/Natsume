@@ -890,3 +890,206 @@ async fn failed_unbind_commit_emits_nothing_and_keeps_the_binding() {
             .is_ok()
     );
 }
+
+impl Fixture {
+    async fn original(&self, seat: &'static str, spare: DeviceId) -> super::Replacement {
+        let original = self.insert_device("enabled").await;
+        self.insert_mapped_seat(seat, seat, b"secret").await;
+        self.ingest(original, self.negotiation_id(original).await, 1, seat)
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let previous = self.bound(original).await.context().binding_id().value();
+        super::Replacement {
+            original,
+            previous,
+            spare,
+        }
+    }
+
+    async fn prepare_spare(&self, id: DeviceId) -> super::SpareProof {
+        use crate::component::{home::HomeComponent, session::SessionControlComponent};
+        self.component
+            .set_spare(id, true)
+            .await
+            .unwrap_or_else(|e| panic!("reserve: {e}"));
+        let reset = self
+            .database
+            .write(move |tx| HomeComponent::reset_in_transaction(tx, &id))
+            .await
+            .unwrap_or_else(|e| panic!("reset: {e:?}"));
+        SessionControlComponent::new(self.database.clone())
+            .materialize(id)
+            .await
+            .unwrap_or_else(|e| panic!("session: {e}"));
+        super::SpareProof {
+            reset,
+            terminate: None,
+            negotiation: self.negotiation_id(id).await.value(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn spare_reservation_rejects_bound_or_disabled_and_fences_local_submissions() {
+    let f = Fixture::new().await;
+    let id = f.insert_device("enabled").await;
+    let req = f.original("A-01", id).await;
+    for invalid in [req.original, f.insert_device("disabled").await] {
+        assert!(matches!(
+            f.component.set_spare(invalid, true).await,
+            Err(BindingError::DeviceNotEligible)
+        ));
+    }
+    let proof = f.prepare_spare(id).await;
+    assert!(f.component.set_spare(id, true).await.is_ok());
+    assert_eq!(f.component.spares().await.ok(), Some(vec![(id, 0, false)]));
+    let negotiation = BindingNegotiationId::from_uuid(proof.negotiation);
+    f.insert_mapped_seat("A-02", "other", b"secret").await;
+    assert!(f.ingest(id, negotiation, 1, "A-02").await.is_ok());
+    assert_eq!(f.binding_count(id).await, 0);
+    assert!(f.component.set_spare(id, false).await.is_ok());
+    assert!(f.ingest(id, negotiation, 1, "A-02").await.is_ok());
+    assert_eq!(f.binding_count(id).await, 0);
+    assert!(f.component.set_spare(id, true).await.is_ok());
+    assert_eq!(f.component.spares().await.ok(), Some(vec![(id, 1, false)]));
+    assert!(matches!(
+        f.component
+            .replace_for_test(
+                req,
+                Some(super::SpareProof {
+                    negotiation: f.negotiation_id(id).await.value(),
+                    ..proof
+                })
+            )
+            .await,
+        Err(BindingError::DeviceNotEligible)
+    ));
+}
+
+#[tokio::test]
+async fn spare_race_preserves_loser_and_replays_original_receipt() {
+    let f = Fixture::new().await;
+    let id = f.insert_device("enabled").await;
+    let proof = f.prepare_spare(id).await;
+    let a = f.original("A-01", id).await;
+    let b = f.original("B-01", id).await;
+    let (left, right) = tokio::join!(
+        f.component.replace_for_test(a, Some(proof)),
+        f.component.replace_for_test(b, Some(proof))
+    );
+    let (winner, loser, binding) = match (left, right) {
+        (Ok((binding, true)), Err(BindingError::DeviceNotEligible)) => (a, b, binding),
+        (Err(BindingError::DeviceNotEligible), Ok((binding, true))) => (b, a, binding),
+        other => panic!("unexpected race result: {other:?}"),
+    };
+    assert_eq!(f.binding_count(winner.original).await, 0);
+    assert_eq!(f.negotiation_count(winner.original).await, 1);
+    assert!(matches!(
+        f.component.materialize(winner.original).await,
+        Err(BindingError::DeviceNotEligible)
+    ));
+    assert_eq!(
+        f.bound(loser.original).await.context().binding_id().value(),
+        loser.previous
+    );
+    assert_eq!(f.bound(id).await.context().binding_id().as_text(), binding);
+    assert_eq!(
+        f.bound(id).await.context().seat_code(),
+        if winner.original == a.original {
+            "A-01"
+        } else {
+            "B-01"
+        }
+    );
+    assert_eq!(f.component.spares().await.ok(), Some(vec![]));
+    assert_eq!(
+        f.component.replace_for_test(winner, None).await.ok(),
+        Some((binding, false))
+    );
+    assert!(matches!(
+        f.component
+            .replace_for_test(
+                super::Replacement {
+                    spare: loser.original,
+                    ..winner
+                },
+                None
+            )
+            .await,
+        Err(BindingError::ConflictingSubmission)
+    ));
+}
+
+#[tokio::test]
+async fn spare_transfer_rejects_stale_facts_and_rolls_back_receipt_failure() {
+    let f = Fixture::new().await;
+    let id = f.insert_device("enabled").await;
+    let proof = f.prepare_spare(id).await;
+    let req = f.original("A-01", id).await;
+    for invalid in [
+        None,
+        Some(super::SpareProof { reset: 2, ..proof }),
+        Some(super::SpareProof {
+            terminate: Some(1),
+            ..proof
+        }),
+        Some(super::SpareProof {
+            negotiation: Uuid::now_v7(),
+            ..proof
+        }),
+    ] {
+        assert!(matches!(
+            f.component.replace_for_test(req, invalid).await,
+            Err(BindingError::DeviceNotEligible)
+        ));
+    }
+    f.database.write(|tx|tx.connection().batch_execute("CREATE TRIGGER fail_receipt BEFORE INSERT ON workstation_replacements BEGIN SELECT RAISE(ABORT, 'receipt fault'); END;").map_err(PersistenceError::from)).await.unwrap_or_else(|e|panic!("fault injection: {e:?}"));
+    assert!(
+        f.component
+            .replace_for_test(req, Some(proof))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.bound(req.original).await.context().binding_id().value(),
+        req.previous
+    );
+    assert_eq!(f.negotiation_id(id).await.value(), proof.negotiation);
+    assert_eq!(f.component.spares().await.ok(), Some(vec![(id, 0, false)]));
+}
+
+impl BindingComponent {
+    async fn replace_for_test(
+        &self,
+        request: super::Replacement,
+        proof: Option<super::SpareProof>,
+    ) -> Result<(String, bool), BindingError> {
+        self.replace(request, proof, JournalContext::default())
+            .await
+    }
+}
+
+#[tokio::test]
+async fn spare_shutdown_blocks_checkout_until_deadline() {
+    use crate::component::power::PowerControlComponent;
+    let f = Fixture::new().await;
+    let id = f.insert_device("enabled").await;
+    let proof = f.prepare_spare(id).await;
+    let req = f.original("A-01", id).await;
+    for deadline in [i64::MAX, 1] {
+        f.database
+            .write(move |tx| {
+                PowerControlComponent::request_shutdown_in_transaction(tx, &id, deadline)
+            })
+            .await
+            .unwrap_or_else(|e| panic!("shutdown: {e:?}"));
+        assert_eq!(
+            f.component.spares().await.ok(),
+            Some(vec![(id, 0, deadline == i64::MAX)])
+        );
+        assert_eq!(
+            f.component.replace_for_test(req, Some(proof)).await.is_ok(),
+            deadline == 1
+        );
+    }
+}

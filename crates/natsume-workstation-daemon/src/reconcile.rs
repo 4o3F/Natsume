@@ -219,8 +219,9 @@ impl SnapshotReconciler {
     pub(crate) fn accept_presentation(
         &self,
         team: Option<natsume_workstation_ipc::WaitingTeam>,
+        announcement: Option<natsume_workstation_ipc::WaitingAnnouncement>,
     ) -> Result<(), SnapshotError> {
-        self.presentation.accept(team)
+        self.presentation.accept_display(team, announcement)
     }
 
     pub(crate) fn presentation_offline(&self) {
@@ -350,6 +351,7 @@ impl SnapshotReconciler {
             retry,
             progress,
             actual: ClientStateSnapshot {
+                environment: None,
                 input: Some(input),
                 actual: Some(ActualState {
                     gateway: Some(gateway_actual),
@@ -385,6 +387,7 @@ impl SnapshotReconciler {
         let caddy = self.caddy.observe().await;
 
         Ok(ClientStateSnapshot {
+            environment: None,
             input: Some(input),
             actual: Some(ActualState {
                 gateway: Some(self.gateway.observe(&caddy)),

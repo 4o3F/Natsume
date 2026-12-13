@@ -19,6 +19,7 @@ use crate::{
 
 use super::{ControlIdentity, ControlLoopError, enrollment::HandshakeOutcome};
 
+mod environment;
 mod framing;
 mod plan;
 #[cfg(test)]
@@ -100,14 +101,14 @@ pub(crate) async fn run(
             diagnostics.sample_network(settings.endpoint.ip);
             let started = Instant::now();
             let connected = settings.connect().await;
-            diagnostics.update(|report| {
-                report.connection.attempt_duration_ms = Some(duration_millis(started.elapsed()));
-            });
+            let duration_ms = duration_millis(started.elapsed());
             let mut socket = match connected {
                 Ok(socket) => socket,
                 Err(failure) => {
-                    diagnostics
-                        .update(|report| report.connection.http_status = failure.http_status);
+                    diagnostics.update(|report| {
+                        report.connection.attempt_duration_ms = Some(duration_ms);
+                        report.connection.http_status = failure.http_status;
+                    });
                     diagnostics.failure(failure.code, DiagnosticStatus::Retrying);
                     tracing::warn!(
                         expected_subprotocol = CONTROL_SUBPROTOCOL,
@@ -116,16 +117,13 @@ pub(crate) async fn run(
                     return Ok(None);
                 }
             };
-            diagnostics.clear_failure();
-            diagnostics.complete(DiagnosticStage::Connecting);
-            diagnostics.update(|report| {
-                report.connection.local_ip = socket
-                    .get_ref()
-                    .get_ref()
-                    .local_addr()
-                    .ok()
-                    .map(|address| address.ip().to_canonical().to_string());
-            });
+            let local_ip = socket
+                .get_ref()
+                .get_ref()
+                .local_addr()
+                .ok()
+                .map(|address| address.ip().to_canonical());
+            diagnostics.connected(duration_ms, local_ip);
             match super::enrollment::handshake(
                 &mut socket,
                 &mut identity,
@@ -204,6 +202,7 @@ async fn run_active(
     let stable_at = Instant::now() + STABLE_ACTIVE_DURATION;
     let mut stable = false;
     let mut last_sent = None::<ClientStateSnapshot>;
+    let environment = environment::sample().await;
     let (mut current, mut queued) = (None::<CurrentPlan>, None::<PendingPlan>);
     let mut observation = Some(match initial_local_task {
         Some(task) => ObservationTask {
@@ -252,7 +251,7 @@ async fn run_active(
                     snapshot_error = Some(error);
                     break;
                 }
-                current = Some(start_plan(Arc::clone(&snapshots), PendingPlan { fence, target: target.clone() }, next_plan, &mut retry_wakes));
+                current = Some(start_plan(Arc::clone(&snapshots), PendingPlan { fence, target: target.clone(), queued_at: Instant::now() }, next_plan, &mut retry_wakes));
             }
             Ok(()) = retry_wakes.changed(), if idle && retry.deadline.is_some() => {
                 retry.wake(Instant::now());
@@ -313,7 +312,9 @@ async fn run_active(
                     observation = Some(start_observation(Arc::clone(&snapshots), retry.target.clone()));
                     continue;
                 }
-                let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, outcome.actual, SnapshotSource::Plan(&finished.context)).await else {
+                let mut snapshot=outcome.actual;
+                snapshot.environment=Some(environment.clone());
+                let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, snapshot, SnapshotSource::Plan(&finished.context)).await else {
                     break;
                 };
                 awaiting_target |= sent;
@@ -324,7 +325,7 @@ async fn run_active(
                     current = Some(start_plan(Arc::clone(&snapshots), next, next_plan, &mut retry_wakes));
                     continue;
                 }
-                let snapshot = match result {
+                let mut snapshot = match result {
                     Ok(Ok(snapshot)) => snapshot,
                     Ok(Err(error)) => {
                         snapshot_error = Some(error);
@@ -340,6 +341,7 @@ async fn run_active(
                     observation = Some(start_observation(Arc::clone(&snapshots), retry.target.clone()));
                     continue;
                 }
+                snapshot.environment=Some(environment.clone());
                 let Ok(sent) = send_changed_snapshot(&mut socket, session_id, &mut last_sent, snapshot, SnapshotSource::Observation(metadata.as_ref())).await else {
                     break;
                 };

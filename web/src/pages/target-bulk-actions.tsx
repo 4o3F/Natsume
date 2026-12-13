@@ -24,6 +24,8 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
+import { TargetImpactPreview } from "./target-impact-preview";
+import { spareScopeNote } from "./target-review";
 import { targetOperations, type TargetOperation } from "./target-operations";
 
 type Device = DeviceResponse;
@@ -31,10 +33,13 @@ type Device = DeviceResponse;
 export function BulkTargetActions({
   devices,
   disabled,
+  spareIds,
   onSubmit,
 }: {
   devices: Device[];
   disabled: boolean;
+  /** Designated spare IDs, or null while the spare list is unavailable. */
+  spareIds: ReadonlySet<string> | null;
   onSubmit: (operation: TargetOperation) => void;
 }) {
   const [confirmation, setConfirmation] = useState<TargetOperation | null>(
@@ -126,28 +131,30 @@ export function BulkTargetActions({
           if (!open) setConfirmation(null);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>
               {confirmation &&
                 `${targetOperations[confirmation]} on all enabled devices?`}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              Estimated scope: {enabled.length} devices, including{" "}
-              {
-                enabled.filter(
-                  (device) => device.convergence.connection_state === "offline",
-                ).length
-              }{" "}
-              offline devices. Disabled and revoked devices are excluded. All
-              devices enabled when the Server processes this submission will be
-              included. The result will show the actual device list.
+              Disabled and revoked devices are excluded. All devices enabled
+              when the Server processes this submission will be included. The
+              result will show the actual device list.
               {confirmation === "reset" &&
-                " This deletes the contest user's Home data and restores the default Home. Contest sessions will restart."}
+                " This deletes the contest user's Home data and restores the default Home. Contest sessions will restart and unsaved work is lost."}
               {confirmation === "terminate" &&
-                " Contest sessions will end and restart. Home files are preserved."}
+                " Contest sessions will end and restart. Unsaved work in open applications may be lost. Home files are preserved."}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {confirmation && (
+            <TargetImpactPreview
+              operation={confirmation}
+              scope="All enabled devices"
+              devices={enabled}
+              spareNote={spareScopeNote(enabled, spareIds)}
+            />
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
@@ -219,33 +226,24 @@ function PowerOffAction({
           if (!open) setConfirmation("");
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>Power off online devices?</AlertDialogTitle>
             <AlertDialogDescription>
-              Sessions will end and unsaved work may be lost. Only online
-              enabled devices are included.
+              Sessions will end and unsaved work may be lost. The online device
+              list is checked again at submission. Check device status after
+              submitting to confirm shutdown.
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <div className="space-y-3 rounded-lg border bg-muted/40 p-4 text-sm">
-            <dl className="space-y-2">
-              <div className="flex items-center justify-between gap-4">
-                <dt className="text-muted-foreground">Estimated scope</dt>
-                <dd className="font-medium">
-                  {online.length} online {deviceLabel}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-4">
-                <dt className="text-muted-foreground">Request expires in</dt>
-                <dd className="font-medium">60 seconds</dd>
-              </div>
-            </dl>
-            <p className="border-t pt-3 text-muted-foreground">
-              The online device list is checked again at submission. Offline
-              devices will not shut down later. Check device status after
-              submitting to confirm shutdown.
-            </p>
-          </div>
+          <TargetImpactPreview
+            operation="poweroff"
+            scope="Online enabled devices"
+            devices={devices}
+          />
+          <dl className="flex items-center justify-between gap-4 border p-3 text-sm">
+            <dt className="text-muted-foreground">Request expires in</dt>
+            <dd className="font-medium">60 seconds</dd>
+          </dl>
           <div className="space-y-2">
             <Label htmlFor={confirmationId}>Power-off confirmation</Label>
             <p

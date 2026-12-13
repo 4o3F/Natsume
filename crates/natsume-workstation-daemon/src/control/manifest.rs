@@ -11,7 +11,7 @@ use crate::{
 use super::ControlIdentityError;
 
 const CONTROL_MANIFEST_MODE: u32 = 0o600;
-const CONTROL_MANIFEST_FORMAT_VERSION: u32 = 1;
+const CONTROL_MANIFEST_FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +27,7 @@ impl ControlManifest {
     pub(super) fn validate(
         &self,
         machine_hardware_id: Uuid,
-        control_public_key: [u8; 32],
+        control_public_key: &[u8],
     ) -> Result<(), ControlIdentityError> {
         let stored_machine_hardware_id = canonical_uuid(&self.machine_hardware_id)
             .filter(|stored| {
@@ -92,7 +92,7 @@ pub(super) fn load(path: &Path) -> Result<Option<ControlManifest>, ControlIdenti
 pub(super) fn create_or_validate(
     path: &Path,
     machine_hardware_id: Uuid,
-    control_public_key: [u8; 32],
+    control_public_key: &[u8],
 ) -> Result<ControlManifest, ControlIdentityError> {
     let manifest = ControlManifest {
         format_version: CONTROL_MANIFEST_FORMAT_VERSION,

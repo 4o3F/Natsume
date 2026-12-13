@@ -73,8 +73,8 @@ impl ValidatedEnrollmentEvidence {
         self.machine_hardware_id
     }
 
-    pub(crate) const fn candidate_public_key(&self) -> ControlPublicKey {
-        self.candidate_public_key
+    pub(crate) const fn candidate_public_key(&self) -> &ControlPublicKey {
+        &self.candidate_public_key
     }
 
     pub(crate) const fn evidence_quality(&self) -> EvidenceQuality {
@@ -124,7 +124,7 @@ pub(crate) enum EnrollmentStartOutcome {
 }
 
 /// Terminal decision delivered to the connection that owns a pending review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EnrollmentReviewDecision {
     Activated(ControlAuthority),
     Denied,
@@ -141,8 +141,8 @@ pub(crate) struct EnrollmentApproval {
 }
 
 impl EnrollmentApproval {
-    pub(crate) const fn authority(&self) -> ControlAuthority {
-        self.authority
+    pub(crate) fn authority(&self) -> ControlAuthority {
+        self.authority.clone()
     }
 
     pub(crate) fn complete(self) {
@@ -292,8 +292,10 @@ mod tests {
         ValidatedEnrollmentEvidence::new(
             MachineHardwareId::parse("a9aa9d04-3ece-5567-8260-910930ff5e03")
                 .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid")),
-            ControlPublicKey::parse(&[seed; 32])
-                .unwrap_or_else(|| panic!("the fixture control key is valid")),
+            ControlPublicKey::parse(
+                &[seed; natsume_workstation_protocol::CONTROL_PUBLIC_KEY_BYTES],
+            )
+            .unwrap_or_else(|| panic!("the fixture control key is valid")),
             EvidenceQuality::Strong,
             "2.0.0".to_owned(),
             "2.0.1".to_owned(),

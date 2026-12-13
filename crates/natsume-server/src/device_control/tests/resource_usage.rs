@@ -21,91 +21,51 @@ use crate::{
 
 type ProbeResult<T = ()> = Result<T, crate::test_error::TestError>;
 
-async fn activate_device(
-    fixture: &Fixture,
-    index: usize,
-    key: &SigningKey,
-) -> ProbeResult<(DeviceId, String)> {
-    let hardware = Uuid::new_v5(&Uuid::NAMESPACE_OID, &index.to_le_bytes()).to_string();
-    let evidence = ValidatedEnrollmentEvidence::new(
-        MachineHardwareId::parse(&hardware)
-            .ok_or(crate::test_error::TestError::missing("hardware ID"))?,
-        ControlPublicKey::parse(&key.verifying_key().to_bytes())
-            .ok_or(crate::test_error::TestError::missing("control key"))?,
-        EvidenceQuality::Strong,
-        "2.10.3".to_owned(),
-        "2.10.3".to_owned(),
-    );
-    let EnrollmentStartOutcome::Pending(review, activation) = fixture
-        .runtime
-        .device_control()
-        .device
-        .start_enrollment(
-            evidence,
-            std::net::IpAddr::from([127, 0, 0, 1]),
-            JournalContext::default(),
-        )
-        .await
-        .map_err(crate::test_error::TestError::from)?
-    else {
-        return Err(crate::test_error::TestError::missing(
-            "unexpected authority replay",
-        ));
-    };
-    let approval = fixture
-        .runtime
-        .device_control()
-        .device
-        .approve_enrollment(
-            review.review_id(),
-            crate::component::device::EnrollmentApprovalMode::Manual,
-            JournalContext::default(),
-        )
-        .await
-        .map_err(crate::test_error::TestError::from)?;
-    let authority = approval.authority();
-    approval.complete();
-    assert!(activation.await?.is_ok());
-    Ok((authority.device_id(), hardware))
-}
-
-async fn resume_socket(
+async fn submit_proof(
     address: SocketAddr,
     config: Arc<rustls::ClientConfig>,
-    key: &SigningKey,
+    key: &ControlSigningKey,
     hardware: String,
-) -> ProbeResult<(TestSocket, Vec<u8>)> {
+    purpose: client_proof::Purpose,
+) -> ProbeResult<TestSocket> {
     let mut request = format!("wss://{address}{CONTROL_ROUTE}").into_client_request()?;
     request
         .headers_mut()
         .insert("sec-websocket-protocol", CONTROL_SUBPROTOCOL.parse()?);
-    let (mut socket, response) = client_async_tls_with_config(
-        request,
-        TcpStream::connect(address).await?,
-        None,
-        Some(Connector::Rustls(config)),
-    )
-    .await?;
+    let stream = TcpStream::connect(address).await?;
+    stream.set_nodelay(true)?;
+    let (mut socket, response) =
+        client_async_tls_with_config(request, stream, None, Some(Connector::Rustls(config)))
+            .await?;
     assert_eq!(response.status(), 101);
+    let MaybeTlsStream::Rustls(tls) = socket.get_ref() else {
+        panic!("control probe requires TLS");
+    };
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
     let Some(server_handshake_envelope::Body::ServerChallenge(challenge)) =
         receive_handshake(&mut socket).await.body
     else {
         return Err(crate::test_error::TestError::missing("missing challenge"));
     };
-    let proof = sign_client_proof(
-        key,
-        &challenge,
-        ClientProof {
-            client_ip: None,
-            daemon_version: "2.10.3".to_owned(),
-            agent_version: "2.10.3".to_owned(),
-            machine_hardware_id: hardware,
-            signature: Vec::new(),
-            purpose: Some(client_proof::Purpose::Resume(
-                natsume_workstation_protocol::generated::ResumeSession::default(),
-            )),
-        },
-    );
+    let proof = key
+        .sign_client_proof(
+            &challenge,
+            ClientProof {
+                client_ip: None,
+                daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                machine_hardware_id: hardware,
+                signature: Vec::new(),
+                purpose: Some(purpose),
+            },
+        )
+        .unwrap_or_else(|error| panic!("sign proof: {error}"));
     send_handshake(
         &mut socket,
         ClientHandshakeEnvelope {
@@ -113,6 +73,43 @@ async fn resume_socket(
         },
     )
     .await;
+    Ok(socket)
+}
+
+async fn enroll_device(
+    address: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    key: &ControlSigningKey,
+    hardware: String,
+) -> ProbeResult<DeviceId> {
+    let purpose = client_proof::Purpose::Enrollment(EnrollmentAttempt {
+        candidate_public_key: key.public_key().to_vec(),
+        evidence_quality: EnrollmentEvidenceQuality::Strong.into(),
+    });
+    let mut socket = submit_proof(address, config, key, hardware, purpose).await?;
+    assert!(matches!(
+        receive_handshake(&mut socket).await.body,
+        Some(server_handshake_envelope::Body::EnrollmentReviewStatus(_))
+    ));
+    let (device_id, _) = finish_enrollment(&mut socket).await;
+    socket.close(None).await?;
+    Ok(device_id)
+}
+
+async fn resume_socket(
+    address: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    key: &ControlSigningKey,
+    hardware: String,
+) -> ProbeResult<(TestSocket, Vec<u8>)> {
+    let mut socket = submit_proof(
+        address,
+        config,
+        key,
+        hardware,
+        client_proof::Purpose::Resume(natsume_workstation_protocol::generated::ResumeSession {}),
+    )
+    .await?;
     let Some(server_handshake_envelope::Body::SessionReady(ready)) =
         receive_handshake(&mut socket).await.body
     else {
@@ -186,6 +183,8 @@ fn report(label: &str, samples: &mut [Duration]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "600 loopback TLS/WSS clients; NATSUME_RESOURCE_WORKBOOK selects synthetic XLSX; not production acceptance"]
 async fn measure_import_and_target_burst_with_six_hundred_tls_control_connections() -> ProbeResult {
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::fmt().with_test_writer().finish());
     timeout(Duration::from_mins(2), run_mixed_probe()).await?
 }
 
@@ -221,15 +220,27 @@ async fn run_mixed_probe() -> ProbeResult {
     .with_root_certificates(roots)
     .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let config = Arc::new(config);
+    let control = fixture.runtime.device_control();
+    control.provisioning.open_window();
     let (stop, stopped) = watch::channel(false);
     let heartbeat_samples = Arc::new(Mutex::new(Vec::new()));
     let mut clients = JoinSet::new();
     let mut ids = Vec::new();
+    let mut enrollment_samples = Vec::new();
+    let mut resume_samples = Vec::new();
     for index in 0_usize..600 {
-        let key = SigningKey::from_bytes(&Sha256::digest(index.to_le_bytes()).into());
-        let (id, hardware) = activate_device(&fixture, index, &key).await?;
-        let (socket, session) = resume_socket(address, Arc::clone(&config), &key, hardware).await?;
+        let key = ControlSigningKey::from_seed(&Sha256::digest(index.to_le_bytes()).into())
+            .unwrap_or_else(|error| panic!("test key: {error}"));
+        let hardware = Uuid::new_v5(&Uuid::NAMESPACE_OID, &index.to_le_bytes()).to_string();
+        let mut client = config.clone();
+        client.resumption = rustls::client::Resumption::in_memory_sessions(1);
+        let client = Arc::new(client);
+        let started = Instant::now();
+        let id = enroll_device(address, Arc::clone(&client), &key, hardware.clone()).await?;
+        enrollment_samples.push(started.elapsed());
+        let started = Instant::now();
+        let (socket, session) = resume_socket(address, client, &key, hardware).await?;
+        resume_samples.push(started.elapsed());
         ids.push(id);
         clients.spawn(keep_alive(
             socket,
@@ -238,26 +249,16 @@ async fn run_mixed_probe() -> ProbeResult {
             Arc::clone(&heartbeat_samples),
         ));
     }
-    assert_eq!(
-        fixture
-            .runtime
-            .device_control()
-            .active_device_ids()
-            .await
-            .len(),
-        600
-    );
+    assert_eq!(control.active_device_ids().await.len(), 600);
+    control.provisioning.close_window();
     tracing::info!("600 TLS 1.3 / authenticated WSS connections active");
-    exercise_mixed_load(&fixture, &ids, &heartbeat_samples).await?;
-    assert_eq!(
-        fixture
-            .runtime
-            .device_control()
-            .active_device_ids()
-            .await
-            .len(),
-        600
+    report(
+        "TCP connect through automatic enrollment and close",
+        &mut enrollment_samples,
     );
+    report("TCP connect to first Resume target", &mut resume_samples);
+    exercise_mixed_load(&fixture, &ids, &heartbeat_samples).await?;
+    assert_eq!(control.active_device_ids().await.len(), 600);
     assert!(
         clients.try_join_next().is_none(),
         "control client failed during load"

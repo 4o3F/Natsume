@@ -19,6 +19,10 @@ mod actor;
 pub(crate) use actor::LiveLeaseView;
 mod admission;
 mod application;
+mod environment;
+mod spares;
+
+pub(crate) use spares::SpareStatus;
 mod convergence;
 mod state;
 
@@ -380,7 +384,7 @@ pub(crate) async fn serve_connection(
     let attached = tokio::select! {
         biased;
         () = admission.stopping() => { trace.stage = AdmissionStage::ServerStopping; None },
-        attached = control.attach_device_lease(&admission, machine_hardware_id, authority, outbound) => attached.inspect_err(|error| {
+        attached = control.attach_device_lease(&admission, machine_hardware_id, &authority, outbound) => attached.inspect_err(|error| {
             if matches!(error, AdmissionUnavailable::ServerStopping) { trace.stage = AdmissionStage::ServerStopping; }
         }).ok().flatten(),
     };
@@ -499,7 +503,7 @@ async fn admit(
                 .await
                 .inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device admission authority lookup failed"))
                 .ok()?;
-            trace.device_id = authority.map(ControlAuthority::device_id);
+            trace.device_id = authority.as_ref().map(ControlAuthority::device_id);
             Some((
                 machine_hardware_id,
                 resume.verify_authority(authority).inspect_err(|error| { trace.stage = error.journal_stage(); tracing::warn!(error = %snafu::Report::from_error(error), "Device admission failed"); }).ok()?,
@@ -606,7 +610,8 @@ async fn admit_enrollment(
         }
     };
     trace.stage = AdmissionStage::Activation;
-    trace.device_id = Some(authority.device_id());
+    let device_id = authority.device_id();
+    trace.device_id = Some(device_id);
     let barrier = enrollment.activated(authority).inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device admission failed")).ok()?;
     if !send_handshake(
         socket,
@@ -622,7 +627,7 @@ async fn admit_enrollment(
     }
     control.journal.emit(
         Event::ActivationCommitted(ActivationCommitted {}),
-        JournalContext::default().with_device(authority.device_id()),
+        JournalContext::default().with_device(device_id),
     );
     trace.stage = AdmissionStage::ReadyExchange;
     let authority = barrier.receive(receive_handshake(socket).await?).inspect_err(|error| tracing::warn!(error = %snafu::Report::from_error(error), "Device admission failed")).ok()?;

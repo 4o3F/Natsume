@@ -63,9 +63,9 @@ fn activate_in_transaction(
         .transpose()?;
 
     if let (Some(device), Some(key)) = (&current_device, &current_key)
-        && *key == *candidate_public_key
+        && key == candidate_public_key
     {
-        return authority_for(device.device_id(), *key, device.state());
+        return authority_for(device.device_id(), key.clone(), device.state());
     }
 
     // A public key is never recycled. In particular, a retired key cannot be
@@ -93,7 +93,11 @@ fn activate_in_transaction(
             &device.device_id(),
             now,
         )?)?;
-        return authority_for(device.device_id(), *candidate_public_key, device.state());
+        return authority_for(
+            device.device_id(),
+            candidate_public_key.clone(),
+            device.state(),
+        );
     }
 
     let device_id = DeviceId::new();
@@ -110,7 +114,11 @@ fn activate_in_transaction(
         &device_id,
         now,
     )?)?;
-    authority_for(device_id, *candidate_public_key, DeviceState::Enabled)
+    authority_for(
+        device_id,
+        candidate_public_key.clone(),
+        DeviceState::Enabled,
+    )
 }
 
 fn authority_for(
