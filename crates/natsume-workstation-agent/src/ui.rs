@@ -27,6 +27,7 @@ pub use generated::{DiagnosticRow, DiagnosticTrackStep, SessionWindow};
 
 pub mod avatar;
 pub mod diagnostics;
+mod rotation;
 pub mod school_logo;
 
 thread_local! {
@@ -348,6 +349,84 @@ fn load_author_avatar(window: &SessionWindow) {
     }
 }
 
+/// Creates the Session Agent window and registers its callbacks.
+fn create_window() -> Result<SessionWindow, slint::PlatformError> {
+    let window = SessionWindow::new()?;
+    load_author_avatar(&window);
+    let placeholder = std::path::Path::new("/usr/share/natsume/waiting.png");
+    if placeholder.is_file()
+        && let Ok(logo) = slint::Image::load_from_path(placeholder)
+    {
+        window.set_waiting_logo(logo);
+    }
+    let weak = window.as_weak();
+    window
+        .window()
+        .set_rendering_notifier(move |state, _| {
+            if matches!(state, slint::RenderingState::AfterRendering)
+                && let Some(window) = weak.upgrade()
+            {
+                record_frame(&window);
+            }
+        })
+        .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
+    window
+        .window()
+        .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+    window.on_announcement_pages_changed({
+        let weak = window.as_weak();
+        move |_| {
+            if let Some(window) = weak.upgrade() {
+                rotation::tick(&window);
+            }
+        }
+    });
+    window.on_second_box_changed({
+        let weak = window.as_weak();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                rotation::refit(&window);
+            }
+        }
+    });
+    window.on_confirm_seat({
+        let weak = window.as_weak();
+        move |seat_code| {
+            let Some(window) = weak.upgrade() else {
+                tracing::warn!(
+                    reason = "session_window_gone",
+                    "seat confirmation raced window teardown"
+                );
+                return;
+            };
+            if window.get_diagnostic_visible() {
+                return;
+            }
+            let submission = CURRENT_SNAPSHOT.with(|current| {
+                current
+                    .borrow()
+                    .as_ref()
+                    .and_then(|snapshot| binding_submission(snapshot, seat_code.to_string()))
+            });
+            let Some(submission) = submission else {
+                tracing::warn!("Binding confirmation has no current intent");
+                return;
+            };
+            let Some(sender) = BINDING_SUBMISSIONS.get() else {
+                tracing::warn!("Binding submission channel is unavailable");
+                return;
+            };
+            if sender.try_send(submission).is_err() {
+                tracing::warn!("Binding submission is already pending or unavailable");
+                return;
+            }
+            window.set_seat_code(String::new().into());
+        }
+    });
+    WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone_strong()));
+    Ok(window)
+}
+
 /// Applies one typed Daemon snapshot to the lazily created Session Agent window.
 ///
 /// Must be called on the Slint event-loop thread: the window handle lives in a
@@ -366,64 +445,7 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     let window = if let Some(window) = existing {
         window
     } else {
-        let window = SessionWindow::new()?;
-        load_author_avatar(&window);
-        let placeholder = std::path::Path::new("/usr/share/natsume/waiting.png");
-        if placeholder.is_file()
-            && let Ok(logo) = slint::Image::load_from_path(placeholder)
-        {
-            window.set_waiting_logo(logo);
-        }
-        let weak = window.as_weak();
-        window
-            .window()
-            .set_rendering_notifier(move |state, _| {
-                if matches!(state, slint::RenderingState::AfterRendering)
-                    && let Some(window) = weak.upgrade()
-                {
-                    record_frame(&window);
-                }
-            })
-            .map_err(|error| slint::PlatformError::Other(error.to_string()))?;
-        window
-            .window()
-            .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
-        window.on_confirm_seat({
-            let weak = window.as_weak();
-            move |seat_code| {
-                let Some(window) = weak.upgrade() else {
-                    tracing::warn!(
-                        reason = "session_window_gone",
-                        "seat confirmation raced window teardown"
-                    );
-                    return;
-                };
-                if window.get_diagnostic_visible() {
-                    return;
-                }
-                let submission = CURRENT_SNAPSHOT.with(|current| {
-                    current
-                        .borrow()
-                        .as_ref()
-                        .and_then(|snapshot| binding_submission(snapshot, seat_code.to_string()))
-                });
-                let Some(submission) = submission else {
-                    tracing::warn!("Binding confirmation has no current intent");
-                    return;
-                };
-                let Some(sender) = BINDING_SUBMISSIONS.get() else {
-                    tracing::warn!("Binding submission channel is unavailable");
-                    return;
-                };
-                if sender.try_send(submission).is_err() {
-                    tracing::warn!("Binding submission is already pending or unavailable");
-                    return;
-                }
-                window.set_seat_code(String::new().into());
-            }
-        });
-        WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone_strong()));
-        window
+        create_window()?
     };
 
     apply_team(&window, snapshot, previous.as_ref());
@@ -441,7 +463,10 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     window.set_message_text(message.into());
     let diagnostic = EVIDENCE.with(|evidence| diagnostics::visible(snapshot, &evidence.borrow()));
     window.set_diagnostic_visible(diagnostic);
-    apply_announcement(&window, announcement_view(snapshot, diagnostic));
+    let announcement = announcement_view(snapshot, diagnostic);
+    let announcement_visible = announcement.visible;
+    let announcement_changed = current_announcement(&window) != announcement;
+    apply_announcement(&window, announcement);
     window.set_seat_input_visible(seat_input_visible(snapshot) && !diagnostic);
     // Revoke the old frame immediately, including view changes within one UI revision.
     publish_frame(frame_geometry(&window).map(|mut frame| {
@@ -456,6 +481,13 @@ pub fn apply(snapshot: &SessionUiSnapshot) -> Result<(), slint::PlatformError> {
     if !window.window().is_visible() {
         window.show()?;
     }
+    rotation::apply(
+        &window,
+        snapshot,
+        diagnostic,
+        announcement_visible,
+        announcement_changed,
+    );
     window.window().request_redraw();
     Ok(())
 }
@@ -478,8 +510,6 @@ fn apply_team(
         let (name, name_secondary) = display_names(&team.team_name_zh, &team.team_name_en);
         window.set_school_primary(school.into());
         window.set_school_secondary(school_secondary.into());
-        window.set_long_team(name.chars().count() > 30);
-        window.set_team_font_size(team_font_size(name));
         window.set_long_seat(team.seat_code.chars().count() > 12);
         window.set_team_primary(name.into());
         window.set_team_secondary(name_secondary.into());
@@ -511,23 +541,6 @@ fn apply_team(
     }
 }
 
-fn team_font_size(name: &str) -> f32 {
-    let width = name.chars().fold(0.0_f32, |width, glyph| {
-        width + if u32::from(glyph) <= 0xff { 0.55 } else { 1.0 }
-    });
-    if width <= 6.0 {
-        168.0
-    } else if width <= 8.0 {
-        136.0
-    } else if width <= 11.0 {
-        104.0
-    } else if width <= 16.0 {
-        88.0
-    } else {
-        80.0
-    }
-}
-
 fn display_names<'a>(primary: &'a str, secondary: &'a str) -> (&'a str, &'a str) {
     if primary.is_empty() {
         (secondary, "")
@@ -556,6 +569,7 @@ mod tests {
             screen,
             team: None,
             announcement: None,
+            rotation: natsume_workstation_ipc::WaitingRotation::default(),
             logo_path: None,
             offline: false,
             binding_error_code: None,
@@ -736,20 +750,6 @@ mod tests {
             !super::presentation(&snapshot, slint::PhysicalSize::new(0, 1080), true)
                 .first_frame_presented
         );
-    }
-
-    #[test]
-    fn team_typography_uses_the_designs_weighted_width_thresholds() {
-        for (name, expected) in [
-            ("星河漫游", 168.0_f32),
-            ("一二三四五六七", 136.0),
-            ("一二三四五六七八九", 104.0),
-            ("一二三四五六七八九十一二", 88.0),
-            ("星河漫游者与长夜尽头的远航计划研究小组", 80.0),
-        ] {
-            assert_eq!(super::team_font_size(name).to_bits(), expected.to_bits());
-        }
-        assert!(super::team_font_size("ABCDEFG") > super::team_font_size("一二三四五六七"));
     }
 
     #[test]

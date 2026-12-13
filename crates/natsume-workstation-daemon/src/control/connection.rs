@@ -78,8 +78,9 @@ pub(crate) async fn run(
         .use_preconfigured_tls((*settings.tls).clone())
         .build()
         .map_err(|_| ControlLoopError::Tls)?;
+    let origin = settings.origin();
     let _logos = tokio_util::task::AbortOnDropHandle::new(
-        snapshots.start_logo_downloads(client, settings.origin()),
+        snapshots.start_logo_downloads(client.clone(), origin.clone()),
     );
     let _retry_wakes = tokio_util::task::AbortOnDropHandle::new(snapshots.start_retry_wakes());
     diagnostics.complete(DiagnosticStage::ControlConfiguration);
@@ -149,14 +150,30 @@ pub(crate) async fn run(
                     .map_err(|_| ControlLoopError::PresentationCache)?;
                 diagnostics.reset_failures();
                 diagnostics.set_stage(DiagnosticStage::Active, DiagnosticStatus::Active);
-                let stable = run_active(
-                    socket,
-                    session_id,
-                    Arc::clone(&snapshots),
-                    Some(local),
-                    &mut next_plan,
-                )
-                .await;
+                let device = identity
+                    .manifest
+                    .device_id()
+                    .ok_or(ControlLoopError::PresentationCache)?
+                    .to_string();
+                let downloads =
+                    snapshots.download_photos(&client, &origin, |binding, account, digest| {
+                        let preview = natsume_workstation_protocol::WaitingPreview {
+                            session: &session_id,
+                            device: &device,
+                            binding,
+                            account,
+                            digest,
+                        };
+                        let signature = preview.sign(&identity.key)?;
+                        Ok(format!(
+                            "Natsume-Device {device}:{}",
+                            hex::encode(signature)
+                        ))
+                    });
+                let stable = tokio::select! {
+                    stable = run_active(socket, session_id, Arc::clone(&snapshots), Some(local), &mut next_plan) => stable,
+                    () = downloads => false,
+                };
                 snapshots
                     .deactivate(None)
                     .await

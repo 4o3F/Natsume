@@ -29,7 +29,7 @@ fn migrations() -> Result<FileBasedMigrations, TestError> {
 fn database() -> Result<SqliteConnection, TestError> {
     let mut connection = SqliteConnection::establish(":memory:")?;
     connection.batch_execute("PRAGMA foreign_keys = ON;")?;
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 16);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 17);
     Ok(connection)
 }
 
@@ -49,16 +49,47 @@ fn migrations_round_trip() -> Result<(), TestError> {
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
         41
     );
-    assert_eq!(connection.revert_all_migrations(migrations()?)?.len(), 16);
+    assert_eq!(connection.revert_all_migrations(migrations()?)?.len(), 17);
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
         0
     );
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 16);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 17);
     assert_eq!(
         sql::<BigInt>(table_count).get_result::<i64>(&mut connection)?,
         41
     );
+    Ok(())
+}
+
+#[test]
+fn waiting_rotation_migration_synchronizes_existing_announcements() -> Result<(), TestError> {
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+    use diesel_schema::workstation_waiting as waiting;
+
+    let mut connection = database()?;
+    connection.revert_last_migration(migrations()?)?;
+    diesel::insert_into(waiting::table)
+        .values((
+            waiting::singleton.eq(1),
+            waiting::revision.eq(7_i64),
+            waiting::contest_name.eq("Final"),
+            waiting::announcement_zh.eq("请稍候"),
+            waiting::announcement_en.eq("Please wait"),
+        ))
+        .execute(&mut connection)?;
+    connection.run_next_migration(migrations()?)?;
+    let (revision, text, enabled, epoch) = waiting::table
+        .find(1)
+        .select((
+            waiting::revision,
+            waiting::announcement_zh,
+            waiting::photo_rotation_enabled,
+            waiting::announcement_epoch_ms,
+        ))
+        .first::<(i64, String, i32, i64)>(&mut connection)?;
+    assert_eq!((revision, text.as_str(), enabled), (7, "请稍候", 0));
+    assert!(epoch > 0);
     Ok(())
 }
 
@@ -237,7 +268,7 @@ fn operator_links_and_print_migrations_preserve_existing_deployment_data() -> Re
     connection.batch_execute("INSERT INTO operator_invitations VALUES ('i1', 'viewer', 'o1', x'11', 1, 2); INSERT INTO operator_password_resets VALUES ('o2', 'reset1', 'o1', x'12', 1, 2);")?;
     let baseline = snapshot_existing_tables(&mut connection)?;
     connection.run_next_migration(migrations()?)?;
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 9);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 10);
     assert_eq!(snapshot_existing_tables(&mut connection)?, baseline);
     for table in [
         "print_sources",
@@ -635,7 +666,7 @@ fn roster_migration_preserves_deployment_data_and_invalidates_only_old_previews(
         "SELECT count(*) FROM device_home_targets WHERE device_id = 'd1' AND reset_epoch = 10",
         "SELECT count(*) FROM runtime_config WHERE singleton = 1 AND domjudge_origin = 'https://judge.example'",
     ];
-    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 15);
+    assert_eq!(connection.run_pending_migrations(migrations()?)?.len(), 16);
     for statement in checks {
         assert_eq!(
             sql::<BigInt>(statement).get_result::<i64>(&mut connection)?,

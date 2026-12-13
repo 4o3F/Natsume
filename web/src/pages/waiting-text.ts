@@ -1,11 +1,11 @@
 import type { WorkstationWaiting } from "@/api/generated/types";
 
 /** Text fields an administrator edits. The revision travels separately. */
-export type WaitingText = Pick<
-  WorkstationWaiting,
-  "contest_name" | "announcement_zh" | "announcement_en"
->;
-export type WaitingField = keyof WaitingText;
+export type WaitingField =
+  "contest_name" | "announcement_zh" | "announcement_en";
+export type WaitingText = Pick<WorkstationWaiting, WaitingField> & {
+  photo_rotation_enabled: boolean;
+};
 
 /** Limits in Unicode scalar values, mirroring the server validation. */
 export const WAITING_LIMITS: Record<WaitingField, number> = {
@@ -52,6 +52,7 @@ export function trimmedWaiting(draft: WaitingText): WaitingText {
     contest_name: draft.contest_name.trim(),
     announcement_zh: draft.announcement_zh.trim(),
     announcement_en: draft.announcement_en.trim(),
+    photo_rotation_enabled: draft.photo_rotation_enabled,
   };
 }
 
@@ -65,7 +66,8 @@ export function isWaitingUnchanged(
   return (
     next.contest_name === current.contest_name &&
     next.announcement_zh === current.announcement_zh &&
-    next.announcement_en === current.announcement_en
+    next.announcement_en === current.announcement_en &&
+    next.photo_rotation_enabled === current.photo_rotation_enabled
   );
 }
 
@@ -105,7 +107,32 @@ export function describeChanges(
     else if (!before[field]) lines.push(`${label} is published.`);
     else lines.push(`${label} is replaced.`);
   }
+  if (before.photo_rotation_enabled !== after.photo_rotation_enabled)
+    lines.push(
+      after.photo_rotation_enabled
+        ? "Team photo rotation is turned on."
+        : "Team photo rotation is turned off.",
+    );
   return lines;
+}
+
+export interface PhotoCoverage {
+  /** Whole-number percentage, or null when the roster has no teams. */
+  percent: number | null;
+  label: string;
+}
+
+/** Team photo coverage; never divides by zero teams. */
+export function photoCoverage(
+  photoCount: number,
+  teamCount: number,
+): PhotoCoverage {
+  if (teamCount <= 0) return { percent: null, label: "No teams in roster" };
+  const percent = Math.min(100, Math.round((photoCount * 100) / teamCount));
+  return {
+    percent,
+    label: `${photoCount} / ${teamCount} teams have photos (${percent}%)`,
+  };
 }
 
 /**
@@ -136,6 +163,8 @@ export const BAND = {
   lineHeight: 1.2,
   /** Seconds each page stays on screen before the next one. */
   pageSeconds: 9,
+  /** Seconds each page (identity, then team photo) shows when rotation is on. */
+  rotationSeconds: 15,
 } as const;
 
 export function bandHeight(hasParagraph: boolean): number {

@@ -2889,9 +2889,34 @@ export type WorkstationReport_Serialize = {
   replacements_without_timestamp: number;
 };
 
-export type WorkstationWaiting = {
+export type WorkstationWaiting =
+  WorkstationWaiting_Serialize | WorkstationWaiting_Deserialize;
+
+export type WorkstationWaitingStatus =
+  WorkstationWaitingStatus_Serialize | WorkstationWaitingStatus_Deserialize;
+
+export type WorkstationWaitingStatus_Deserialize = {
+  photo_count: number;
+  team_count: number;
+} & WorkstationWaiting_Deserialize;
+
+export type WorkstationWaitingStatus_Serialize = {
+  photo_count: number;
+  team_count: number;
+} & WorkstationWaiting_Serialize;
+
+export type WorkstationWaiting_Deserialize = {
   revision: number;
   contest_name: string;
   announcement_zh: string;
   announcement_en: string;
+  photo_rotation_enabled?: boolean;
+};
+
+export type WorkstationWaiting_Serialize = {
+  revision: number;
+  contest_name: string;
+  announcement_zh: string;
+  announcement_en: string;
+  photo_rotation_enabled: boolean;
 };

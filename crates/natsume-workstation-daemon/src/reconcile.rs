@@ -208,6 +208,21 @@ impl SnapshotReconciler {
         self.presentation.configure(scope)
     }
 
+    pub(crate) async fn download_photos(
+        &self,
+        client: &reqwest::Client,
+        origin: &str,
+        authorize: impl Fn(
+            &str,
+            &str,
+            &str,
+        ) -> Result<String, natsume_workstation_protocol::ControlProofError>,
+    ) {
+        self.presentation
+            .run_photos(client, origin, authorize)
+            .await;
+    }
+
     pub(crate) fn start_logo_downloads(
         &self,
         client: reqwest::Client,
@@ -219,7 +234,7 @@ impl SnapshotReconciler {
     pub(crate) fn accept_presentation(
         &self,
         team: Option<natsume_workstation_ipc::WaitingTeam>,
-        announcement: Option<natsume_workstation_ipc::WaitingAnnouncement>,
+        announcement: Option<natsume_workstation_protocol::generated::WaitingAnnouncement>,
     ) -> Result<(), SnapshotError> {
         self.presentation.accept_display(team, announcement)
     }

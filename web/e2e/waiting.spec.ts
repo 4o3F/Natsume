@@ -14,6 +14,7 @@ const initial = {
   contest_name: "Regional Contest",
   announcement_zh: "请保持安静",
   announcement_en: "Please stay quiet",
+  photo_rotation_enabled: false,
 };
 const longZh = "请所有选手注意比赛即将开始，".repeat(40);
 const longEn =
@@ -30,6 +31,7 @@ function fulfillJson(route: Route, status: number, body: unknown) {
 }
 
 type Waiting = typeof initial;
+type Counts = { photo_count: number; team_count: number };
 
 async function mockWaiting(
   page: Page,
@@ -37,10 +39,12 @@ async function mockWaiting(
     role?: "admin" | "viewer";
     loadFails?: boolean;
     putStatus?: number;
+    counts?: Counts;
   } = {},
 ) {
   const state = {
     current: { ...initial } as Waiting,
+    counts: options.counts ?? { photo_count: 2, team_count: 3 },
     puts: [] as Waiting[],
     gets: 0,
   };
@@ -67,7 +71,7 @@ async function mockWaiting(
           ...body,
           revision: body.revision + 1,
         };
-        return fulfillJson(route, 200, state.current);
+        return fulfillJson(route, 200, { ...state.current, ...state.counts });
       }
       state.gets += 1;
       if (options.loadFails)
@@ -76,7 +80,7 @@ async function mockWaiting(
           status: 500,
           code: "INTERNAL_ERROR",
         });
-      return fulfillJson(route, 200, state.current);
+      return fulfillJson(route, 200, { ...state.current, ...state.counts });
     }
     return fulfillJson(route, 200, emptyApiBody(path));
   });
@@ -93,6 +97,8 @@ async function open(page: Page) {
 const nameField = (page: Page) => page.getByLabel("Contest name");
 const zhField = (page: Page) => page.getByLabel("Announcement (中文)");
 const enField = (page: Page) => page.getByLabel("Announcement (English)");
+const rotationSwitch = (page: Page) =>
+  page.getByRole("switch", { name: "Enable team photo rotation" });
 const saveButton = (page: Page) =>
   page.getByRole("button", { name: "Save and publish", exact: true });
 
@@ -125,6 +131,7 @@ test("admin edits and saves with the revision that was read", async ({
       contest_name: "Regional Contest",
       announcement_zh: "比赛十分钟后开始",
       announcement_en: "The contest starts in ten minutes",
+      photo_rotation_enabled: false,
     },
   ]);
   await expect(saveButton(page)).toBeDisabled();
@@ -155,6 +162,7 @@ test("withdraw clears both announcements and keeps the contest name", async ({
       contest_name: "Regional Contest",
       announcement_zh: "",
       announcement_en: "",
+      photo_rotation_enabled: false,
     },
   ]);
   await expect(zhField(page)).toHaveValue("");
@@ -451,3 +459,229 @@ test("the navigation links to the Waiting screen", async ({ page }) => {
     .click();
   await expect(page).toHaveURL(/\/waiting$/);
 });
+
+const rotationPut = {
+  revision: 3,
+  contest_name: "Regional Contest",
+  announcement_zh: "请保持安静",
+  announcement_en: "Please stay quiet",
+  photo_rotation_enabled: true,
+};
+
+async function confirmSave(page: Page) {
+  await saveButton(page).click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Save and publish" })
+    .click();
+}
+
+test("admin turns rotation on: the PUT carries the five fields and no counts", async ({
+  page,
+}) => {
+  const state = await mockWaiting(page);
+  await open(page);
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "false");
+  await expect(saveButton(page)).toBeDisabled();
+  await rotationSwitch(page).click();
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "true");
+  await expect(saveButton(page)).toBeEnabled();
+  await saveButton(page).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Team photo rotation is turned on.",
+  );
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Save and publish" })
+    .click();
+  await expect(page.getByText("Revision 4")).toBeVisible();
+  expect(state.puts).toEqual([rotationPut]);
+  expect(Object.keys(state.puts[0]).sort()).toEqual(
+    [
+      "announcement_en",
+      "announcement_zh",
+      "contest_name",
+      "photo_rotation_enabled",
+      "revision",
+    ].sort(),
+  );
+  await page.reload();
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "true");
+  await expect(saveButton(page)).toBeDisabled();
+});
+
+test("toggling only is an unsaved change that can be discarded", async ({
+  page,
+}) => {
+  const state = await mockWaiting(page);
+  await open(page);
+  await rotationSwitch(page).click();
+  await expect(
+    page.getByRole("button", { name: "Discard edits" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Discard edits" }).click();
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByRole("button", { name: "Discard edits" })).toHaveCount(
+    0,
+  );
+  // Toggling back by hand also clears the change.
+  await rotationSwitch(page).click();
+  await rotationSwitch(page).click();
+  await expect(saveButton(page)).toBeDisabled();
+  expect(state.puts).toHaveLength(0);
+});
+
+test("toggling keeps the announcement text and vice versa", async ({
+  page,
+}) => {
+  await mockWaiting(page);
+  await open(page);
+  await rotationSwitch(page).click();
+  await expect(zhField(page)).toHaveValue("请保持安静");
+  await enField(page).fill("Edited too");
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "true");
+});
+
+test("a 409 keeps the toggle choice and shows the conflict", async ({
+  page,
+}) => {
+  const state = await mockWaiting(page, { putStatus: 409 });
+  await open(page);
+  await rotationSwitch(page).click();
+  await confirmSave(page);
+  await expect(
+    page.getByText("Changed by another administrator"),
+  ).toBeVisible();
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "true");
+  await expect(saveButton(page)).toBeDisabled();
+  expect(state.puts).toHaveLength(1);
+  expect(state.puts[0].photo_rotation_enabled).toBe(true);
+});
+
+test("withdraw keeps the rotation switch on", async ({ page }) => {
+  const state = await mockWaiting(page);
+  state.current = { ...initial, photo_rotation_enabled: true };
+  await open(page);
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "true");
+  await page
+    .getByRole("button", { name: "Withdraw announcement", exact: true })
+    .click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Withdraw announcement" })
+    .click();
+  await expect(page.getByText("Revision 4")).toBeVisible();
+  expect(state.puts).toEqual([
+    {
+      revision: 3,
+      contest_name: "Regional Contest",
+      announcement_zh: "",
+      announcement_en: "",
+      photo_rotation_enabled: true,
+    },
+  ]);
+  await expect(rotationSwitch(page)).toHaveAttribute("aria-checked", "true");
+});
+
+test("coverage shows counts and percentage, and survives zero teams", async ({
+  page,
+}) => {
+  await mockWaiting(page);
+  await open(page);
+  await expect(page.getByTestId("photo-coverage")).toHaveText(
+    "2 / 3 teams have photos (67%)",
+  );
+  await expect(
+    page.getByText("two pages").or(page.getByText("15 s each")),
+  ).toBeVisible();
+  await expect(page.getByText("school logo").first()).toBeVisible();
+});
+
+test("zero teams shows no division", async ({ page }) => {
+  await mockWaiting(page, { counts: { photo_count: 0, team_count: 0 } });
+  await open(page);
+  await expect(page.getByTestId("photo-coverage")).toHaveText(
+    "No teams in roster",
+  );
+  await expect(page.locator("body")).not.toContainText(/NaN|Infinity/);
+});
+
+test("the preview shows the photo state only when rotation is on", async ({
+  page,
+}) => {
+  await mockWaiting(page);
+  await open(page);
+  await expect(page.getByTestId("preview-rotation")).toHaveCount(0);
+  await expect(page.getByTestId("preview-seat")).toBeVisible();
+  await rotationSwitch(page).click();
+  const rotation = page.getByTestId("preview-rotation");
+  await expect(rotation).toBeVisible();
+  await expect(rotation).toContainText("15 s");
+  await expect(page.getByTestId("preview-photo")).toHaveCount(0);
+  await rotation.getByRole("radio", { name: "Page 2: team photo" }).click();
+  await expect(page.getByTestId("preview-photo")).toContainText(
+    "Team photo or school logo (placeholder)",
+  );
+  await expect(page.getByTestId("preview-seat")).toHaveCount(0);
+  // The announcement band stays in both states.
+  await expect(page.getByTestId("preview-announcement")).toBeVisible();
+  await rotation.getByRole("radio", { name: "Page 1: identity" }).click();
+  await expect(page.getByTestId("preview-seat")).toBeVisible();
+});
+
+test("viewers see the rotation state read-only and cannot write", async ({
+  page,
+}) => {
+  const state = await mockWaiting(page, { role: "viewer" });
+  state.current = { ...initial, photo_rotation_enabled: true };
+  await open(page);
+  await expect(page.getByTestId("rotation-state")).toHaveText("Enabled");
+  await expect(page.getByTestId("photo-coverage")).toHaveText(
+    "2 / 3 teams have photos (67%)",
+  );
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(saveButton(page)).toHaveCount(0);
+  await expect(page.getByTestId("preview-rotation")).toBeVisible();
+  expect(state.puts).toHaveLength(0);
+});
+
+test("there is no photo browsing or download entry", async ({ page }) => {
+  await mockWaiting(page);
+  await open(page);
+  await rotationSwitch(page).click();
+  await expect(page.locator("main a[href]")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /download|browse|view photos/i }),
+  ).toHaveCount(0);
+  await expect(page.locator("main img")).toHaveCount(0);
+});
+
+for (const [width, height] of [
+  [1920, 1080],
+  [1024, 768],
+  [390, 900],
+] as const) {
+  test(`rotation with long names and announcements fits ${width}x${height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await mockWaiting(page);
+    await open(page);
+    await nameField(page).fill(
+      "第十七届三峡大学程序设计竞赛 The 17th Three Gorges University Programming Contest",
+    );
+    await zhField(page).fill(longZh.slice(0, 500));
+    await enField(page).fill(longEn.slice(0, 500));
+    await rotationSwitch(page).click();
+    await page
+      .getByTestId("preview-rotation")
+      .getByRole("radio", { name: "Page 2: team photo" })
+      .click();
+    await expect(page.getByTestId("preview-photo")).toBeVisible();
+    await expect(rotationSwitch(page)).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+  });
+}

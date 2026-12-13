@@ -6,7 +6,8 @@ mod transcript;
 
 pub use target_digest::target_digest;
 pub use transcript::{
-    CONTROL_PUBLIC_KEY_BYTES, ControlProofError, ControlSigningKey, verify_client_proof,
+    CONTROL_PUBLIC_KEY_BYTES, ControlProofError, ControlSigningKey, WaitingPreview,
+    verify_client_proof,
 };
 
 /// Accept only the image-selected Home template identifier.

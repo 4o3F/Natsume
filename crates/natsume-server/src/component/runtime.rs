@@ -1,11 +1,16 @@
 mod db;
 mod waiting;
-pub(crate) use waiting::{WaitingError, WorkstationWaiting};
+pub(crate) use waiting::{WaitingError, WorkstationWaiting, WorkstationWaitingStatus};
 
 use snafu::Snafu;
 use url::Url;
 
 use crate::db::{Database, PersistenceError, Transaction, TransactionError};
+
+pub(crate) fn unix_ms() -> i64 {
+    i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+        .unwrap_or_default()
+}
 
 pub(crate) struct RuntimeConfigComponent {
     database: Database,
@@ -51,11 +56,18 @@ impl RuntimeConfigComponent {
 
     pub(crate) async fn workstation(
         &self,
-    ) -> Result<(String, WorkstationWaiting), RuntimeConfigError> {
+        account: Option<String>,
+    ) -> Result<(String, WorkstationWaiting, i64, Option<String>), RuntimeConfigError> {
         self.database
-            .read(|tx| {
+            .read(move |tx| {
                 let origin = Self::origin(tx)?.ok_or(RuntimeConfigError::MissingConfiguration)?;
-                Ok((origin, db::read_waiting(tx)?))
+                let (settings, epoch) = db::read_waiting(tx)?;
+                let digest = account
+                    .filter(|_| settings.photo_rotation_enabled)
+                    .map(|id| db::photo_digest(tx, &id))
+                    .transpose()?
+                    .flatten();
+                Ok((origin, settings, epoch, digest))
             })
             .await
             .map_err(TransactionError::into_error)
@@ -63,7 +75,7 @@ impl RuntimeConfigComponent {
 
     #[cfg(test)]
     pub(crate) async fn materialize(&self) -> Result<String, RuntimeConfigError> {
-        self.workstation().await.map(|(origin, _)| origin)
+        self.workstation(None).await.map(|(origin, ..)| origin)
     }
 }
 

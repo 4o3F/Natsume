@@ -19,7 +19,11 @@ use axum::{
 };
 use std::sync::Arc;
 
-pub(crate) fn routes() -> Routes<Arc<PhotoComponent>> {
+type PhotoState = (
+    Arc<PhotoComponent>,
+    Arc<crate::device_control::DeviceControl>,
+);
+pub(crate) fn routes() -> Routes<PhotoState> {
     vec![
         (
             "/photo/submissions",
@@ -41,7 +45,7 @@ pub(crate) fn routes() -> Routes<Arc<PhotoComponent>> {
 }
 
 async fn pending(
-    State(accept): State<Arc<PhotoComponent>>,
+    State((accept, _)): State<PhotoState>,
     query: Result<Query<PendingPhotoQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Ok(Query(query)) = query else {
@@ -55,7 +59,7 @@ fn id(path: Result<Path<String>, PathRejection>) -> Option<uuid::Uuid> {
     canonical_uuid(&raw)
 }
 async fn preview(
-    State(accept): State<Arc<PhotoComponent>>,
+    State((accept, _)): State<PhotoState>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Some(id) = id(path) else {
@@ -64,16 +68,18 @@ async fn preview(
     Ok(Json(accept.preview(id).await?).into_response())
 }
 async fn commit(
-    State(accept): State<Arc<PhotoComponent>>,
+    State((accept, control)): State<PhotoState>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Some(id) = id(path) else {
         return Err(ApiError::invalid_request("photo_import_id"));
     };
-    Ok(Json(accept.commit(id).await?).into_response())
+    let saved = accept.commit(id).await?;
+    control.refresh_waiting_photos().await;
+    Ok(Json(saved).into_response())
 }
 async fn decide(
-    State(accept): State<Arc<PhotoComponent>>,
+    State((accept, control)): State<PhotoState>,
     path: Result<Path<String>, PathRejection>,
     body: Result<Json<PhotoDecision>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -83,5 +89,7 @@ async fn decide(
     let Ok(Json(decision)) = body else {
         return Err(ApiError::invalid_request("photo_decision"));
     };
-    Ok(Json(accept.decide(id, decision).await?).into_response())
+    let saved = accept.decide(id, decision).await?;
+    control.refresh_waiting_photos().await;
+    Ok(Json(saved).into_response())
 }

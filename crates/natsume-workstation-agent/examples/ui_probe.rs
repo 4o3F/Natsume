@@ -1,6 +1,15 @@
 // Development-only probe harness; never packaged. All screens remain visible
 // when closing is requested. Exit the probe with Ctrl-C.
 // `ui_probe waiting` displays the black waiting placeholder.
+// Photo rotation modes (all bound Waiting pages with the rotation switch on, except rot_off):
+// rot_photo_landscape, rot_photo_portrait, rot_logo (no photo, real logo), rot_none (neither),
+// rot_long (long bilingual names and a long announcement), rot_max (very long names, 248 band),
+// rot_logo_long (long school names on the logo fallback page), rot_offline, rot_off.
+// Test images are generated into a temporary directory at start-up.
+// NATSUME_UI_PROBE_OFFSET_MS=<n> shifts the shared clock by n ms (the Daemon's clock offset); a
+// capture script picks n so the clock reads a chosen phase at the planned capture instant
+// (5000 identity, 14700 mid-transition, 20000 second page). The clock keeps running.
+// The probe logs the real clock phase once per second.
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     probe::run()
@@ -31,7 +40,16 @@ mod probe {
             | "waiting_announcement_en"
             | "waiting_announcement_name"
             | "waiting_announcement_empty"
-            | "diagnostic" => Some(SessionScreenKind::Waiting),
+            | "diagnostic"
+            | "rot_photo_landscape"
+            | "rot_photo_portrait"
+            | "rot_logo"
+            | "rot_none"
+            | "rot_long"
+            | "rot_max"
+            | "rot_logo_long"
+            | "rot_offline"
+            | "rot_off" => Some(SessionScreenKind::Waiting),
             "binding_prompt" | "binding_error" | "binding_roundtrip" => {
                 Some(SessionScreenKind::BindingPrompt)
             }
@@ -49,6 +67,7 @@ mod probe {
         text
     }
 
+    #[allow(clippy::too_many_lines, reason = "development probe fixtures")]
     fn snapshot(screen: SessionScreenKind, mode: &str) -> SessionUiSnapshot {
         let binding_prompt = screen == SessionScreenKind::BindingPrompt;
         let mut snapshot = SessionUiSnapshot {
@@ -65,6 +84,7 @@ mod probe {
             screen,
             team: None,
             announcement: None,
+            rotation: natsume_workstation_ipc::WaitingRotation::default(),
             logo_path: None,
             offline: false,
             binding_error_code: None,
@@ -73,6 +93,9 @@ mod probe {
         };
         if mode == "binding_error" {
             snapshot.binding_error_code = Some("SEAT_OCCUPIED".into());
+        }
+        if mode.starts_with("rot_") {
+            rotation_snapshot(&mut snapshot, mode);
         }
         if matches!(
             mode,
@@ -152,6 +175,157 @@ mod probe {
         snapshot
     }
 
+    fn clock_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or_default()
+    }
+
+    fn picture(width: u32, height: u32, base: [u8; 3]) -> image::RgbaImage {
+        // Gradient with face-like discs near the edges, to expose any crop or distortion.
+        let radius = width.min(height) / 20;
+        let discs = [
+            (width / 25, height / 2),
+            (width - width / 25, height / 2),
+            (width / 2, height / 16),
+            (width / 2, height / 2),
+        ];
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            let shade = |channel: u8, along: u32, total: u32| {
+                let factor = 128 + 127 * u64::from(along) / u64::from(total);
+                u8::try_from(u64::from(channel) * factor / 255).unwrap_or(u8::MAX)
+            };
+            let mut pixel = [shade(base[0], x, width), shade(base[1], y, height), base[2]];
+            for (cx, cy) in discs {
+                let (dx, dy) = (u64::from(x.abs_diff(cx)), u64::from(y.abs_diff(cy)));
+                if dx * dx + dy * dy < u64::from(radius) * u64::from(radius) {
+                    pixel = [250, 220, 190];
+                }
+            }
+            if x < 4 || y < 4 || x + 4 >= width || y + 4 >= height {
+                pixel = [255, 0, 0];
+            }
+            image::Rgba([pixel[0], pixel[1], pixel[2], 255])
+        })
+    }
+
+    fn crest(size: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(size, size, |x, y| {
+            let c = f64::from(size) / 2.0;
+            let d = ((f64::from(x) - c).powi(2) + (f64::from(y) - c).powi(2)).sqrt();
+            if d < c * 0.95 && d > c * 0.75 {
+                image::Rgba([200, 160, 40, 255])
+            } else if d <= c * 0.75 {
+                image::Rgba([30, 80, 160, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        })
+    }
+
+    /// Test images live for the whole process; the directory is removed by the OS temp policy.
+    fn assets() -> &'static std::path::Path {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = env::temp_dir().join(format!("natsume-ui-probe-{}", std::process::id()));
+            let _created = std::fs::create_dir_all(&dir);
+            let _landscape = picture(1600, 900, [90, 120, 200]).save(dir.join("landscape.png"));
+            let _portrait = picture(900, 1400, [200, 120, 90]).save(dir.join("portrait.png"));
+            let _crest = crest(512).save(dir.join("crest.png"));
+            dir
+        })
+    }
+
+    fn rotation_snapshot(snapshot: &mut SessionUiSnapshot, mode: &str) {
+        let long = matches!(mode, "rot_long" | "rot_max" | "rot_logo_long");
+        let maximum = mode == "rot_max";
+        snapshot.team = Some(natsume_workstation_ipc::WaitingTeam {
+            binding_id: "01900000-0000-7000-8000-000000000001".into(),
+            account_id: "01900000-0000-7000-8000-000000000002".into(),
+            seat_code: "A-108".into(),
+            organization_id: "INST-001".into(),
+            team_name_zh: if maximum {
+                format!(
+                    "{}【队END】",
+                    "一个需要换行且必须完整展示名称的程序设计竞赛队伍".repeat(2)
+                )
+            } else if long {
+                format!(
+                    "{}【队END】",
+                    "一个需要换行且必须完整展示名称的程序设计竞赛队伍"
+                )
+            } else {
+                "星河漫游".into()
+            },
+            team_name_en: if maximum {
+                format!(
+                    "{}[TEAM-END]",
+                    "An Exceptionally Long Team Name That Must Remain Fully Readable ".repeat(2)
+                )
+            } else if long {
+                format!(
+                    "{}[TEAM-END]",
+                    "An Exceptionally Long Team Name That Must Remain Fully Readable "
+                )
+            } else {
+                "Voyagers of the Stars".into()
+            },
+            school_name_zh: if maximum {
+                format!(
+                    "{}【校END】",
+                    "湖北省武汉市某某大学计算机科学与技术学院暨软件学院联合队暨某某研究院联合培养基地"
+                )
+            } else if long {
+                "湖北省武汉市某某大学计算机科学与技术学院暨软件学院联合队【校END】".into()
+            } else {
+                "三峡大学".into()
+            },
+            school_name_en: if maximum {
+                format!(
+                    "{}[SCHOOL-END]",
+                    "School of Computer Science and Technology and Software Engineering, Example University, Joint Training Base of Example Research Institute "
+                )
+            } else if long {
+                "School of Computer Science and Technology and Software Engineering, Example University [SCHOOL-END]".into()
+            } else {
+                "China Three Gorges University".into()
+            },
+        });
+        snapshot.offline = mode == "rot_offline";
+        snapshot.logo_path = (mode != "rot_none" && mode != "rot_photo_portrait")
+            .then(|| assets().join("crest.png").to_string_lossy().into_owned());
+        let photo = match mode {
+            "rot_photo_landscape" | "rot_offline" | "rot_long" | "rot_max" | "rot_off" => {
+                Some("landscape.png")
+            }
+            "rot_photo_portrait" => Some("portrait.png"),
+            _ => None,
+        };
+        let offset = env::var("NATSUME_UI_PROBE_OFFSET_MS")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or_default();
+        snapshot.rotation = natsume_workstation_ipc::WaitingRotation {
+            enabled: mode != "rot_off",
+            photo_path: photo.map(|name| assets().join(name).to_string_lossy().into_owned()),
+            clock_offset_ms: offset,
+            announcement_epoch_ms: clock_ms() + offset,
+        };
+        if long {
+            snapshot.announcement = Some(natsume_workstation_ipc::WaitingAnnouncement {
+                contest_name: "第十七届三峡大学程序设计竞赛 The 17th Programming Contest".into(),
+                announcement_zh: filled(
+                    "请各位选手保持安静，不要擅自离开座位。",
+                    260,
+                    "【END-ZH】",
+                ),
+                announcement_en: filled("Please remain seated and keep quiet. ", 260, "[END-EN]"),
+            });
+        }
+    }
+
     fn argument() -> Result<(SessionScreenKind, String, Option<PathBuf>), &'static str> {
         let mut arguments = env::args_os().skip(1);
         let Some(value) = arguments.next() else {
@@ -199,6 +373,19 @@ mod probe {
 
     fn write_error(message: &str) {
         tracing::error!(message, "UI probe failed");
+    }
+
+    /// Logs the real clock phase once per second, for comparing instances.
+    async fn rotation_clock() {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let now = clock_ms();
+            tracing::info!(
+                wall_ms = now,
+                phase_ms = now.rem_euclid(30_000),
+                "Probe clock"
+            );
+        }
     }
 
     pub(super) fn run() -> ExitCode {
@@ -273,6 +460,9 @@ mod probe {
         if let Err(error) = ui::apply(&snapshot(screen, &mode)).and_then(|()| ui::apply_pending()) {
             write_error(&format!("failed to apply snapshot: {error}"));
             return ExitCode::FAILURE;
+        }
+        if mode.starts_with("rot_") {
+            runtime.spawn(rotation_clock());
         }
         let mut frames = ui::presentation_receiver();
         runtime.spawn(async move {

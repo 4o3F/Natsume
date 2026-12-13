@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { Image } from "lucide-react";
 
 import { SectionHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
@@ -16,6 +17,7 @@ import {
 } from "./waiting-text";
 
 type Ratio = "16:9" | "4:3";
+type Body = "identity" | "photo";
 
 /** Design pixels of the 1920x1080 native canvas as container-width units. */
 const cq = (designPixels: number) =>
@@ -116,6 +118,9 @@ function PagedSegment({
  */
 export function WaitingPreview({ text }: { text: WaitingText }) {
   const [ratio, setRatio] = useState<Ratio>("16:9");
+  const [body, setBody] = useState<Body>("identity");
+  const rotation = text.photo_rotation_enabled;
+  const showPhoto = rotation && body === "photo";
   const [pageState, setPageState] = useState({ key: "", page: 0 });
   const [lines, setLines] = useState({ name: 0, zh: 0, en: 0 });
   const name = text.contest_name.trim();
@@ -198,29 +203,50 @@ export function WaitingPreview({ text }: { text: WaitingText }) {
           className="relative w-full shrink-0"
           style={{ aspectRatio: `${BAND.canvasWidth} / ${BAND.canvasHeight}` }}
         >
-          <div
-            className="absolute flex flex-col"
-            style={{
-              left: cq(BAND.left),
-              top: cq(96),
-              width: cq(BAND.contentWidth),
-              gap: cq(24),
-            }}
-          >
-            <span
-              className="font-semibold"
-              style={{ fontSize: cq(150) }}
-              data-testid="preview-seat"
+          {showPhoto ? (
+            <div
+              className="absolute flex flex-col items-center justify-center border border-dashed border-border-strong bg-muted text-muted-foreground"
+              data-testid="preview-photo"
+              style={{
+                left: cq(BAND.left),
+                top: cq(96),
+                width: cq(BAND.contentWidth),
+                height: cq(560),
+                gap: cq(16),
+                fontSize: cq(32),
+              }}
             >
-              A-01
-            </span>
-            <span
-              className="text-muted-foreground"
-              style={{ fontSize: cq(28) }}
+              <Image
+                aria-hidden="true"
+                style={{ width: cq(120), height: cq(120) }}
+              />
+              <span>Team photo or school logo (placeholder)</span>
+            </div>
+          ) : (
+            <div
+              className="absolute flex flex-col"
+              style={{
+                left: cq(BAND.left),
+                top: cq(96),
+                width: cq(BAND.contentWidth),
+                gap: cq(24),
+              }}
             >
-              Team and binding information appears here.
-            </span>
-          </div>
+              <span
+                className="font-semibold"
+                style={{ fontSize: cq(150) }}
+                data-testid="preview-seat"
+              >
+                A-01
+              </span>
+              <span
+                className="text-muted-foreground"
+                style={{ fontSize: cq(28) }}
+              >
+                Team and binding information appears here.
+              </span>
+            </div>
+          )}
           {hasBand ? (
             <div
               className="absolute border-t border-border"
@@ -301,6 +327,27 @@ export function WaitingPreview({ text }: { text: WaitingText }) {
           ) : null}
         </div>
       </div>
+      {rotation && (
+        <div
+          className="flex flex-wrap items-center gap-2 text-sm"
+          data-testid="preview-rotation"
+        >
+          <ToggleGroup
+            type="single"
+            value={body}
+            onValueChange={(value) => value && setBody(value as Body)}
+            aria-label="Preview rotation page"
+          >
+            <ToggleGroupItem value="identity">Page 1: identity</ToggleGroupItem>
+            <ToggleGroupItem value="photo">Page 2: team photo</ToggleGroupItem>
+          </ToggleGroup>
+          <span className="text-muted-foreground">
+            The left side alternates every {BAND.rotationSeconds} s. Page 2
+            shows the team photo, or the school logo when the team has none. The
+            photo shown here is a placeholder.
+          </span>
+        </div>
+      )}
       {total > 1 ? (
         <div
           className="flex flex-wrap items-center gap-2 text-sm"

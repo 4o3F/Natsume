@@ -4276,6 +4276,7 @@ dependencies = [
  "skia-bindings",
  "slint",
  "slint-build",
+ "snafu 0.9.2",
  "tempfile",
  "tokio",
  "tracing",

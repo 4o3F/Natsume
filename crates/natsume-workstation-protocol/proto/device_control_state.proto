@@ -71,4 +71,8 @@ message WaitingAnnouncement {
   string contest_name = 1;
   string announcement_zh = 2;
   string announcement_en = 3;
+  bool photo_rotation_enabled = 4;
+  int64 announcement_epoch_ms = 5;
+  int64 server_time_ms = 6;
+  string photo_digest = 7;
 }

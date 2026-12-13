@@ -10,7 +10,7 @@ use crate::component::device::{
     EnrollmentApprovalMode, EnrollmentReviewId, LifecycleOutcome, MachineHardwareId,
 };
 
-use crate::component::runtime::{WaitingError, WorkstationWaiting};
+use crate::component::runtime::{WaitingError, WorkstationWaiting, WorkstationWaitingStatus};
 use crate::journal::{JournalContext, event::types::DisconnectReason};
 
 use super::{
@@ -20,20 +20,31 @@ use super::{
 };
 
 impl DeviceControl {
-    pub(crate) async fn waiting(&self) -> Result<WorkstationWaiting, WaitingError> {
+    pub(crate) async fn waiting(&self) -> Result<WorkstationWaitingStatus, WaitingError> {
         self.runtime.waiting().await
     }
 
     pub(crate) async fn replace_waiting(
         &self,
         next: WorkstationWaiting,
-    ) -> Result<WorkstationWaiting, WaitingError> {
+    ) -> Result<WorkstationWaitingStatus, WaitingError> {
         let (saved, changed) = self.runtime.replace_waiting(next).await?;
         if changed {
             self.publish(crate::component::TargetChange::all_connected())
                 .await;
         }
         Ok(saved)
+    }
+
+    pub(crate) async fn refresh_waiting_photos(&self) {
+        if self
+            .waiting()
+            .await
+            .is_ok_and(|status| status.settings.photo_rotation_enabled)
+        {
+            self.publish(crate::component::TargetChange::all_connected())
+                .await;
+        }
     }
 
     pub(crate) async fn active_device_ids(&self) -> Vec<DeviceId> {

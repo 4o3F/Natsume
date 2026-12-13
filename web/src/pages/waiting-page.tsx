@@ -3,7 +3,10 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { CircleAlert, CircleCheck, TriangleAlert } from "lucide-react";
 
 import { ApiError, unwrap } from "@/api/errors";
-import type { WorkstationWaiting } from "@/api/generated/types";
+import type {
+  WorkstationWaiting,
+  WorkstationWaitingStatus_Serialize as WaitingStatus,
+} from "@/api/generated/types";
 import { LIST_POLL_MS } from "@/api/polling";
 import { useSessionScope } from "@/auth/session-context";
 import { useSession } from "@/auth/use-session";
@@ -17,6 +20,7 @@ import { Label } from "@/components/ui/label";
 import { browserOffsetMinutes, formatTimestamp } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { WaitingPreview } from "./waiting-preview";
+import { RotationReadOnly, RotationSwitch } from "./waiting-rotation";
 import {
   describeChanges,
   hasAnnouncement,
@@ -53,6 +57,7 @@ function textOf(value: WaitingText): WaitingText {
     contest_name: value.contest_name,
     announcement_zh: value.announcement_zh,
     announcement_en: value.announcement_en,
+    photo_rotation_enabled: value.photo_rotation_enabled,
   };
 }
 
@@ -66,7 +71,7 @@ function issueMessage(issue: WaitingIssue, over: number) {
     : `Over the limit by ${over}.`;
 }
 
-type Draft = { base: WorkstationWaiting; text: WaitingText };
+type Draft = { base: WaitingStatus; text: WaitingText };
 type Pending = "save" | "withdraw" | null;
 
 export function WaitingPage() {
@@ -83,7 +88,7 @@ export function WaitingPage() {
   const waiting = useQuery({
     queryKey: QUERY_KEY,
     queryFn: async ({ signal }) =>
-      unwrap<WorkstationWaiting>(await api.getWorkstationWaiting({ signal })),
+      unwrap<WaitingStatus>(await api.getWorkstationWaiting({ signal })),
     refetchInterval: LIST_POLL_MS,
   });
   const server = waiting.data;
@@ -99,7 +104,7 @@ export function WaitingPage() {
 
   const save = useMutation({
     mutationFn: async (body: WorkstationWaiting) =>
-      unwrap<WorkstationWaiting>(await api.setWorkstationWaiting(body)),
+      unwrap<WaitingStatus>(await api.setWorkstationWaiting(body)),
     onSuccess: (saved) => {
       queryClient.setQueryData(QUERY_KEY, saved);
       setEdits(null);
@@ -121,7 +126,7 @@ export function WaitingPage() {
     },
   });
 
-  function edit(field: WaitingField, value: string) {
+  function edit<K extends keyof WaitingText>(field: K, value: WaitingText[K]) {
     if (!server || !text) return;
     const start = draft ?? { base: server, text };
     setNote(null);
@@ -153,6 +158,7 @@ export function WaitingPage() {
         contest_name: server.contest_name,
         announcement_zh: "",
         announcement_en: "",
+        photo_rotation_enabled: server.photo_rotation_enabled,
       });
   }
 
@@ -233,6 +239,8 @@ export function WaitingPage() {
                     </dd>
                   </div>
                 ))}
+                <dt className="text-muted-foreground">Team photo rotation</dt>
+                <dd>{server.photo_rotation_enabled ? "On" : "Off"}</dd>
               </dl>
               <Button size="sm" variant="outline" onClick={loadLatest}>
                 Load latest
@@ -313,6 +321,12 @@ export function WaitingPage() {
                     </div>
                   );
                 })}
+                <RotationSwitch
+                  enabled={text.photo_rotation_enabled}
+                  onChange={(value) => edit("photo_rotation_enabled", value)}
+                  photoCount={server.photo_count}
+                  teamCount={server.team_count}
+                />
                 <p className="text-xs text-muted-foreground">
                   Each announcement is a single paragraph of plain text.
                   Surrounding spaces are removed when saved. Leaving both
@@ -356,6 +370,11 @@ export function WaitingPage() {
                     </dd>
                   </div>
                 ))}
+                <RotationReadOnly
+                  enabled={server.photo_rotation_enabled}
+                  photoCount={server.photo_count}
+                  teamCount={server.team_count}
+                />
                 <p className="text-xs text-muted-foreground">
                   Read-only. Only administrators can change the Waiting screen.
                 </p>

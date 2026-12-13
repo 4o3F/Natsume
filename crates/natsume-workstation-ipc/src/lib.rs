@@ -5,6 +5,8 @@ use zbus::Type;
 
 pub mod diagnostics;
 mod machine_identity;
+mod rotation;
+pub use rotation::WaitingRotation;
 
 pub use machine_identity::{
     HardwareIdentitySources, HardwareSourceStatus, MachineIdentityOutcome, MachineIdentityReport,
@@ -192,6 +194,7 @@ pub struct SessionUiSnapshot {
     pub screen: SessionScreenKind,
     pub team: Option<WaitingTeam>,
     pub announcement: Option<WaitingAnnouncement>,
+    pub rotation: WaitingRotation,
     pub logo_path: Option<String>,
     pub offline: bool,
     pub binding_error_code: Option<String>,
@@ -259,7 +262,7 @@ pub struct HomeResetProgress {
 pub const SESSION_AGENT_SINGLETON_RELATIVE_PATH: &str = "natsume/session-agent.lock";
 
 /// Breaking Session Agent registration contract. Both peers must match.
-pub const SESSION_AGENT_PROTOCOL_VERSION: u32 = 4;
+pub const SESSION_AGENT_PROTOCOL_VERSION: u32 = 5;
 
 pub const DEVICE1_SERVICE: &str = "org.natsume.Device1";
 pub const DEVICE1_PATH: &str = "/org/natsume/Device1";
@@ -444,7 +447,7 @@ mod tests {
     fn local_control_types_have_stable_dbus_signatures() {
         assert_eq!(
             <SessionUiSnapshot as Type>::SIGNATURE,
-            "(s(ss)tua(ssssssss)a(sss)asbasasat)"
+            "(s(ss)tua(ssssssss)a(sss)(basxx)asbasasat)"
         );
         assert_eq!(
             <GraphicalSessionObservation as Type>::SIGNATURE,

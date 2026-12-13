@@ -1,5 +1,5 @@
 use super::{ApiError, lifecycle::DeviceRecordState};
-use crate::component::runtime::{WaitingError, WorkstationWaiting};
+use crate::component::runtime::{WaitingError, WorkstationWaiting, WorkstationWaitingStatus};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
@@ -7,14 +7,14 @@ use axum::{
 
 pub(super) async fn read(
     State(state): State<DeviceRecordState>,
-) -> Result<Json<WorkstationWaiting>, ApiError> {
+) -> Result<Json<WorkstationWaitingStatus>, ApiError> {
     Ok(Json(state.device_control.waiting().await?))
 }
 
 pub(super) async fn replace(
     State(state): State<DeviceRecordState>,
     request: Result<Json<WorkstationWaiting>, JsonRejection>,
-) -> Result<Json<WorkstationWaiting>, ApiError> {
+) -> Result<Json<WorkstationWaitingStatus>, ApiError> {
     let Json(next) = request.map_err(|_| ApiError::invalid_request("invalid_waiting_body"))?;
     Ok(Json(state.device_control.replace_waiting(next).await?))
 }

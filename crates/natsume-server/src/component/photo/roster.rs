@@ -27,6 +27,10 @@ impl From<&[PhotoTeam]> for PhotoRoster {
 }
 
 impl PhotoRoster {
+    pub(super) fn single(id: String, account: String) -> Self {
+        Self(HashMap::from([(id, account)]))
+    }
+
     pub(super) fn account(&self, id: &str) -> Option<&str> {
         self.0.get(id).map(String::as_str)
     }

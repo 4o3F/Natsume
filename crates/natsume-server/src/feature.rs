@@ -215,7 +215,7 @@ fn assemble<R>(
         .merge(operator_feature.routes())
         .merge(provisioning_feature.routes())
         .merge(contest.routes())
-        .merge(photo.routes())
+        .merge(photo.routes(device_feature.device_control()))
         .merge(device_feature.routes())
         .merge(import_feature.routes());
     let print = Arc::clone(print_feature.component());

@@ -1481,7 +1481,7 @@ Daemon 独立处理展示：完整目标验证成功后立即发布文字，后�
 
 启动从匹配归属的缓存恢复并标离线；有效控制握手后仍须完整当前快照才能取消离线。断线保留画面；解绑先原子持久化空记录，再清除文字与图片选择；换绑立即显示新资料和默认图。HTTP/解码完成时重新验证展示代次、归属、Binding 和学校，旧下载不能覆盖新展示。缓存损坏降级为默认图或通用 waiting；缓存写入失败明确报错并关闭当前控制连接，不能声称已保存新状态。缓存不授予访问、不产生 Binding 输入，也不恢复控制 lease。
 
-SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 4，WSS 只接受 `natsume.control.v4`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
+SessionUiSnapshot 携带非秘密 WaitingTeam、在线公告、Daemon 管理的图片路径和 offline 标识。文字／图片更新推进 UI revision，由现有首帧观测确认；默认图也可正常 ready。Agent 失去 Device1 时保留队伍信息和图片，清除公告并撤销 Binding 输入，重连必须重新注册；快照及首帧均携带注册 lease ID，旧 lease 的帧不能确认新注册。RegisterSessionAgent 显式检查本地协议版本 5，WSS 只接受 `natsume.control.v4`；不提供旧协议适配。Client Deb 依赖 Noto CJK 字体。
 
 客户端全屏内容采用平面黑白网格：Binding 和诊断使用 1920×1440 浅色设计画布，Waiting 使用 1920×1080 深色画布，按实际窗口等比缩放并居中，不改变原生全屏尺寸确认。统一横向页头显示 Project Natsume、圆形头像和作者 ID 4o3F，离线文字与方形标记位于右上角。已绑定 Waiting 左侧展示学校 Logo、双语校名及大字号双语队名，右侧突出座位号；单一语言不重复显示，长名称可缩小字体、换行和滚动完整阅读，座位号保持独立可见。通用等待仍支持随包占位图。打包阶段从公开 Gravatar 资料拉取 512×512 头像，作为 Client Deb 的只读文件交付，Agent 仅在窗口创建时本地加载，不依赖运行时联网。保留原始头像像素，按当前设计画布缩放和窗口 DPI 对应的物理直径使用 Lanczos3 下采样；尺寸变化从原图重新生成，尺寸未变复用缓存，不累计缩小，不固定预缩为 56×56。页头竖向分隔线保持 32 个设计单位高，在 56 单位页头内垂直居中，不随布局拉伸。
 
@@ -1524,11 +1524,17 @@ Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP�
 
 管理员和查看员可通过 `GET /api/v2/workstation-environments` 查询基准和各设备样本。管理员通过 `PUT /api/v2/devices/{device_id}/environment-baseline` 回传确认过的客户端和模板版本。服务端校验当前连接样本完整、版本匹配且设备启用后，持久化固定基准。来源设备之后变化不会修改基准。无基准显示 no_baseline，有明确差异显示 different，未发现差异但信息不足显示 unknown，完整一致才显示 matches。
 
-#### Waiting 赛事名称和手动公告
+#### Waiting 赛事名称、手动公告与队伍合照
 
-管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name` 和两种语言的纯文本 `announcement_zh`、`announcement_en`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝控制字符，去掉首尾空白。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
+管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name`、两种语言的纯文本 `announcement_zh`、`announcement_en` 和默认关闭的全场开关 `photo_rotation_enabled`。响应还包含当前有效照片数 `photo_count` 和已分配座位的队伍数 `team_count`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝控制字符，去掉首尾空白。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
 
-配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项均为空时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。Daemon 与 Agent 必须同步升级到本地协议版本 4。
+配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项文字均为空且轮播关闭时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。Daemon 与 Agent 必须同步升级到本地协议版本 5。
+
+服务端在文字内容变化时保存公告起始时间，在发送快照前写入当前 Unix 毫秒时间。Daemon 用收包时间估算本机时差，首次连接和重连重新校准，后续忽略 30 毫秒以内的抖动。公告每 9 秒翻页，单独切换轮播开关保留公告进度。轮播以服务端 Unix 时间每 30 秒为一轮，身份页和照片页各占 15 秒，每段末尾 600 毫秒交叉淡化。只切换左侧内容，座位号、页头和公告保持位置。缺少合照时展示真实学校 Logo 及校名，两图都不可用时保留身份页。
+
+启用轮播后，控制快照附带已绑定队伍当前有效成品的 SHA-256 摘要。导入确认或审核完成后通知在线设备刷新，待审核的补拍不替换已生效照片。Daemon 仅在需要下载时通过固定 Control CA 的同源 HTTPS 请求 `GET /api/v2/photo/waiting-preview`。设备用已登记的 ML-DSA-65 控制密钥签署独立的预览请求，签名覆盖控制会话、设备、绑定、账号和照片摘要。请求头 `Authorization: Natsume-Device <设备编号>:<十六进制签名>` 不含照片路径。服务端查找在线会话，在同一读事务内核实开关、设备状态、当前公钥、座位和成品，重建签名内容并验证。响应前再次核对会话。签名仅对同一会话和同一份展示资料有效。
+
+服务端最多并行生成两张预览，验证原图后校正方向，最长边限制为 1440 像素，返回 JPEG 并禁止 HTTP 缓存。Daemon 将已验证尺寸的预览转成 PNG，保存在 `/var/lib/natsume-display/photos`。目录由 natsume 管理，通过访问控制列表授予 waiting 读取和遍历权限。断网保留本队展示，关闭、撤回、解绑或换队时清除旧图。下载或解码失败不阻塞工作站就绪。签名和控制私钥均不进入本地展示记录或 Agent 快照。
 
 #### 物理布局和设备分组
 
