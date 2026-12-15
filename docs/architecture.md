@@ -1533,7 +1533,7 @@ Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP�
 
 #### Waiting 赛事名称、手动公告与队伍合照
 
-管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name`、两种语言的纯文本 `announcement_zh`、`announcement_en` 和默认关闭的全场开关 `photo_rotation_enabled`。响应还包含当前有效照片数 `photo_count` 和已分配座位的队伍数 `team_count`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝控制字符，去掉首尾空白。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
+管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name`、两种语言的纯文本 `announcement_zh`、`announcement_en` 和默认关闭的全场开关 `photo_rotation_enabled`。响应还包含当前有效照片数 `photo_count` 和已分配座位的队伍数 `team_count`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝含控制字符的输入，写入前去掉首尾空白。读取时，服务端拒绝超长、含控制字符或带首尾空白的文本，轮播开关只接受整数 0 和 1。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
 
 配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项文字均为空且轮播关闭时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。
 

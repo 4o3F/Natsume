@@ -43,27 +43,35 @@ pub(super) fn read_waiting(
             waiting::contest_name,
             waiting::announcement_zh,
             waiting::announcement_en,
-            waiting::photo_rotation_enabled,
+            // Read the full SQLite integer before checking for 0 or 1.
+            waiting::photo_rotation_enabled.cast::<diesel::sql_types::BigInt>(),
             waiting::announcement_epoch_ms,
         ))
-        .first::<(i64, String, String, String, i32, i64)>(tx.connection())
+        .first::<(i64, String, String, String, i64, i64)>(tx.connection())
         .optional()?;
-    Ok(row
-        .map(
-            |(revision, contest_name, announcement_zh, announcement_en, enabled, epoch)| {
-                (
-                    WorkstationWaiting {
-                        revision,
-                        contest_name,
-                        announcement_zh,
-                        announcement_en,
-                        photo_rotation_enabled: enabled != 0,
-                    },
-                    epoch,
-                )
-            },
-        )
-        .unwrap_or_default())
+    let Some((revision, contest_name, announcement_zh, announcement_en, enabled, epoch)) = row
+    else {
+        return Ok(Default::default());
+    };
+    let settings = WorkstationWaiting {
+        revision,
+        contest_name,
+        announcement_zh,
+        announcement_en,
+        photo_rotation_enabled: match enabled {
+            0 => false,
+            1 => true,
+            _ => return Err(PersistenceError::invalid("waiting photo rotation flag")),
+        },
+    };
+    if !settings.valid_text()
+        || settings.contest_name.trim() != settings.contest_name
+        || settings.announcement_zh.trim() != settings.announcement_zh
+        || settings.announcement_en.trim() != settings.announcement_en
+    {
+        return Err(PersistenceError::invalid("waiting screen text"));
+    }
+    Ok((settings, epoch))
 }
 
 pub(super) fn save_waiting(
@@ -121,4 +129,113 @@ pub(super) fn photo_digest(
         .select(photos::image_sha256)
         .first(tx.connection())
         .optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::{Database, DatabaseConfig},
+        test_error::TestError,
+    };
+
+    async fn fixture() -> Result<(tempfile::TempDir, Database), TestError> {
+        let dir = tempfile::tempdir()?;
+        let database = Database::connect_and_migrate(&DatabaseConfig::new(
+            dir.path().join("waiting.db"),
+            true,
+        ))
+        .await?;
+        Ok((dir, database))
+    }
+
+    #[tokio::test]
+    async fn waiting_round_trips_trimmed_unicode_and_both_rotation_values() -> Result<(), TestError>
+    {
+        let (_dir, database) = fixture().await?;
+        let component = crate::component::runtime::RuntimeConfigComponent::new(database.clone());
+        let (mut current, _) = database.read(read_waiting).await?;
+        assert_eq!(current, WorkstationWaiting::default());
+        for enabled in [true, false] {
+            current.contest_name = format!(" {} ", "赛".repeat(126));
+            current.announcement_zh = "字".repeat(500);
+            current.announcement_en = " test ".into();
+            current.photo_rotation_enabled = enabled;
+            let saved = component.replace_waiting(current).await;
+            assert!(matches!(saved, Ok((_, true))), "{saved:?}");
+            (current, _) = database.read(read_waiting).await?;
+            assert_eq!(current.contest_name, "赛".repeat(126));
+            assert_eq!(current.announcement_zh, "字".repeat(500));
+            assert_eq!(current.announcement_en, "test");
+            assert_eq!(current.photo_rotation_enabled, enabled);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_rejects_invalid_persisted_text() -> Result<(), TestError> {
+        let (_dir, database) = fixture().await?;
+        database
+            .write(|tx| {
+                for (name, zh, en) in [
+                    ("赛".repeat(129), String::new(), String::new()),
+                    (String::new(), "中".repeat(501), String::new()),
+                    (String::new(), String::new(), "x".repeat(501)),
+                    ("contest".into(), "公告\n内容".into(), String::new()),
+                    (" padded ".into(), String::new(), String::new()),
+                ] {
+                    let settings = WorkstationWaiting {
+                        revision: 1,
+                        contest_name: name,
+                        announcement_zh: zh,
+                        announcement_en: en,
+                        photo_rotation_enabled: false,
+                    };
+                    save_waiting(tx, &settings, 1)?;
+                    assert!(read_waiting(tx).is_err_and(|error| error.is_invalid_data()));
+                }
+                Ok::<_, PersistenceError>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_rejects_corrupt_rotation_flag() -> Result<(), TestError> {
+        use diesel::{
+            connection::SimpleConnection as _,
+            expression::IntoSql as _,
+            sql_types::{BigInt, Integer},
+        };
+        let (_dir, database) = fixture().await?;
+        database
+            .write(|tx| {
+                let settings = WorkstationWaiting {
+                    revision: 1,
+                    ..WorkstationWaiting::default()
+                };
+                save_waiting(tx, &settings, 1)?;
+                // Simulate corruption that ordinary writes cannot introduce.
+                tx.connection()
+                    .batch_execute("PRAGMA ignore_check_constraints = ON")?;
+                let truncated_to_zero = 1_i64 << 32;
+                for flag in [2, truncated_to_zero, truncated_to_zero + 1] {
+                    diesel::update(waiting::table.find(1))
+                        .set(
+                            waiting::photo_rotation_enabled
+                                .eq(flag.into_sql::<BigInt>().fallible_cast::<Integer>()),
+                        )
+                        .execute(tx.connection())?;
+                    assert!(
+                        read_waiting(tx).is_err_and(|error| error.is_invalid_data()),
+                        "flag = {flag}"
+                    );
+                }
+                tx.connection()
+                    .batch_execute("PRAGMA ignore_check_constraints = OFF")?;
+                Ok::<_, PersistenceError>(())
+            })
+            .await?;
+        Ok(())
+    }
 }
