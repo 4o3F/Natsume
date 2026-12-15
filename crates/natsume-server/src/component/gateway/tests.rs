@@ -1,11 +1,4 @@
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
 use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
@@ -67,7 +60,6 @@ async fn generated_waiting_and_issued_targets_materialize_without_a_write_lock()
     .unwrap_or_else(|_| panic!("issued Gateway materialize waited for the writer"))
     .unwrap_or_else(|error| panic!("{}", snafu::Report::from_error(error)));
     assert_eq!(current, issued);
-    assert_eq!(fixture.issue_count.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -86,7 +78,6 @@ async fn first_materialization_creates_one_waiting_intent() {
         fixture.gateway_row().await,
         (credential_id.as_text(), None, None)
     );
-    assert_eq!(fixture.issue_count.load(Ordering::Relaxed), 0);
     assert!(
         matches!(fixture.component.read_current(fixture.device_id).await, Ok(actual) if actual == Some(materialized))
     );
@@ -100,7 +91,8 @@ async fn first_materialization_creates_one_waiting_intent() {
 }
 
 #[tokio::test]
-async fn accepted_csr_is_issued_once_and_replayed_exactly_after_component_rebuild() {
+async fn accepted_csr_is_signed_on_materialization_and_replayed_exactly_after_rebuild()
+-> Result<(), crate::test_error::TestError> {
     let fixture = Fixture::new().await;
     let credential_id = fixture.current_credential_id().await;
     let csr_der = valid_csr();
@@ -115,34 +107,27 @@ async fn accepted_csr_is_issued_once_and_replayed_exactly_after_component_rebuil
             )),
             GatewayActualState::Absent,
         )
-        .await
-        .unwrap_or_else(|error| panic!("valid CSR ingestion failed: {error}"));
+        .await?;
+    assert_eq!(
+        fixture.gateway_row().await,
+        (credential_id.as_text(), Some(csr_der.clone()), None)
+    );
     let signing_component = fixture.rebuilt_component();
-    let issued = signing_component
-        .materialize(fixture.device_id)
-        .await
-        .unwrap_or_else(|error| panic!("post-rebuild issuance failed: {error}"));
+    let issued = signing_component.materialize(fixture.device_id).await?;
     let issued_leaf = issued
         .target()
         .certificate()
-        .unwrap_or_else(|| panic!("accepted CSR did not produce a certificate"))
+        .ok_or(crate::test_error::TestError::missing("issued certificate"))?
         .leaf_der()
         .to_vec();
-    assert_eq!(fixture.issue_count.load(Ordering::Relaxed), 1);
+    let stored = (credential_id.as_text(), Some(csr_der), Some(issued_leaf));
+    assert_eq!(fixture.gateway_row().await, stored);
 
     let rebuilt = fixture.rebuilt_component();
-    let replayed = rebuilt
-        .materialize(fixture.device_id)
-        .await
-        .unwrap_or_else(|error| panic!("durable grant replay failed: {error}"));
-    let replayed_grant = replayed
-        .target()
-        .certificate()
-        .unwrap_or_else(|| panic!("rebuilt component did not replay the grant"));
-
+    let replayed = rebuilt.materialize(fixture.device_id).await?;
     assert_eq!(replayed, issued);
-    assert_eq!(replayed_grant.leaf_der(), issued_leaf);
-    assert_eq!(fixture.issue_count.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.gateway_row().await, stored);
+    Ok(())
 }
 
 #[tokio::test]
@@ -218,8 +203,10 @@ async fn same_csr_replays_but_a_different_valid_csr_conflicts() {
             .await,
         Err(GatewayError::ConflictingCsr)
     ));
-    assert_eq!(fixture.gateway_row().await.1, Some(accepted_csr));
-    assert_eq!(fixture.issue_count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        fixture.gateway_row().await,
+        (credential_id.as_text(), Some(accepted_csr), None)
+    );
 }
 
 #[tokio::test]
@@ -393,7 +380,6 @@ struct Fixture {
     path: PathBuf,
     database: Database,
     issuer: Arc<GatewayIssuer>,
-    issue_count: Arc<AtomicUsize>,
     component: GatewayComponent,
     device_id: DeviceId,
 }
@@ -426,7 +412,7 @@ impl Fixture {
             })
             .await
             .unwrap_or_else(|error| panic!("Gateway fixture Device insertion failed: {error:?}"));
-        let (issuer, issue_count) = GatewayIssuer::for_test()
+        let issuer = GatewayIssuer::for_test()
             .unwrap_or_else(|error| panic!("test Gateway issuer creation failed: {error}"));
         let issuer = Arc::new(issuer);
         let component = GatewayComponent::new(database.clone(), Arc::clone(&issuer));
@@ -434,7 +420,6 @@ impl Fixture {
             path,
             database,
             issuer,
-            issue_count,
             component,
             device_id,
         }

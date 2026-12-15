@@ -79,7 +79,7 @@ impl GatewayComponent {
     #[cfg(test)]
     pub(crate) fn for_test(database: Database) -> Result<Self, GatewayLoadError> {
         GatewayIssuer::for_test()
-            .map(|(issuer, _)| Self::new(database, Arc::new(issuer)))
+            .map(|issuer| Self::new(database, Arc::new(issuer)))
             .map_err(map_load_error)
     }
 
