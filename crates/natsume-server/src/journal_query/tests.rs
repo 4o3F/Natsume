@@ -18,6 +18,7 @@ use uuid::Uuid;
 pub(crate) struct Fixture {
     /// Owns the isolated business and journal files for the full scenario.
     pub(crate) directory: tempfile::TempDir,
+    database: Database,
     /// Emitter shared with the fixture's journal reader and writer.
     pub(crate) journal: crate::journal::Journal,
     /// Mounted production routes over the same feature instances.
@@ -62,11 +63,13 @@ impl Fixture {
             },
         );
         ready(&journal).await?;
-        let features =
-            crate::feature::tests::ServerFixture::new(database, directory.path().join("documents"))
-                .logos(directory.path().join("logos"))
-                .journal(journal)
-                .build_with_features()?;
+        let features = crate::feature::tests::ServerFixture::new(
+            database.clone(),
+            directory.path().join("documents"),
+        )
+        .logos(directory.path().join("logos"))
+        .journal(journal)
+        .build_with_features()?;
         let loaded = features.loaded;
         let feature = features.journal;
         let application = loaded.http_router(std::path::Path::new("/nonexistent/journal-web"));
@@ -94,6 +97,7 @@ impl Fixture {
         Ok(Self {
             runtime: loaded.runtime,
             directory,
+            database,
             journal: loaded.journal,
             application,
             feature,
@@ -125,6 +129,18 @@ impl Fixture {
     pub(crate) async fn seed(&self, rows: Vec<SeedEvent>) -> Result<(), TestError> {
         seed_events(self.runtime.journal(), rows).await
     }
+    async fn report(&self, from: i64, to: i64) -> Result<report::WorkstationReport, TestError> {
+        report::WorkstationReportQuery {
+            journal: self.feature.query().clone(),
+            database: self.database.clone(),
+        }
+        .report(from, to)
+        .await
+        .map_err(|error| match error {
+            report::ReportError::Journal { source } => source.into(),
+            report::ReportError::Persistence { source } => source.into(),
+        })
+    }
     fn filter(&self) -> Filter {
         Filter {
             device_id: Some(self.device_id),
@@ -134,6 +150,95 @@ impl Fixture {
     fn session() -> SessionId {
         SessionId::from_lease(Uuid::now_v7())
     }
+}
+
+#[tokio::test]
+async fn report_uses_intersecting_persisted_gaps_across_boots() -> Result<(), TestError> {
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let f = Fixture::new().await?;
+    let pause = || {
+        Event::JournalPaused(JournalPaused {
+            reason: PauseReason::DiskBudget,
+        })
+    };
+    let dropped = |category, since| {
+        Event::JournalDropped(JournalDropped {
+            category,
+            count: 1,
+            since,
+        })
+    };
+    // Keep the pause and its resume on different marker pages.
+    let mut rows = vec![f.row(10, pause())];
+    rows.extend((1..PAGE_CAP).map(|_| f.row(20, dropped(Category::Auth, 20))));
+    rows.extend([
+        f.row(30, Event::JournalResumed(JournalResumed {})),
+        f.row(40, dropped(Category::Auth, 35)),
+        f.row(50, dropped(Category::Audit, 45)),
+        f.row(70, dropped(Category::Device, 60)),
+        f.row(90, dropped(Category::Journal, 80)),
+        f.row(100, pause()),
+    ]);
+    let previous_boot = Uuid::now_v7();
+    for row in &mut rows {
+        row.boot_id = previous_boot;
+    }
+    f.seed(rows).await?;
+    for (from, to, loss) in [
+        (0, 9, false),
+        (15, 25, true),
+        (30, 30, true),
+        (31, 59, false),
+        (55, 60, true),
+        (70, 70, true),
+        (71, 79, false),
+        (82, 83, true),
+        (91, 99, false),
+        (110, 120, true),
+    ] {
+        let report = f.report(from, to).await?;
+        assert_eq!(report.journal.dropped_total, 0);
+        assert_eq!(report.observed_from, None);
+        assert_eq!(report.observed_to, None);
+        assert_eq!(
+            report
+                .missing
+                .iter()
+                .any(|reason| reason == "journal_loss_or_unavailable"),
+            loss,
+            "window [{from}, {to}]"
+        );
+    }
+    f.runtime.shutdown_journal().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn report_keeps_current_auth_drops_separate_from_historical_loss() -> Result<(), TestError> {
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let f = Fixture::new().await?;
+    f.seed(vec![f.row(
+        10,
+        Event::LeaseAttached(LeaseAttached {
+            session_id: Fixture::session(),
+        }),
+    )])
+    .await?;
+    f.runtime.shutdown_journal().await;
+    f.journal.emit(
+        Event::AuthSucceeded(AuthSucceeded {}),
+        JournalContext::default(),
+    );
+    let report = f.report(10, 10).await?;
+    assert_eq!(report.journal.dropped_total, 1);
+    assert_eq!(report.observed_from, Some(10));
+    assert!(
+        !report
+            .missing
+            .iter()
+            .any(|reason| reason == "journal_loss_or_unavailable")
+    );
+    Ok(())
 }
 
 #[tokio::test]

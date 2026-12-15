@@ -1419,7 +1419,7 @@ Import预览token仅保留在创建它的当前前端会话内，页面刷新或
 
 `events`支持重复的`category[]`／`kind[]`／`severity[]`、device、字面seat prefix、actor、operation、request和Unix-ms `from`／`to`过滤。每个读事务最多1000行，默认500，结果按ID降序；一般页以limit+1做lookahead，请求1000行时将额外ID探测放在另一短只读事务，保持事务行数上限；`before`翻旧页，`after`取头部增量；`has_more`时用`next_before`及相同after下界继续，避免一次新增超过500条时漏页。响应附writer可用性、暂停、分类丢弃的总数／起点、保留边界与main在tracing初始化后、Tokio及其他线程启动前捕获的UTC offset（分钟；失败仅在启动时告警一次并退回UTC，响应不再向OS查询）。业务显示名按页批量解析；不把尝试登录名当显示名。不可解码行只返回有界`Unreadable{id,kind}`，未知kind归一为unknown，不返回原始JSON或损坏的common columns。
 
-时间线以ID保持因果顺序，回溯窗口前最近的lease开启／终止及必要的binding、pause快照，再分别通过device/ID索引读取设备行、通过kind/ID索引读取全局journal kinds，并按ID有序合并、去重，保持统一cursor及high-water；不使用device OR category全表扫描。Disconnect、replace旧lease、ActorStopped关闭对应session；新boot／ServerStopping只给未知终点的上界，不伪造精确断开。无终止记录的末次session仅在LiveLeaseView确认同一session仍在线时标ongoing，否则unknown；窗口前已结束的不复活。anchor同样受已捕获high-water约束；检测到窗口前的ID顺序时间回拨或不可读证据时从保留起点保守回溯。迟到终止按session关联，可修正旧区间的未知原因；无session的ActorStopped不关闭当前lease。扫描时丢弃窗口外已完成区间和gap，每请求最多保留最近500个session与500个gap，超出时首个保留session标truncated_start，不声称返回完整窗口历史。返回保留裁剪、丢弃、暂停和不可读缺口，窗口截断标记及墙钟回拨标记；负时长钳为零，未知终点的duration为空。座位只取Binding提交快照，不读取当前座位来补历史。
+时间线以ID保持因果顺序，回溯窗口前最近的lease开启／终止及必要的binding、pause快照，再分别通过device/ID索引读取设备行、通过kind/ID索引读取全局journal kinds，并按ID有序合并、去重，保持统一cursor及high-water；不使用device OR category全表扫描。Disconnect、replace旧lease、ActorStopped关闭对应session；新boot／ServerStopping只给未知终点的上界，不伪造精确断开。无终止记录的末次session仅在LiveLeaseView确认同一session仍在线时标ongoing，否则unknown；窗口前已结束的不复活。anchor同样受已捕获high-water约束；检测到窗口前的ID顺序时间回拨或不可读证据时从保留起点保守回溯。迟到终止按session关联，可修正旧区间的未知原因；无session的ActorStopped不关闭当前lease。服务端固定日志读取上界时，将查询窗口的结束时间限制在当前时刻以内。扫描时先排除窗口结束后才开始的session、可确定在窗口开始前已结束的session和窗口外的gap，再按因果顺序保留最近500个session与500个gap，超出时首个保留session标truncated_start，不声称返回完整窗口历史。返回保留裁剪、丢弃、暂停和不可读缺口，窗口截断标记及墙钟回拨标记；负时长钳为零，未知终点的duration为空。座位只取Binding提交快照，不读取当前座位来补历史。
 
 设备概要仅按kind索引扫描窗口内连接终止事实；设备ID元数据按device索引有界分页，最后连接／终止时间按每设备最新事实作有界查询，不加载全量device类payload历史。
 
@@ -1571,7 +1571,7 @@ Daemon 在系统总线服务 `org.natsume.Device1` 上提供对象 `/org/natsume
 
 #### 赛事技术报告
 
-管理员通过 `GET /api/v2/workstation-report?from=…&to=…` 查询包含两端的 Unix 毫秒区间。服务端固定日志读取上界并分页扫描，返回可读设备事件的最早和最晚时间、日志健康状态、时区和缺失原因。设备按断连事件计数。Home 从 Resetting 转为 Steady 才计一次重置确认，转为 RecoveryRequired 计一次失败。快速重置可能在一次执行中完成，未上报中间状态时无法从日志计入确认次数。设备缺少事件时标记 `observed=false`。
+管理员通过 `GET /api/v2/workstation-report?from=…&to=…` 查询包含两端的 Unix 毫秒区间。服务端固定日志读取上界并分页扫描，返回可读设备事件的最早和最晚时间、日志健康状态、时区和缺失原因。`journal` 返回当前进程的写入状态和本次启动以来的丢弃计数。服务端按日志编号读取已保存的暂停、恢复和丢弃标记。暂停区间从暂停时开始，恢复时结束。丢弃区间从 `since` 延续到丢弃标记的发生时间。暂停区间或 `device`、`journal` 类事件的丢弃区间与查询区间相交时，`missing` 包含 `journal_loss_or_unavailable`。设备按断连事件计数。Home 从 Resetting 转为 Steady 才计一次重置确认，转为 RecoveryRequired 计一次失败。快速重置可能在一次执行中完成，未上报中间状态时无法从日志计入确认次数。设备缺少事件时标记 `observed=false`。
 
 换机事务在 `workstation_replacements` 中保存服务端时间。旧记录缺少时间时仅返回全库缺失数量。批次按提交时间筛选，缺少持久化完成时间时 `completed_at_unix_ms` 为 null。日志不可用返回 503。
 

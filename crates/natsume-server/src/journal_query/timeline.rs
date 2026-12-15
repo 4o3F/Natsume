@@ -40,6 +40,16 @@ pub(crate) enum SessionEnd {
     Ongoing,
 }
 
+impl SessionEnd {
+    fn upper_bound(&self) -> Option<i64> {
+        match self {
+            Self::Disconnected { at, .. } => Some(*at),
+            Self::Unknown { no_later_than } => *no_later_than,
+            Self::Ongoing => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, specta::Type)]
 pub(crate) struct TimelineSession {
     /// Lease identity from a typed attach or replacement event.
@@ -91,6 +101,36 @@ pub(crate) struct TimelineGap {
     pub(crate) to: Option<i64>,
 }
 
+impl TimelineGap {
+    fn intersects(&self, from: i64, to: i64) -> bool {
+        self.from <= to && self.to.is_none_or(|end| end >= from)
+    }
+
+    fn from_marker(event: &Event, at: i64, pause: &mut Option<i64>) -> Option<Self> {
+        match event {
+            Event::JournalDropped(drop)
+                if matches!(drop.category, Category::Device | Category::Journal) =>
+            {
+                Some(Self {
+                    kind: GapKind::Dropped,
+                    from: drop.since,
+                    to: Some(at),
+                })
+            }
+            Event::JournalPaused(_) => {
+                *pause = Some(at);
+                None
+            }
+            Event::JournalResumed(_) => pause.take().map(|from| Self {
+                kind: GapKind::Paused,
+                from,
+                to: Some(at),
+            }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, specta::Type)]
 pub(crate) struct DeviceTimeline {
     /// Device requested by the authenticated operator.
@@ -104,6 +144,43 @@ pub(crate) struct DeviceTimeline {
 }
 
 impl JournalQuery {
+    pub(super) async fn has_recorded_loss(
+        &self,
+        from: i64,
+        to: i64,
+        high_water: Option<i64>,
+    ) -> Result<bool, QueryError> {
+        // Pauses can start before the window and drops can be reported after it.
+        let mut request = ReadRequest {
+            filter: Filter {
+                kinds: vec![
+                    "journal_dropped".into(),
+                    "journal_paused".into(),
+                    "journal_resumed".into(),
+                ],
+                ..Filter::default()
+            },
+            high_water,
+            ..ReadRequest::default()
+        };
+        let mut pause = None;
+        loop {
+            let page = self.scan_page(&mut request).await?;
+            for record in page.records {
+                if let JournalRecord::Readable { header, details } = record
+                    && let Some(gap) =
+                        TimelineGap::from_marker(&details.event, header.occurred_at_ms, &mut pause)
+                    && gap.intersects(from, to)
+                {
+                    return Ok(true);
+                }
+            }
+            if !page.has_more {
+                return Ok(pause.is_some_and(|start| start <= to));
+            }
+        }
+    }
+
     /// Reconstructs windowed sessions from causal facts and a final live-lease sample.
     pub(crate) async fn timeline(
         &self,
@@ -115,6 +192,8 @@ impl JournalQuery {
             return Err(QueryError::Invalid);
         }
         let bounds = self.reader.bounds().await?;
+        // Use the same upper bound for capacity decisions and visible durations.
+        let to = to.min(super::now_ms());
         let baseline = self
             .timeline_baseline(device_id, from, bounds.high_water)
             .await?;
@@ -136,7 +215,6 @@ impl JournalQuery {
                 break;
             }
         }
-        reconstruction.to = reconstruction.to.min(super::now_ms());
         let live = self.live.session(device_id).await.map(SessionId::value);
         let result = reconstruction.finish(live);
         Ok(DeviceTimeline {
@@ -471,12 +549,17 @@ impl Reconstruction {
         }
     }
 
-    fn completed_outside_window(&self, session: &TimelineSession) -> bool {
-        matches!(session.end, SessionEnd::Disconnected { at, .. } if session.started_at > self.to || at.max(session.started_at) < self.from)
+    fn outside_window(&self, session: &TimelineSession) -> bool {
+        self.from > self.to
+            || session.started_at > self.to
+            || session
+                .end
+                .upper_bound()
+                .is_some_and(|at| at.max(session.started_at) < self.from)
     }
 
     fn retain_session(&mut self, session: TimelineSession) {
-        if self.completed_outside_window(&session) {
+        if self.outside_window(&session) {
             return;
         }
         if self.sessions.len() == MAX_TIMELINE_SESSIONS {
@@ -487,7 +570,7 @@ impl Reconstruction {
     }
 
     fn retain_gap(&mut self, mut gap: TimelineGap) {
-        if gap.from > self.to || gap.to.is_some_and(|at| at < self.from) {
+        if !gap.intersects(self.from, self.to) {
             return;
         }
         gap.from = gap.from.max(self.from);
@@ -516,7 +599,7 @@ impl Reconstruction {
             && matches!(self.sessions[index].end, SessionEnd::Unknown { .. })
         {
             self.sessions[index].end = end;
-            if self.completed_outside_window(&self.sessions[index]) {
+            if self.outside_window(&self.sessions[index]) {
                 self.sessions.remove(index);
             }
         }
@@ -615,26 +698,11 @@ impl Reconstruction {
                     current.seat_code = None;
                 }
             }
-            Event::JournalDropped(event) => {
-                if matches!(event.category, Category::Device | Category::Journal) {
-                    self.retain_gap(TimelineGap {
-                        kind: GapKind::Dropped,
-                        from: event.since.max(self.from),
-                        to: Some(at.min(self.to)),
-                    });
+            event => {
+                if let Some(gap) = TimelineGap::from_marker(&event, at, &mut self.pause) {
+                    self.retain_gap(gap);
                 }
             }
-            Event::JournalPaused(_) => self.pause = Some(at),
-            Event::JournalResumed(_) => {
-                if let Some(from) = self.pause.take() {
-                    self.retain_gap(TimelineGap {
-                        kind: GapKind::Paused,
-                        from: from.max(self.from),
-                        to: Some(at.min(self.to)),
-                    });
-                }
-            }
-            _ => {}
         }
     }
 
@@ -652,17 +720,10 @@ impl Reconstruction {
                 to: None,
             });
         }
-        self.sessions.retain_mut(|session| {
-            let end = match session.end {
-                SessionEnd::Disconnected { at, .. } => Some(at),
-                SessionEnd::Unknown { no_later_than } => no_later_than,
-                SessionEnd::Ongoing => None,
-            };
+        for session in &mut self.sessions {
+            let end = session.end.upper_bound();
             let end_at = end.unwrap_or(self.to);
             let clock_back = end.is_some_and(|at| at < session.started_at);
-            if session.started_at > self.to || end_at.max(session.started_at) < self.from {
-                return false;
-            }
             session.visible_from = session.started_at.max(self.from);
             session.visible_to = end_at.min(self.to).max(session.visible_from);
             session.duration_ms = if matches!(session.end, SessionEnd::Unknown { .. }) {
@@ -678,8 +739,7 @@ impl Reconstruction {
             session.imprecise = clock_back;
             session.truncated_start = session.started_at < self.from;
             session.truncated_end = end.is_none_or(|at| at > self.to);
-            true
-        });
+        }
         self.gaps
             .retain(|gap| gap.from <= self.to && gap.to.is_none_or(|at| at >= self.from));
         if self.history_truncated
