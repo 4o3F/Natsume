@@ -285,15 +285,29 @@ fn interrupted_updates_replay_without_losing_old_notification_origin() {
 }
 
 #[test]
-fn root_group_writable_parent_is_trusted_but_other_users_are_not() {
-    let dir = fixture();
-    fs::set_permissions(dir.path().join("etc"), fs::Permissions::from_mode(0o775))
-        .unwrap_or_else(|e| panic!("mode: {e}"));
-    apply(dir.path(), "gateway.test");
-    fs::set_permissions(dir.path().join("etc"), fs::Permissions::from_mode(0o777))
-        .unwrap_or_else(|e| panic!("mode: {e}"));
-    match configure(dir.path(), "gateway.test") {
-        Err(ResourceControlError::Rejected(message)) => assert!(message.starts_with("/etc:")),
-        result => panic!("expected parent rejection: {result:?}"),
+fn gateway_rejects_writable_parents_before_any_replacement()
+-> Result<(), crate::home::cleanup::tests::TestError> {
+    for relative in [
+        "etc",
+        "etc/firefox",
+        "etc/firefox/policies",
+        "etc/natsume",
+        "",
+    ] {
+        let dir = fixture();
+        let root = dir.path();
+        let before = [HOSTS, POLICY, SUBMIT].map(|path| text(root, path));
+        for mode in [0o775, 0o777] {
+            fs::set_permissions(root.join(relative), fs::Permissions::from_mode(mode))?;
+            assert!(
+                matches!(
+                    configure(root, "gateway.test"),
+                    Err(ResourceControlError::Rejected(_))
+                ),
+                "accepted writable parent {relative:?} with mode {mode:o}"
+            );
+            assert_eq!(before, [HOSTS, POLICY, SUBMIT].map(|path| text(root, path)));
+        }
     }
+    Ok(())
 }

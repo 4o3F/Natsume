@@ -1,6 +1,7 @@
 //! Fixed native reset scope. Runs synchronously under the closed PAM window;
 //! no worker or controlled-UID child may outlive the maintenance guard.
 use std::{
+    ffi::CStr,
     fs::{self, File},
     io::Read as _,
     os::unix::fs::MetadataExt as _,
@@ -10,10 +11,13 @@ use std::{
 };
 
 use natsume_workstation_ipc::ResourceControlError;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with,
+};
 use snafu::{ResultExt as _, Snafu, ensure};
 
 const COMPLETION: &str = "cleanup-complete";
+const QUARANTINE: &str = ".natsume-cleanup";
 const SCOPES: [&str; 4] = ["tmp", "var/tmp", "run/lock", "var/crash"];
 
 #[derive(Debug, Snafu)]
@@ -50,13 +54,20 @@ fn trusted(metadata: &fs::Metadata, owner: u32) -> bool {
     metadata.uid() == owner && metadata.mode() & 0o022 == 0
 }
 
-fn policy(root: &Path, owner: u32) -> Result<()> {
-    let mut directory = File::open(root).context(IoSnafu)?;
+fn trusted_directory(root: &Path, relative: &str, owner: u32) -> Result<File> {
+    let mut directory = File::from(
+        rustix::fs::open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context(DescriptorSnafu)?,
+    );
     ensure!(
         trusted(&directory.metadata().context(IoSnafu)?, owner),
         UnsafeSnafu
     );
-    for component in ["etc", "natsume"] {
+    for component in relative.split('/') {
         directory = File::from(
             openat2(
                 &directory,
@@ -72,6 +83,22 @@ fn policy(root: &Path, owner: u32) -> Result<()> {
             UnsafeSnafu
         );
     }
+    Ok(directory)
+}
+
+pub(super) fn require_state_directory(
+    root: &Path,
+) -> std::result::Result<(), ResourceControlError> {
+    boundary(trusted_directory(
+        root,
+        super::STATE_RELATIVE_PATH,
+        rustix::process::geteuid().as_raw(),
+    ))
+    .map(drop)
+}
+
+fn policy(root: &Path, owner: u32) -> Result<()> {
+    let directory = trusted_directory(root, "etc/natsume", owner)?;
     let mut file = File::from(
         openat2(
             &directory,
@@ -155,9 +182,129 @@ struct CleanupCounts {
     removed_bytes: u64,
 }
 
+fn open_object(directory: &File, name: &CStr) -> Result<File> {
+    openat2(
+        directory,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map(File::from)
+    .context(DescriptorSnafu)
+}
+
+struct CleanupScope {
+    directory: File,
+    quarantine: File,
+    quarantine_metadata: fs::Metadata,
+}
+
+impl CleanupScope {
+    fn prepare(directory: File, owner: u32) -> Result<Self> {
+        let parent = directory.metadata().context(IoSnafu)?;
+        ensure!(
+            parent.uid() == owner && (parent.mode() & 0o022 == 0 || parent.mode() & 0o1000 != 0),
+            UnsafeSnafu
+        );
+        // Keep this root-owned directory across resets. Its parent may be shared.
+        let created = match rustix::fs::mkdirat(&directory, QUARANTINE, Mode::RWXU) {
+            Ok(()) => true,
+            Err(rustix::io::Errno::EXIST) => false,
+            Err(source) => return Err(Error::Descriptor { source }),
+        };
+        let quarantine = File::from(
+            openat2(
+                &directory,
+                QUARANTINE,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .context(DescriptorSnafu)?,
+        );
+        if created {
+            // A setgid scope such as /var/crash passes that bit to new directories.
+            rustix::fs::fchmod(&quarantine, Mode::RWXU).context(DescriptorSnafu)?;
+        }
+        let quarantine_metadata = quarantine.metadata().context(IoSnafu)?;
+        ensure!(
+            quarantine_metadata.uid() == owner
+                && quarantine_metadata.mode() & 0o7777 == 0o700
+                && quarantine_metadata.dev() == parent.dev(),
+            UnsafeSnafu
+        );
+        // Never overwrite or silently skip an object retained after a failed reset.
+        for entry in Dir::read_from(&quarantine).context(DescriptorSnafu)? {
+            let entry = entry.context(DescriptorSnafu)?;
+            ensure!(
+                entry.file_name() == c"." || entry.file_name() == c"..",
+                UnsafeSnafu
+            );
+        }
+        Ok(Self {
+            directory,
+            quarantine,
+            quarantine_metadata,
+        })
+    }
+
+    fn remove(&self, parent: &File, name: &CStr, expected: &fs::Metadata) -> Result<()> {
+        ensure!(
+            expected.dev() == self.quarantine_metadata.dev(),
+            UnsafeSnafu
+        );
+        // The maintenance lock serializes this single slot. Pin the original
+        // inode in the caller until the moved entry has been checked.
+        let isolated = c"entry";
+        renameat_with(
+            parent,
+            name,
+            &self.quarantine,
+            isolated,
+            RenameFlags::NOREPLACE,
+        )
+        .context(DescriptorSnafu)?;
+        let result = (|| {
+            let object = open_object(&self.quarantine, isolated)?;
+            let actual = object.metadata().context(IoSnafu)?;
+            ensure!(
+                actual.dev() == expected.dev()
+                    && actual.ino() == expected.ino()
+                    && actual.uid() == expected.uid(),
+                UnsafeSnafu
+            );
+            let flags = if actual.is_dir() {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            rustix::fs::unlinkat(&self.quarantine, isolated, flags).context(DescriptorSnafu)
+        })();
+        if result.is_err()
+            && let Err(source) = renameat_with(
+                &self.quarantine,
+                isolated,
+                parent,
+                name,
+                RenameFlags::NOREPLACE,
+            )
+        {
+            tracing::error!(%source, "native reset object retained in quarantine after restoration failed");
+        }
+        result
+    }
+
+    fn clean(&self, uid: u32, deadline: Instant, counts: &mut CleanupCounts) -> Result<()> {
+        walk(self, &self.directory, uid, false, true, deadline, counts)?;
+        self.quarantine.sync_all().context(IoSnafu)
+    }
+}
+
 // NO_XDEV rejects even same-device bind mounts. Every lookup is relative to an
 // already-open directory, never a contestant-provided path or symlink target.
 fn walk(
+    scope: &CleanupScope,
     directory: &File,
     uid: u32,
     removing: bool,
@@ -173,17 +320,13 @@ fn walk(
         if name == c"." || name == c".." {
             continue;
         }
-        let object = File::from(
-            openat2(
-                directory,
-                name,
-                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-            )
-            .context(DescriptorSnafu)?,
-        );
+        let object = open_object(directory, name)?;
         let metadata = object.metadata().context(IoSnafu)?;
+        if metadata.dev() == scope.quarantine_metadata.dev()
+            && metadata.ino() == scope.quarantine_metadata.ino()
+        {
+            continue;
+        }
         let owned = metadata.uid() == uid;
         ensure!(!removing || owned, UnsafeSnafu);
         ensure!(!owned || safe_to_remove, UnsafeSnafu);
@@ -210,26 +353,19 @@ fn walk(
                 (actual.dev(), actual.ino()) == (metadata.dev(), metadata.ino()),
                 UnsafeSnafu
             );
-            walk(&child, uid, removing || owned, safe_child, deadline, counts)?;
+            walk(
+                scope,
+                &child,
+                uid,
+                removing || owned,
+                safe_child,
+                deadline,
+                counts,
+            )?;
         }
         if owned {
-            // Reject a replacement between enumeration and removal. The closed
-            // UID/PAM boundary prevents contestant races; shared sticky roots
-            // and nonwritable directories exclude other unprivileged renames.
-            let actual = rustix::fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                .context(DescriptorSnafu)?;
-            ensure!(
-                actual.st_ino == metadata.ino()
-                    && actual.st_dev == metadata.dev()
-                    && actual.st_uid == uid,
-                UnsafeSnafu
-            );
-            let flags = if metadata.is_dir() {
-                AtFlags::REMOVEDIR
-            } else {
-                AtFlags::empty()
-            };
-            rustix::fs::unlinkat(directory, name, flags).context(DescriptorSnafu)?;
+            before(deadline)?;
+            scope.remove(directory, name, &metadata)?;
             counts.removed_entries = counts.removed_entries.saturating_add(1);
             if metadata.is_file() {
                 counts.removed_bytes = counts.removed_bytes.saturating_add(metadata.len());
@@ -244,7 +380,7 @@ fn walk(
     Ok(())
 }
 
-fn scope(root: &Path, relative: &str) -> Result<Option<File>> {
+fn scope(root: &Path, relative: &str, owner: u32) -> Result<Option<CleanupScope>> {
     let mut directory = File::open(root).context(IoSnafu)?;
     let components: Vec<_> = relative.split('/').collect();
     for (index, component) in components.iter().enumerate() {
@@ -264,15 +400,25 @@ fn scope(root: &Path, relative: &str) -> Result<Option<File>> {
             Err(source) => return Err(Error::Descriptor { source }),
         };
         directory = File::from(fd);
-        let metadata = directory.metadata().context(IoSnafu)?;
-        ensure!(
-            metadata.uid() == 0
-                && (metadata.mode() & 0o022 == 0
-                    || (index + 1 == components.len() && metadata.mode() & 0o1000 != 0)),
-            UnsafeSnafu
-        );
+        if index + 1 < components.len() {
+            ensure!(
+                trusted(&directory.metadata().context(IoSnafu)?, owner),
+                UnsafeSnafu
+            );
+        }
     }
-    Ok(Some(directory))
+    CleanupScope::prepare(directory, owner).map(Some)
+}
+
+fn prepare_scopes(root: &Path, owner: u32, deadline: Instant) -> Result<Vec<CleanupScope>> {
+    let mut scopes = Vec::new();
+    for relative in SCOPES {
+        before(deadline)?;
+        if let Some(scope) = scope(root, relative, owner)? {
+            scopes.push(scope);
+        }
+    }
+    Ok(scopes)
 }
 
 fn allowed_mount(root: &Path, point: &Path) -> bool {
@@ -321,9 +467,13 @@ fn fuse_mounts(
     Ok(selected)
 }
 
-fn unmount_fuse(root: &Path, uid: u32) -> std::result::Result<(), ResourceControlError> {
+fn unmount_fuse(
+    root: &Path,
+    uid: u32,
+    selected: &[procfs::process::MountInfo],
+) -> std::result::Result<(), ResourceControlError> {
     use procfs::FromRead as _;
-    for mount in fuse_mounts(root, uid)? {
+    for mount in selected {
         // Prove each parent is non-symlinked and cannot be changed by another
         // unprivileged UID before using the kernel's ordinary pathname unmount.
         let relative = mount
@@ -481,13 +631,15 @@ pub(super) fn run(root: &Path, epoch: u64) -> std::result::Result<(), ResourceCo
         }
         let account = crate::session::account(root, "teams")?;
         let deadline = Instant::now() + Duration::from_secs(1);
-        unmount_fuse(root, account.uid)?;
+        let mounts = fuse_mounts(root, account.uid)?;
+        let prepared = prepare_scopes(root, 0, deadline);
+        deadline_hit = matches!(&prepared, Err(Error::Deadline));
+        let scopes = boundary(prepared)?;
+        unmount_fuse(root, account.uid, &mounts)?;
         let cleaned = (|| {
-            for relative in SCOPES {
+            for scope in scopes {
                 before(deadline)?;
-                if let Some(directory) = scope(root, relative)? {
-                    walk(&directory, account.uid, false, true, deadline, &mut counts)?;
-                }
+                scope.clean(account.uid, deadline, &mut counts)?;
             }
             keys(account.uid, account.gid, deadline)
         })();
@@ -632,6 +784,116 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    fn clean_directory(
+        directory: &File,
+        uid: u32,
+        deadline: Instant,
+        counts: &mut CleanupCounts,
+    ) -> Result<()> {
+        let directory = directory.try_clone().context(IoSnafu)?;
+        CleanupScope::prepare(directory, rustix::process::geteuid().as_raw())?
+            .clean(uid, deadline, counts)
+    }
+
+    #[test]
+    fn cleanup_moves_owned_entries_out_of_shared_directories_before_deletion()
+    -> std::result::Result<(), TestError> {
+        use rustix::fs::inotify;
+        use std::mem::MaybeUninit;
+
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o1777))?;
+        fs::write(root.path().join("owned"), "old")?;
+        let owner = rustix::process::geteuid().as_raw();
+        let scope = boundary(CleanupScope::prepare(File::open(root.path())?, owner))?;
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+        inotify::add_watch(
+            &watch,
+            root.path(),
+            inotify::WatchFlags::MOVED_FROM | inotify::WatchFlags::DELETE,
+        )?;
+        let quarantine_watch = inotify::add_watch(
+            &watch,
+            root.path().join(QUARANTINE),
+            inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE,
+        )?;
+        let mut counts = CleanupCounts::default();
+        boundary(scope.clean(owner, Instant::now() + Duration::from_secs(1), &mut counts))?;
+        let mut buffer = [MaybeUninit::uninit(); 512];
+        let mut events = inotify::Reader::new(watch, &mut buffer);
+        let event = events.next()?;
+        assert_eq!(event.file_name(), Some(c"owned"));
+        assert_eq!(event.events(), inotify::ReadFlags::MOVED_FROM);
+        let cookie = event.cookie();
+        let moved = events.next()?;
+        assert_eq!(moved.wd(), quarantine_watch);
+        assert_eq!(moved.events(), inotify::ReadFlags::MOVED_TO);
+        assert_eq!(moved.cookie(), cookie);
+        let deleted = events.next()?;
+        assert_eq!(deleted.wd(), quarantine_watch);
+        assert_eq!(deleted.events(), inotify::ReadFlags::DELETE);
+        assert_eq!(counts.removed_entries, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn quarantine_restores_a_replacement_instead_of_deleting_it()
+    -> std::result::Result<(), TestError> {
+        let root = tempfile::tempdir()?;
+        let owner = rustix::process::geteuid().as_raw();
+        let scope = boundary(CleanupScope::prepare(File::open(root.path())?, owner))?;
+        let path = root.path().join("owned");
+        fs::write(&path, b"original")?;
+        let original = boundary(open_object(&scope.directory, c"owned"))?;
+        fs::rename(&path, root.path().join("moved"))?;
+        fs::write(&path, b"replacement")?;
+        assert!(matches!(
+            scope.remove(&scope.directory, c"owned", &original.metadata()?),
+            Err(Error::Unsafe)
+        ));
+        assert_eq!(fs::read(path)?, b"replacement");
+        assert_eq!(fs::read(root.path().join("moved"))?, b"original");
+        assert_eq!(fs::read_dir(root.path().join(QUARANTINE))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn all_quarantines_are_checked_before_cleanup() -> std::result::Result<(), TestError> {
+        let root = tempfile::tempdir()?;
+        let owner = rustix::process::geteuid().as_raw();
+        let prepare =
+            || prepare_scopes(root.path(), owner, Instant::now() + Duration::from_secs(1));
+        for relative in SCOPES {
+            fs::create_dir_all(root.path().join(relative))?;
+        }
+        let old = root.path().join("tmp/old");
+        fs::write(&old, b"original")?;
+        let last = root.path().join("var/crash");
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o3777))?;
+        let quarantine = last.join(QUARANTINE);
+        symlink(root.path(), &quarantine)?;
+        assert!(prepare().is_err());
+        fs::remove_file(&quarantine)?;
+
+        let scopes = boundary(prepare())?;
+        assert_eq!(scopes.len(), SCOPES.len());
+        for scope in scopes {
+            let metadata = scope.quarantine.metadata()?;
+            assert_eq!(metadata.dev(), scope.directory.metadata()?.dev());
+            assert_eq!(metadata.uid(), owner);
+            assert_eq!(metadata.mode() & 0o7777, 0o700);
+        }
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o750))?;
+        assert!(matches!(prepare(), Err(Error::Unsafe)));
+        fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o700))?;
+        let retained = quarantine.join("entry");
+        fs::write(&retained, b"retained")?;
+        assert!(matches!(prepare(), Err(Error::Unsafe)));
+        assert_eq!(fs::read(retained)?, b"retained");
+        assert_eq!(fs::read(old)?, b"original");
+        Ok(())
+    }
+
     #[test]
     fn temporary_cleanup_is_nofollow_idempotent_and_deadline_bound()
     -> std::result::Result<(), TestError> {
@@ -652,11 +914,9 @@ pub(crate) mod tests {
         )?;
         let socket = std::os::unix::net::UnixListener::bind(root.path().join("socket"))?;
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 uid,
-                false,
-                true,
                 Instant::now(),
                 &mut CleanupCounts::default()
             )
@@ -664,22 +924,18 @@ pub(crate) mod tests {
         );
         assert!(root.path().join("owned/file").exists());
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 uid,
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
             .is_ok()
         );
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 uid,
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
@@ -689,7 +945,8 @@ pub(crate) mod tests {
             fs::read_to_string(outside.path().join("keep"))?,
             "foreign target"
         );
-        assert_eq!(fs::read_dir(root.path())?.count(), 0);
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        assert_eq!(fs::read_dir(root.path().join(QUARANTINE))?.count(), 0);
         drop(socket);
         Ok(())
     }
@@ -707,11 +964,9 @@ pub(crate) mod tests {
         )?;
         fs::write(root.path().join("unsafe/keep"), "keep")?;
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 uid,
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
@@ -724,11 +979,9 @@ pub(crate) mod tests {
         )?;
         // Asking for a different UID must not erase this user's private tree.
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 uid.wrapping_add(1),
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
@@ -743,11 +996,9 @@ pub(crate) mod tests {
                 None,
             )?;
             assert!(
-                walk(
+                clean_directory(
                     &directory,
                     contestant,
-                    false,
-                    true,
                     Instant::now() + Duration::from_secs(1),
                     &mut CleanupCounts::default()
                 )
@@ -780,11 +1031,9 @@ pub(crate) mod tests {
         fs::write(root.path().join("shared/foreign"), "keep")?;
         rustix::fs::chown(root.path().join("shared/foreign"), Some(foreign), None)?;
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 2000,
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
@@ -804,11 +1053,9 @@ pub(crate) mod tests {
             fs::Permissions::from_mode(0o700),
         )?;
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 2000,
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
@@ -829,11 +1076,9 @@ pub(crate) mod tests {
         )?;
         rustix::fs::chown(root.path().join("mutable-root/teams"), Some(teams), None)?;
         assert!(
-            walk(
+            clean_directory(
                 &directory,
                 2000,
-                false,
-                true,
                 Instant::now() + Duration::from_secs(1),
                 &mut CleanupCounts::default()
             )
@@ -962,11 +1207,9 @@ pub(crate) mod tests {
         let directory = File::open(root.path()).unwrap_or_else(|e| panic!("directory: {e}"));
         let mut counts = CleanupCounts::default();
         let started = Instant::now();
-        let result = walk(
+        let result = clean_directory(
             &directory,
             rustix::process::geteuid().as_raw(),
-            false,
-            true,
             started + Duration::from_secs(1),
             &mut counts,
         );
@@ -1015,11 +1258,9 @@ pub(crate) mod tests {
         let directory = File::open(root.path()).unwrap_or_else(|e| panic!("directory: {e}"));
         let mut counts = CleanupCounts::default();
         let started = Instant::now();
-        let result = walk(
+        let result = clean_directory(
             &directory,
             rustix::process::geteuid().as_raw(),
-            false,
-            true,
             started,
             &mut counts,
         );

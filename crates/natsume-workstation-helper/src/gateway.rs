@@ -232,32 +232,69 @@ fn trusted(path: &str, metadata: &Metadata) -> Result<(), ResourceControlError> 
     Ok(())
 }
 
-fn parents(root: &Path, relative: &str, create: bool) -> Result<(), ResourceControlError> {
-    let mut path = root.to_owned();
+#[derive(Debug, snafu::Snafu)]
+enum ParentError {
+    #[snafu(display("Gateway parent cannot be inspected or created: {}", source.kind()))]
+    ParentIo { source: io::Error },
+    #[snafu(display("parent must be a root-owned directory without group or other write access"))]
+    UnsafeParent { path: String },
+}
+
+fn trusted_parent(path: &str, metadata: &Metadata) -> Result<(), ParentError> {
+    snafu::ensure!(
+        metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o022 == 0,
+        UnsafeParentSnafu { path }
+    );
+    Ok(())
+}
+
+fn check_parents(root: &Path, relative: &str, create: bool) -> Result<(), ParentError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use snafu::{OptionExt as _, ResultExt as _};
+
+    trusted_parent("", &fs::symlink_metadata(root).context(ParentIoSnafu)?)?;
     let parent = Path::new(relative)
         .parent()
-        .ok_or_else(|| rejected(relative, "missing parent"))?;
+        .context(UnsafeParentSnafu { path: relative })?;
+    let mut current = std::path::PathBuf::new();
     for component in parent.components() {
-        path.push(component);
-        if create && !path.exists() {
-            fs::create_dir(&path).map_err(|e| unavailable(relative, &e))?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-                .map_err(|e| unavailable(relative, &e))?;
-        }
+        let std::path::Component::Normal(component) = component else {
+            return UnsafeParentSnafu { path: relative }.fail();
+        };
+        current.push(component);
+        let path = root.join(&current);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(unavailable(relative, &e)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(&path)
+                    .context(ParentIoSnafu)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                    .context(ParentIoSnafu)?;
+                fs::symlink_metadata(&path).context(ParentIoSnafu)?
+            }
+            Err(source) => return Err(ParentError::ParentIo { source }),
         };
-        if !meta.is_dir() {
-            return Err(rejected(relative, "parent must be a real directory"));
-        }
-        let actual = path
-            .strip_prefix(root)
-            .map_err(|_| rejected(relative, "invalid parent"))?;
-        trusted(&actual.to_string_lossy(), &meta)?;
+        trusted_parent(&current.to_string_lossy(), &meta)?;
     }
     Ok(())
+}
+
+fn parents(root: &Path, relative: &str, create: bool) -> Result<(), ResourceControlError> {
+    check_parents(root, relative, create).map_err(|error| {
+        tracing::warn!(%error, file = relative, "Gateway parent check failed");
+        match &error {
+            ParentError::ParentIo { source } => unavailable(relative, source),
+            ParentError::UnsafeParent { path } => rejected(path, &error.to_string()),
+        }
+    })
 }
 
 fn read_file(
