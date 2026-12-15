@@ -14,6 +14,7 @@ use natsume_workstation_protocol::generated::{
 };
 use natsume_workstation_protocol::is_valid_domjudge_username;
 use serde::{Deserialize, Serialize};
+use snafu::{ResultExt as _, ensure};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 mod caller;
@@ -27,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    SnapshotError,
+    DecodeBindingInputSnafu, InvalidBindingInputSnafu, ReadBindingInputSnafu, SnapshotError,
     caddy::{CaddyModeArtifact, CaddyObservation},
     check_cancellation, invalid_epoch,
     observability::{PlanContext, trace_eligibility},
@@ -323,7 +324,7 @@ impl BindingInputProvider {
                     && state.eligible
             })
             .ok_or(SnapshotError::StaleLocalInput)?;
-        let persisted = read_input_artifact(&self.input_path)
+        let persisted = read_input_artifact(&self.input_path)?
             .filter(|input| input.negotiation_id == current.negotiation_id);
         if current.negotiation_id != negotiation_id
             || next_submission_epoch(current, persisted.as_ref())? != submission_epoch
@@ -467,18 +468,19 @@ impl BindingInputProvider {
             .current_intent
             .as_ref()
             .ok_or(SnapshotError::Artifact)?;
-        Ok(read_input_artifact(&self.input_path)
+        Ok(read_input_artifact(&self.input_path)?
             .filter(|input| input.negotiation_id == intent.negotiation_id)
             .map(BindingInputArtifact::into_wire))
     }
 
     pub(super) fn observed_input(&self) -> Result<Option<BindingInput>, SnapshotError> {
         let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
-        Ok(state.current_intent.as_ref().and_then(|intent| {
-            read_input_artifact(&self.input_path)
-                .filter(|input| input.negotiation_id == intent.negotiation_id)
-                .map(BindingInputArtifact::into_wire)
-        }))
+        let Some(intent) = state.current_intent.as_ref() else {
+            return Ok(None);
+        };
+        Ok(read_input_artifact(&self.input_path)?
+            .filter(|input| input.negotiation_id == intent.negotiation_id)
+            .map(BindingInputArtifact::into_wire))
     }
 
     pub(super) fn set_display(
@@ -534,7 +536,7 @@ impl BindingInputProvider {
                 submission_epoch: None,
             });
         };
-        let persisted = read_input_artifact(&self.input_path)
+        let persisted = read_input_artifact(&self.input_path)?
             .filter(|input| input.negotiation_id == intent.negotiation_id);
         let rejected = intent.evaluation.as_ref().is_some_and(|evaluation| {
             persisted
@@ -708,15 +710,21 @@ impl BindingInputArtifact {
     }
 }
 
-fn read_input_artifact(path: &Path) -> Option<BindingInputArtifact> {
-    let encoded = fs::read(path).ok()?;
-    let artifact = serde_json::from_slice::<BindingInputArtifact>(&encoded).ok()?;
-    (artifact.format_version == INPUT_FORMAT_VERSION
-        && canonical_uuid_v7(&artifact.negotiation_id).is_some()
-        && artifact.submission_epoch > 0
-        && artifact.submission_epoch <= i64::MAX.cast_unsigned()
-        && valid_text(&artifact.seat_code, SEAT_CODE_LENGTH_LIMIT))
-    .then_some(artifact)
+fn read_input_artifact(path: &Path) -> Result<Option<BindingInputArtifact>, SnapshotError> {
+    let encoded = match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result.context(ReadBindingInputSnafu)?,
+    };
+    let artifact = serde_json::from_slice::<BindingInputArtifact>(&encoded)
+        .context(DecodeBindingInputSnafu)?;
+    ensure!(
+        artifact.format_version == INPUT_FORMAT_VERSION
+            && canonical_uuid_v7(&artifact.negotiation_id).is_some()
+            && !invalid_epoch(artifact.submission_epoch)
+            && valid_text(&artifact.seat_code, SEAT_CODE_LENGTH_LIMIT),
+        InvalidBindingInputSnafu
+    );
+    Ok(Some(artifact))
 }
 
 enum AssignmentRead {
@@ -1058,27 +1066,76 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn binding_submission_is_persisted_before_it_is_returned() {
+    fn binding_submission_is_persisted_before_it_is_returned() -> Result<(), SnapshotError> {
         let directory = tempdir();
         let provider = input_provider(&directory);
         let negotiation_id = Uuid::now_v7().hyphenated().to_string();
         let plan = begin_plan(&provider);
-        provider
-            .current_input(&plan, validated_intent(negotiation_id.clone()))
-            .unwrap_or_else(|error| panic!("intent must be accepted: {error}"));
-        provider
-            .set_eligible(&plan, true)
-            .unwrap_or_else(|error| panic!("submission must be enabled: {error}"));
+        provider.current_input(&plan, validated_intent(negotiation_id.clone()))?;
+        provider.set_eligible(&plan, true)?;
 
-        provider
-            .submit(&negotiation_id, 1, "A-01")
-            .unwrap_or_else(|error| panic!("submission must persist: {error}"));
-        let persisted = read_input_artifact(&provider.input_path)
-            .unwrap_or_else(|| panic!("accepted input must already be durable"));
+        provider.submit(&negotiation_id, 1, "A-01")?;
+        let persisted =
+            read_input_artifact(&provider.input_path)?.ok_or(SnapshotError::Artifact)?;
 
         assert_eq!(persisted.negotiation_id, negotiation_id);
         assert_eq!(persisted.submission_epoch, 1);
         assert_eq!(persisted.seat_code, "A-01");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_binding_input_prevents_epoch_reuse() -> Result<(), SnapshotError> {
+        let directory = tempdir();
+        let provider = input_provider(&directory);
+        let plan = begin_plan(&provider);
+        let intent = validated_intent(Uuid::now_v7().to_string());
+        provider.current_input(&plan, intent.clone())?;
+        provider.set_eligible(&plan, true)?;
+        provider.submit(&intent.negotiation_id, 1, "A-01")?;
+
+        let corrupt = br#"{"format_version":1,"#;
+        assert!(fs::write(&provider.input_path, corrupt).is_ok());
+        let prompt = provider.ui_snapshot(GraphicalSession {
+            logind_session_id: "w1".into(),
+            boot_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        });
+        let submission = provider.submit(&intent.negotiation_id, 1, "A-02");
+
+        assert!(
+            matches!(submission, Err(SnapshotError::DecodeBindingInput { .. })),
+            "a different seat reused epoch 1: {submission:?}"
+        );
+        assert!(fs::read(&provider.input_path).is_ok_and(|bytes| bytes == corrupt));
+        assert!(prompt.is_err(), "corrupt input must not offer a new epoch");
+        assert!(provider.observed_input().is_err());
+        assert!(provider.current_input(&plan, intent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_missing_binding_input_is_absent() -> Result<(), SnapshotError> {
+        let directory = tempdir();
+        let path = directory.path().join("binding-input.json");
+        assert!(read_input_artifact(&path)?.is_none());
+        assert!(matches!(
+            read_input_artifact(directory.path()),
+            Err(SnapshotError::ReadBindingInput { source })
+                if source.kind() == std::io::ErrorKind::IsADirectory
+        ));
+
+        let invalid = br#"{
+            "format_version": 1,
+            "negotiation_id": "01900000-0000-7000-8000-000000000001",
+            "submission_epoch": 0,
+            "seat_code": "A-01"
+        }"#;
+        assert!(fs::write(&path, invalid).is_ok());
+        assert!(matches!(
+            read_input_artifact(&path),
+            Err(SnapshotError::InvalidBindingInput)
+        ));
+        Ok(())
     }
 
     #[test]
@@ -1195,17 +1252,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn duplicate_submission_epoch_has_one_durable_winner() {
+    fn duplicate_submission_epoch_has_one_durable_winner() -> Result<(), SnapshotError> {
         let directory = tempdir();
         let provider = Arc::new(input_provider(&directory));
         let negotiation_id = Uuid::now_v7().hyphenated().to_string();
         let plan = begin_plan(&provider);
-        provider
-            .current_input(&plan, validated_intent(negotiation_id.clone()))
-            .unwrap_or_else(|error| panic!("intent must be accepted: {error}"));
-        provider
-            .set_eligible(&plan, true)
-            .unwrap_or_else(|error| panic!("submission must be enabled: {error}"));
+        provider.current_input(&plan, validated_intent(negotiation_id.clone()))?;
+        provider.set_eligible(&plan, true)?;
 
         let attempts = ["A-01", "A-02"].map(|seat_code| {
             let provider = Arc::clone(&provider);
@@ -1224,9 +1277,10 @@ pub(super) mod tests {
 
         assert_eq!(accepted, 1);
         assert_eq!(
-            read_input_artifact(&provider.input_path).map(|input| input.submission_epoch),
+            read_input_artifact(&provider.input_path)?.map(|input| input.submission_epoch),
             Some(1)
         );
+        Ok(())
     }
 
     #[tokio::test]

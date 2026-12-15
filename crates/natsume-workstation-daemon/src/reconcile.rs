@@ -50,6 +50,15 @@ pub(crate) enum SnapshotError {
     #[snafu(display("Client resource artifact is unavailable"))]
     Artifact,
 
+    #[snafu(display("Binding input could not be read"))]
+    ReadBindingInput { source: std::io::Error },
+
+    #[snafu(display("Binding input could not be decoded"))]
+    DecodeBindingInput { source: serde_json::Error },
+
+    #[snafu(display("Binding input is invalid"))]
+    InvalidBindingInput,
+
     #[snafu(display("Caddy state could not be applied or sampled"))]
     Caddy,
 

@@ -553,6 +553,7 @@ BindingAccessActualState { assignment_state, credential_state, context? }
 - Server 不发送 `OPEN_BINDING_PROMPT`；
 - 每个 UNBOUND Device 恰有一个 current negotiation；
 - 志愿者确认时 Client 先持久化新 `submission_epoch` 和 Seat，再发布完整 Input；
+- 仅当本地 Binding 输入文件不存在时，Client 才按无记录处理。读取、解析或校验失败时，Client 报错并保留原文件，暂停分配新的 `submission_epoch` 和接受提交，直到能确定原记录的状态；
 - 网络 replay 不推进 epoch；
 - same epoch + same Seat 是 replay；
 - same epoch + different Seat 是 protocol violation；
