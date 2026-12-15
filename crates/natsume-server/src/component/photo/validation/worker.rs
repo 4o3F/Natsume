@@ -4,7 +4,9 @@ use super::{
     ValidationError, WorkerSnafu, archive::Package,
 };
 use crate::{
-    component::photo::{PhotoComponent, db},
+    component::photo::{
+        PhotoComponent, db, imports::ResultImportFailure, results_storage::ResultsStorageError,
+    },
     db::TransactionError,
 };
 use natsume_photo_protocol::{
@@ -12,10 +14,40 @@ use natsume_photo_protocol::{
     results::{ResultContext, SignedResults},
 };
 use snafu::{OptionExt as _, ResultExt as _, ensure};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, fs::File, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+async fn retry_database<T, F>(stop: &CancellationToken, operation: impl Fn() -> F) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, TransactionError<ValidationError>>>,
+{
+    let retry = async {
+        let mut delay = Duration::from_millis(50);
+        let mut consecutive_failures = 0_u32;
+        loop {
+            ensure!(!stop.is_cancelled(), InterruptedSnafu);
+            match operation().await.map_err(TransactionError::into_error) {
+                Err(ValidationError::Persistence { source }) if source.is_transient() => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    tracing::warn!(consecutive_failures, error = %source, "Photo validation will retry");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY_DELAY);
+                }
+                result => return result,
+            }
+        }
+    };
+    // Let a completed write proceed to cleanup even if shutdown is also ready.
+    tokio::select! {
+        biased;
+        result = retry => result,
+        () = stop.cancelled() => InterruptedSnafu.fail(),
+    }
+}
 
 impl PhotoComponent {
     pub(crate) async fn maintain_results(
@@ -23,102 +55,123 @@ impl PhotoComponent {
         stop: CancellationToken,
         ready: oneshot::Sender<()>,
     ) -> Result<()> {
+        match self.run_validation(&stop, ready).await {
+            Err(ValidationError::Interrupted) => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn run_validation(
+        self: &Arc<Self>,
+        stop: &CancellationToken,
+        ready: oneshot::Sender<()>,
+    ) -> Result<()> {
         let store = self.results.clone();
         let lease = tokio::task::spawn_blocking(move || store.worker_lease())
             .await
             .context(WorkerSnafu)?
             .context(StorageSnafu)?;
-        let interrupted = self
-            .database
-            .read(db::jobs::interrupted_uploads)
-            .await
-            .map_err(TransactionError::into_error)
-            .context(PersistenceSnafu)?;
+        let interrupted = retry_database(stop, || {
+            self.database
+                .read(|tx| db::jobs::interrupted_uploads(tx).context(PersistenceSnafu))
+        })
+        .await?;
         for id in interrupted {
-            let this = self.clone();
-            let ownership = lease.clone();
-            tokio::task::spawn_blocking(move || {
-                let _lease = ownership;
-                this.discard_upload(id)?;
-                tokio::runtime::Handle::current()
-                    .block_on(this.database.write(move |tx| {
-                        db::jobs::mark_failed(
-                            tx,
-                            id,
-                            super::super::imports::ResultImportFailure::Interrupted,
-                            None,
-                        )
-                    }))
-                    .map_err(TransactionError::into_error)
-                    .context(PersistenceSnafu)
-            })
-            .await
-            .context(WorkerSnafu)??;
+            // An incomplete upload must be cleaned up before startup can release its slot.
+            self.discard_upload(id, &lease).await?;
+            self.record_failure(id, ResultImportFailure::Interrupted, stop)
+                .await?;
         }
         let _ready = ready.send(());
         loop {
-            if stop.is_cancelled() {
-                return Ok(());
-            }
-            let pending = self
-                .database
-                .read(db::jobs::next_processing)
-                .await
-                .map_err(TransactionError::into_error)
-                .context(PersistenceSnafu)?;
-            if let Some((id, bytes)) = pending {
-                let this = self.clone();
-                let owned_stop = stop.clone();
-                let ownership = lease.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _lease = ownership;
-                    this.validate_and_record(id, bytes, &owned_stop)
-                })
-                .await
-                .context(WorkerSnafu)??;
-                continue;
-            }
-            tokio::select! {
-                () = stop.cancelled() => return Ok(()),
-                () = self.validation_wake.notified() => {}
-            }
-        }
-    }
-
-    fn discard_upload(&self, id: Uuid) -> Result<()> {
-        match self.results.remove_upload(id) {
-            Ok(()) => Ok(()),
-            Err(super::super::results_storage::ResultsStorageError::Io { source })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Ok(())
-            }
-            Err(source) => Err(ValidationError::Storage { source }),
-        }
-    }
-
-    fn validate_and_record(&self, id: Uuid, bytes: u64, stop: &CancellationToken) -> Result<()> {
-        let result = self.validate(id, bytes, stop);
-        if matches!(result, Err(ValidationError::Interrupted)) {
-            return Ok(());
-        }
-        if let Err(error) = result {
-            let Some(code) = error.failure_code() else {
-                return Err(error);
+            let pending = retry_database(stop, || {
+                self.database
+                    .read(|tx| db::jobs::next_processing(tx).context(PersistenceSnafu))
+            })
+            .await;
+            let (id, bytes) = match pending {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        () = self.validation_wake.notified() => continue,
+                    }
+                }
+                Err(ValidationError::Interrupted) => return Ok(()),
+                Err(error) => {
+                    // No job ID is available to record a failure against.
+                    tracing::error!(%error, "Photo validation queue read failed");
+                    tokio::select! {
+                        () = stop.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(MAX_RETRY_DELAY) => continue,
+                    }
+                }
             };
-            tracing::warn!(%id, %error, "Photo result package rejected");
-            self.discard_upload(id)?;
-            tokio::runtime::Handle::current()
-                .block_on(
-                    self.database
-                        .write(move |tx| db::jobs::mark_failed(tx, id, code, None)),
-                )
-                .map_err(TransactionError::into_error)
-                .context(PersistenceSnafu)?;
-        } else {
-            self.discard_upload(id)?;
+            let this = self.clone();
+            let owned_stop = stop.clone();
+            let ownership = lease.clone();
+            let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+            let result = tokio::task::spawn_blocking(move || {
+                let _lease = ownership;
+                tracing::dispatcher::with_default(&dispatcher, || {
+                    this.validate(id, bytes, &owned_stop)
+                })
+            })
+            .await
+            .context(WorkerSnafu)
+            .flatten();
+            match result {
+                Ok(()) => {}
+                Err(ValidationError::Interrupted) => return Ok(()),
+                Err(error) => {
+                    let code = error.failure_code().unwrap_or(ResultImportFailure::Storage);
+                    if code == ResultImportFailure::Storage {
+                        tracing::error!(%id, %error, "Photo result validation failed");
+                    } else {
+                        tracing::warn!(%id, %error, "Photo result package rejected");
+                    }
+                    self.record_failure(id, code, stop).await?;
+                }
+            }
+            if let Err(error) = self.discard_upload(id, &lease).await {
+                tracing::error!(%id, %error, "Photo upload cleanup failed");
+            }
         }
-        Ok(())
+    }
+
+    async fn record_failure(
+        &self,
+        id: Uuid,
+        code: ResultImportFailure,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        retry_database(stop, || {
+            let stop = stop.clone();
+            self.database.write(move |tx| {
+                // A queued blocking write can acquire the lock after cancellation.
+                ensure!(!stop.is_cancelled(), InterruptedSnafu);
+                db::jobs::mark_failed(tx, id, code, None).context(PersistenceSnafu)
+            })
+        })
+        .await
+    }
+
+    async fn discard_upload(&self, id: Uuid, lease: &Arc<File>) -> Result<()> {
+        let store = self.results.clone();
+        let ownership = lease.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = ownership;
+            match store.remove_upload(id) {
+                Err(ResultsStorageError::Io { source })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Ok(())
+                }
+                result => result.context(StorageSnafu),
+            }
+        })
+        .await
+        .context(WorkerSnafu)?
     }
 
     fn validate(&self, id: Uuid, bytes: u64, stop: &CancellationToken) -> Result<()> {
@@ -127,13 +180,11 @@ impl PhotoComponent {
         let mut package = Package::open(file, bytes)?;
         let signed = package.signed.clone();
         let runtime = tokio::runtime::Handle::current();
-        let authorization = signed.clone();
-        runtime
-            .block_on(
-                self.database
-                    .read(move |tx| verify_package_signature(tx, &authorization)),
-            )
-            .map_err(TransactionError::into_error)?;
+        runtime.block_on(retry_database(stop, || {
+            let authorization = signed.clone();
+            self.database
+                .read(move |tx| verify_package_signature(tx, &authorization))
+        }))?;
         let mut stage = self.results.stage().context(StorageSnafu)?;
         let verification = package.images(&mut stage, stop);
         let images = match verification {
@@ -154,22 +205,28 @@ impl PhotoComponent {
         publication?;
         ensure!(!stop.is_cancelled(), InterruptedSnafu);
         let hash = Sha256Digest::of(&signed.manifest.signing_bytes().context(SignatureSnafu)?);
-        let json = serde_json::to_string(signed.as_ref()).context(JsonSnafu)?;
+        let json = Arc::new(serde_json::to_string(signed.as_ref()).context(JsonSnafu)?);
         ensure!(
             json.len() <= natsume_photo_protocol::MANIFEST_LIMIT,
             super::ArchiveSnafu
         );
-        runtime
-            .block_on(self.database.write(move |tx| {
+        let image_count = images.len();
+        runtime.block_on(retry_database(stop, || {
+            let signed = signed.clone();
+            let json = json.clone();
+            let hash = hash.clone();
+            let stop = stop.clone();
+            self.database.write(move |tx| {
+                ensure!(!stop.is_cancelled(), InterruptedSnafu);
                 verify_source_authorization(tx, &signed)?;
                 ensure!(
                     !db::jobs::manifest_conflicts(tx, &signed, &hash).context(PersistenceSnafu)?,
                     ConflictSnafu
                 );
-                db::jobs::mark_ready(tx, id, &signed, &json, &hash, images.len())
+                db::jobs::mark_ready(tx, id, &signed, &json, &hash, image_count)
                     .context(PersistenceSnafu)
-            }))
-            .map_err(TransactionError::into_error)
+            })
+        }))
     }
 }
 

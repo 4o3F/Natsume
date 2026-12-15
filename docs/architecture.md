@@ -2533,7 +2533,7 @@ Client 在创建初始化目录之前取得目标同级排他锁；只有没有�
 
 Server 成果使用独立配置 `[storage].photo_results`（默认从数据库路径派生 `.photo-results`），不能与初始化目录重叠。启动校验服务账号拥有的 0700 根目录及 uploads、staging、objects、exports 子目录，持有目录句柄拒绝符号链接，不更改现有权限或清扫未知文件。migration 10 仅新增 photo_import_jobs 与 photo_submissions，不修改账号、队伍或座位表。图片在磁盘，以摘要和格式命名的不可变文件可自然共享；格式及长度存于 submission，不另建对象表。
 
-admin `POST /photo/imports` 流式写入 application/zip，64 KiB 缓冲，实际输入最多 8 GiB，空闲读取三十秒、整体十五分钟。读取请求体之前在共享写事务中检查 uploading/processing 并登记新任务，作为唯一上传队列准入；Busy 返回 503/Retry-After。仅记录开始及最终字节数，不逐 MiB 写进度。文件与目录同步后记录 processing 并返回 202；`GET /photo/imports/{import_id}` 查询任务。任务状态为 uploading、processing、ready、committed、failed；processing 同时涵盖待验证与运行中，图片数量只在验证完成时记录。启动将残留 uploading 终结为 failed/interrupted，完整 processing 输入可重新验证。后台处理由 BackgroundTasks 管理；目录 flock 阻止不同进程同时处理同一目录，并非额外上传配额。
+admin `POST /photo/imports` 流式写入 application/zip，64 KiB 缓冲，实际输入最多 8 GiB，空闲读取三十秒、整体十五分钟。读取请求体之前在共享写事务中检查 uploading/processing 并登记新任务，作为唯一上传队列准入；Busy 返回 503/Retry-After。仅记录开始及最终字节数，不逐 MiB 写进度。文件与目录同步后记录 processing 并返回 202；`GET /photo/imports/{import_id}` 查询任务。任务状态为 uploading、processing、ready、committed、failed；processing 同时涵盖待验证与运行中，图片数量只在验证完成时记录。启动将残留 uploading 终结为 failed/interrupted，完整 processing 输入可重新验证。后台验证遇到暂时性数据库故障时持续重试，间隔从 50 毫秒起逐次翻倍，最长 5 秒。单个任务遇到不可重试的基础设施故障时，Server 将其记为 failed/storage 并继续处理后续任务，完整上传包只在 ready 或 failed 状态提交后删除。后台处理由 BackgroundTasks 管理；目录 flock 阻止不同进程同时处理同一目录，并非额外上传配额。
 
 验证先有界预检 ZIP/ZIP64 的目录及文件集合，再从可信来源的完成初始化校验签名和原始队伍身份，逐图核对实际字节、SHA-256、真实格式、尺寸及完整解码。一次解码一图，单图 8000 万像素、320 MiB 分配，包级限额沿用协议。发布文件后在短事务中再次授权并检查 Manifest ID/规范化内容摘要，写 ready；此时没有提交或当前照片业务事实。任务不重复保存 source_id/initialization_id，授权上下文来自已验证 Manifest；每个来源至多一个完成初始化。基础设施失败由后台生命周期报告；中断 staging/无引用对象留待维护，不盲目删除。
 

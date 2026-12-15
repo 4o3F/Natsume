@@ -1,11 +1,14 @@
 //! Real HTTP uploads, production background ownership, signatures and immutable files.
-use super::super::PasswordVerificationTestGuard;
+use super::super::{
+    CapturedLogs, LogLevel, PasswordVerificationTestGuard, SubscriberTestGuard, test_lock_database,
+};
 use super::imports::{admin, upload};
 use super::*;
 use crate::{
     background::{BackgroundTasks, start_background_tasks},
     diesel_schema::{photo_import_jobs as jobs, photo_submissions as submissions},
 };
+use diesel::{connection::SimpleConnection as _, sqlite::SqliteConnection};
 use natsume_photo_protocol::{
     FormatVersion, PhotoInitialization, Sha256Digest,
     results::{
@@ -16,10 +19,11 @@ use natsume_photo_protocol::{
 use std::{
     fs,
     io::{Cursor, Write as _},
-    os::unix::fs::OpenOptionsExt as _,
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     sync::Arc,
     time::Duration,
 };
+use tracing::instrument::WithSubscriber as _;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 pub(super) async fn fixture_package(f: &Fixture) -> Result<(SignedResults, Vec<u8>), TestError> {
@@ -258,6 +262,7 @@ async fn bad_signature_extra_paths_corrupt_images_and_manifest_reuse_do_not_publ
 
 #[tokio::test]
 async fn startup_recovers_interrupted_upload_and_revalidates_complete_package() -> TestResult {
+    let _subscriber = SubscriberTestGuard::acquire();
     let _guard = PasswordVerificationTestGuard::acquire().await;
     let (mut f, cookie) = admin().await?;
     let (signed, image) = fixture_package(&f).await?;
@@ -287,8 +292,34 @@ async fn startup_recovers_interrupted_upload_and_revalidates_complete_package() 
         .open(&partial)?;
     file.write_all(b"par")?;
     file.sync_all()?;
-    let running = background(&mut f).await?;
-    assert_eq!(terminal(&f, &cookie, interrupted).await?["state"], "failed");
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o400))?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), background(&mut f)).await?,
+        Err(TestError::Background {
+            source: crate::background::BackgroundError::PhotoValidation {
+                source: crate::component::photo::ValidationError::Storage { .. }
+            }
+        })
+    ));
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600))?;
+    let running = {
+        let lock = lock_writes(&f)?;
+        let logs = CapturedLogs::default();
+        let mut startup =
+            Box::pin(background(&mut f).with_subscriber(logs.subscriber(LogLevel::Warn)));
+        tokio::select! {
+            result = &mut startup => {
+                result?;
+                return Err(TestError::missing("interrupted upload recovery before readiness"));
+            }
+            retry = wait_for_retry(&logs) => retry?,
+        }
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(3), startup).await??
+    };
+    let job = terminal(&f, &cookie, interrupted).await?;
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["failure_code"], "interrupted");
     assert!(!partial.exists());
     running.shutdown().await?;
     let id = submit(
@@ -297,17 +328,10 @@ async fn startup_recovers_interrupted_upload_and_revalidates_complete_package() 
         package(&signed, &image, CompressionMethod::Stored, None)?,
     )
     .await?;
-    // Simulate interruption after the durable validation claim, before publication.
-    f.database
-        .database
-        .write(move |tx| {
-            diesel::update(jobs::table.find(id.to_string()))
-                .set(jobs::state.eq("processing"))
-                .execute(tx.connection())
-                .map_err(PersistenceError::from)
-        })
-        .await
-        .map_err(crate::db::TransactionError::into_error)?;
+    // Cancel during backoff while the complete package is still processing.
+    let (running, lock) = background_with_locked_publication(&mut f, id).await?;
+    tokio::time::timeout(Duration::from_secs(1), running.shutdown()).await??;
+    drop(lock);
     let running = background(&mut f).await?;
     assert_eq!(terminal(&f, &cookie, id).await?["state"], "ready");
     assert_eq!(fs::read_dir(root.join("staging"))?.count(), 0);
@@ -458,6 +482,109 @@ async fn missing_uploaded_file_is_failed_without_stopping_validation() -> TestRe
     )
     .await?;
     assert_eq!(terminal(&f, &cookie, id).await?["state"], "ready");
+    running.shutdown().await?;
+    Ok(())
+}
+
+fn lock_writes(f: &Fixture) -> Result<SqliteConnection, TestError> {
+    // Expose SQLITE_BUSY without waiting five seconds for each write attempt.
+    for mut connection in f.database.database.test_exhaust_pool() {
+        connection.batch_execute("PRAGMA busy_timeout = 0;")?;
+    }
+    Ok(test_lock_database(&f.database.path)?)
+}
+
+async fn wait_for_retry(logs: &CapturedLogs) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !logs.text()?.contains("consecutive_failures=2") {
+            tokio::task::yield_now().await;
+        }
+        let output = logs.text()?;
+        assert!(output.contains("consecutive_failures=1"));
+        assert!(output.contains("error=Photo database operation failed"));
+        Ok(())
+    })
+    .await?
+}
+
+async fn background_with_locked_publication(
+    f: &mut Fixture,
+    id: Uuid,
+) -> Result<(BackgroundTasks, SqliteConnection), TestError> {
+    let lock = lock_writes(f)?;
+    let logs = CapturedLogs::default();
+    let running = tokio::time::timeout(
+        Duration::from_secs(3),
+        background(f).with_subscriber(logs.subscriber(LogLevel::Warn)),
+    )
+    .await??;
+    wait_for_retry(&logs).await?;
+    let root = f.database.documents_path().with_extension("photo-results");
+    assert!(root.join("uploads").join(format!("{id}.zip")).is_file());
+    Ok((running, lock))
+}
+
+#[tokio::test]
+async fn locked_ready_write_retries_and_the_worker_processes_the_next_upload() -> TestResult {
+    let _subscriber = SubscriberTestGuard::acquire();
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let (mut f, cookie) = admin().await?;
+    let (signed, image) = fixture_package(&f).await?;
+    let bytes = package(&signed, &image, CompressionMethod::Stored, None)?;
+    let id = submit(&f, &cookie, bytes.clone()).await?;
+    let (running, lock) = background_with_locked_publication(&mut f, id).await?;
+    drop(lock);
+    assert_eq!(terminal(&f, &cookie, id).await?["state"], "ready");
+    let next = submit(&f, &cookie, bytes).await?;
+    assert_eq!(terminal(&f, &cookie, next).await?["state"], "ready");
+    running.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn locked_failure_write_preserves_the_package_and_rejection_code() -> TestResult {
+    let _subscriber = SubscriberTestGuard::acquire();
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let (mut f, cookie) = admin().await?;
+    let id = submit(&f, &cookie, b"invalid zip".to_vec()).await?;
+    let (running, lock) = background_with_locked_publication(&mut f, id).await?;
+    drop(lock);
+    let job = terminal(&f, &cookie, id).await?;
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["failure_code"], "archive");
+    let root = f.database.documents_path().with_extension("photo-results");
+    let upload = root.join("uploads").join(format!("{id}.zip"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while upload.try_exists()? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, TestError>(())
+    })
+    .await??;
+    running.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsafe_upload_and_failed_cleanup_do_not_stop_validation() -> TestResult {
+    let _subscriber = SubscriberTestGuard::acquire();
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let (mut f, cookie) = admin().await?;
+    let (signed, image) = fixture_package(&f).await?;
+    let bytes = package(&signed, &image, CompressionMethod::Stored, None)?;
+    let id = submit(&f, &cookie, bytes.clone()).await?;
+    let root = f.database.documents_path().with_extension("photo-results");
+    let upload = root.join("uploads").join(format!("{id}.zip"));
+    // Both open_upload and remove_upload reject a file without owner write permission.
+    fs::set_permissions(&upload, fs::Permissions::from_mode(0o400))?;
+    let (running, lock) = background_with_locked_publication(&mut f, id).await?;
+    drop(lock);
+    let job = terminal(&f, &cookie, id).await?;
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["failure_code"], "storage");
+    let next = submit(&f, &cookie, bytes).await?;
+    assert_eq!(terminal(&f, &cookie, next).await?["state"], "ready");
+    assert!(upload.is_file());
     running.shutdown().await?;
     Ok(())
 }
