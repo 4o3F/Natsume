@@ -689,6 +689,8 @@ Daemon 在现有 `SnapshotReconciler` 中从当前 Target 与新鲜 Actual 推�
 | Home为Resetting、RecoveryRequired，或reset epoch未完成 | 禁止 | BLOCKED |
 | Session为None、Starting、Terminating、Ambiguous、Error、未知，或terminate epoch未完成 | 禁止 | BLOCKED |
 
+Daemon 应用 Caddy 配置并设置 Binding 输入资格后，再次观测 Session。若本地访问许可在此期间失效，Daemon 立即撤销 Binding 输入资格，确认 Caddy 已加载 BLOCKED 后再上报，并安排重试。撤销资格导致 UI revision 变化时，`waiting_ready` 置为 `false`，直到 Agent 确认新画面。
+
 切到 waiting 本身允许保留上游访问，不撤销既有 Binding，不因前台切换必然重载 Caddy。关闭访问保留 Server 的 Binding 关系、身份及凭据，控制通信、状态上报和资源恢复仍可继续；观测错误沿用现有 lease 撤销、BLOCKED 确认和重连路径。Home 维护窗口的图形登录互锁仍由 Helper 独立持有。
 
 新 reset/terminate 目标执行前，Daemon 先确认 Caddy 已加载 BLOCKED；reset 先激活 waiting，再执行旧 contest 清理、Home 恢复和 GDM 登录，最后按最新目标呈现。存在未完成 reset 时，旧 Session 收敛顺序不能提前返回 contest；维护后重新观测会话、Home 和前台，不能沿用旧事实。仅当前有效 Target 计划能恢复 READY 和 Binding 资格。周期观测只撤销访问，不授予访问；撤销资格不改变已排队的新 Target 的 plan 归属。发现异常或观测失败后先阻断，再上报或返回错误；无法确认 BLOCKED 则沿用 Daemon 失败退出、systemd 硬终止 Caddy 的处理。

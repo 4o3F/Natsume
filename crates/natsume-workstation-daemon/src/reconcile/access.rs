@@ -35,12 +35,21 @@ impl SnapshotReconciler {
         &self,
         context: Option<&PlanContext>,
     ) -> Result<bool, SnapshotError> {
+        let (_, presentation_changed) = self.deactivate_with_observation(context).await?;
+        Ok(presentation_changed)
+    }
+
+    async fn deactivate_with_observation(
+        &self,
+        context: Option<&PlanContext>,
+    ) -> Result<(CaddyObservation, bool), SnapshotError> {
         let presentation_changed = self.binding_input.revoke_eligibility("access_blocked")?;
         let material = self.gateway.active_material();
-        self.caddy
+        let caddy = self
+            .caddy
             .ensure_blocked(material.as_ref(), &CancellationToken::new(), context)
-            .await
-            .map(|_| presentation_changed)
+            .await?;
+        Ok((caddy, presentation_changed))
     }
 
     /// Samples the initial resources and blocks stale access before configuration changes.
@@ -114,7 +123,7 @@ impl SnapshotReconciler {
         }
         let allowed = reconciled_access && observed_access;
         check_cancellation(cancellation)?;
-        let (caddy, caddy_failed) = self
+        let (mut caddy, caddy_failed) = self
             .load_caddy(
                 snapshot,
                 &configuration.gateway_material.actual,
@@ -133,6 +142,16 @@ impl SnapshotReconciler {
         // Selecting Binding changes the UI revision. Never publish readiness
         // copied from the preceding placeholder frame.
         session_actual.actual = self.session.observe().await?;
+        if allowed
+            && !local_access_is_allowed(snapshot, &session_actual.actual, &home_actual.actual)
+        {
+            let (blocked, presentation_changed) = self.deactivate_with_observation(context).await?;
+            caddy = blocked;
+            if presentation_changed {
+                session_actual.actual.waiting_ready = false;
+            }
+            session_actual.retry = true;
+        }
         session_actual.retry |= maintenance_complete && !session_actual.actual.waiting_ready;
         Ok(AccessOutcome {
             session_actual,
