@@ -5,7 +5,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Barrier, Mutex, mpsc, oneshot, watch},
     time::Instant,
 };
 use tracing::instrument::WithSubscriber as _;
@@ -18,6 +18,37 @@ use super::{
     lease::{ActorJournal, mark_dirty, take_dirty},
     runtime::{DeviceEvent, run_actor, target_refresh_delay},
 };
+
+impl DeviceRegistry {
+    pub(in crate::device_control) async fn spawn_actor_with_pending_eviction(
+        &self,
+        device_id: DeviceId,
+        queries_queued: Arc<Barrier>,
+    ) {
+        let (handle, supervisor) = DeviceHandle::spawn_actor_with(
+            device_id,
+            Arc::downgrade(&self.state),
+            self.journal.clone(),
+            move |fence, receiver, dirty, events| async move {
+                // Wait for ReadConnectionState to queue behind EvictCurrentLease on both actors.
+                while receiver.len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                queries_queued.wait().await;
+                run_actor(device_id, fence, receiver, dirty, events).await;
+            },
+        );
+        let (evicted, _) = oneshot::channel();
+        let eviction = DeviceEvent::EvictCurrentLease {
+            evicted,
+            end: LeaseEnd::local(crate::journal::event::types::DisconnectReason::Disabled),
+        };
+        assert!(handle.sender.try_send(eviction).is_ok());
+        let mut state = self.state.lock().await;
+        state.handles.insert(device_id, handle);
+        state.supervisors.spawn(supervisor);
+    }
+}
 
 pub(in crate::device_control) async fn spawn_test_actor(
     registry: &DeviceRegistry,

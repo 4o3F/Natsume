@@ -572,7 +572,7 @@ BindingAccessActualState { assignment_state, credential_state, context? }
 
 管理员和查看员通过 `GET /api/v2/spares` 读取备用机设备编号和当前候选状态。备用机须在指定后由管理员明确发起 Home 重置并确认完成。当前连接必须已上报有效状态，绑定凭据已清除，运行配置已生效，Waiting 位于前台且两个桌面均就绪。未绑定时网关应处于 Blocked，凭据编号和叶证书摘要须匹配目标。关机请求有效期内不可换入。
 
-管理员向 `POST /api/v2/devices/{device_id}/replacement` 提交原绑定编号 `previous_binding_id`、备用机编号 `spare_device_id` 及已现场隔离原机的确认 `original_isolated`。原机可离线，现场人员负责隔离仍可操作的旧会话。服务端先读取备用机当前观测，再在一个写事务中复核双方启用状态、原绑定、座位映射、备用资格、negotiation、Home 和 Session 目标以及关机期限。事务将原机禁用并解绑，为原机生成新的 negotiation，消费备用机标记和 negotiation，将原座位以新绑定编号分配给备用机并保存回执。提交后断开原机当前连接，通知新机读取目标。原机文件保留，新机继续显示 Waiting。操作不迁移本地文件。
+管理员向 `POST /api/v2/devices/{device_id}/replacement` 提交原绑定编号 `previous_binding_id`、备用机编号 `spare_device_id` 及已现场隔离原机的确认 `original_isolated`。原机可离线，现场人员负责隔离仍可操作的旧会话。服务端在取得原机的 authority fence 前读取备用机的当前观测，避免两个方向相反的换机请求各自持锁等待对方的 DeviceActor。取得锁后，服务端在一个写事务中复核双方启用状态、原绑定、座位映射、备用资格、negotiation、Home 和 Session 目标以及关机期限。事务将原机禁用并解绑，为原机生成新的 negotiation，消费备用机标记和 negotiation，将原座位以新绑定编号分配给备用机并保存回执。提交后，服务端在原机的 authority fence 上标记禁用，释放锁后断开原机当前连接，通知新机读取目标。原机文件保留，新机继续显示 Waiting。操作不迁移本地文件。
 
 同一原绑定编号只能成功转移一次。两台设备及原绑定编号相同的重试返回原 `replacement_binding_id` 和 `replayed=true`，冲突请求拒绝。回执确认数据库中发生过这次转移，当前桌面和凭据状态由最新连接观测确认。
 

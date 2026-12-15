@@ -145,6 +145,12 @@ impl DeviceControl {
                             source: DeviceError::DeviceNotFound,
                         });
                     }
+                    // The spare actor may need its own fence before it can reply.
+                    // Holding the original's fence here can deadlock opposing replacements.
+                    let proof = control
+                        .read_device_status(request.spare)
+                        .await?
+                        .and_then(|status| spare_proof(&status, 0).ok());
                     let (handle, mut fence) = control
                         .registry
                         .lock_current_fence(request.original)
@@ -152,10 +158,6 @@ impl DeviceControl {
                         .ok_or(DeviceConvergenceError::Device {
                             source: DeviceError::ServerStopping,
                         })?;
-                    let proof = control
-                        .read_device_status(request.spare)
-                        .await?
-                        .and_then(|status| spare_proof(&status, 0).ok());
                     let result = control
                         .binding
                         .replace(request, proof, context.clone())

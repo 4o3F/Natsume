@@ -1751,6 +1751,56 @@ async fn missing_lifecycle_mutations_do_not_create_an_actor() {
 }
 
 #[tokio::test]
+async fn opposing_replacements_and_shutdown_complete_with_pending_evictions()
+-> Result<(), crate::test_error::TestError> {
+    use crate::component::binding::{BindingError, Replacement};
+
+    let fixture = Fixture::new().await;
+    let first = fixture.activate(&fixture_key(0x71)).await;
+    let other_machine = MachineHardwareId::parse("a9aa9d04-3ece-5567-8260-910930ff5e04")
+        .ok_or(crate::test_error::TestError::missing("second machine"))?;
+    let second = fixture.activate_on(other_machine, &fixture_key(0x72)).await;
+    let control = fixture.runtime.device_control();
+    let queries_queued = Arc::new(tokio::sync::Barrier::new(3));
+    for device_id in [first, second] {
+        control
+            .registry
+            .spawn_actor_with_pending_eviction(device_id, Arc::clone(&queries_queued))
+            .await;
+    }
+
+    let accepted = admission(control);
+    let replace = |original, spare| {
+        control.replace_device(
+            &accepted,
+            Replacement {
+                original,
+                previous: Uuid::now_v7(),
+                spare,
+            },
+            JournalContext::default(),
+        )
+    };
+    let replacements = async { tokio::join!(replace(first, second), replace(second, first)) };
+    tokio::pin!(replacements);
+    assert!(futures_util::poll!(&mut replacements).is_pending());
+    timeout(Duration::from_secs(5), queries_queued.wait()).await?;
+    let completed = timeout(Duration::from_secs(5), replacements).await;
+    // Check shutdown even if the admitted replacements are still waiting for the actors.
+    timeout(Duration::from_secs(3), control.shutdown()).await?;
+    let (forward, reverse) = completed?;
+    for result in [forward, reverse] {
+        assert!(matches!(
+            result,
+            Err(super::DeviceConvergenceError::Binding {
+                source: BindingError::DeviceNotEligible
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn approval_uses_current_authority_instead_of_review_creation_state() {
     let fixture = Fixture::new().await;
     let control = fixture.runtime.device_control();
@@ -3647,9 +3697,21 @@ impl Fixture {
     }
 
     async fn activate(&self, signing_key: &ControlSigningKey) -> DeviceId {
-        let evidence = ValidatedEnrollmentEvidence::new(
+        self.activate_on(
             MachineHardwareId::parse(MACHINE_HARDWARE_ID)
                 .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid")),
+            signing_key,
+        )
+        .await
+    }
+
+    async fn activate_on(
+        &self,
+        machine: MachineHardwareId,
+        signing_key: &ControlSigningKey,
+    ) -> DeviceId {
+        let evidence = ValidatedEnrollmentEvidence::new(
+            machine,
             ControlPublicKey::parse(signing_key.public_key())
                 .unwrap_or_else(|| panic!("the fixture control key is valid")),
             EvidenceQuality::Strong,
