@@ -1262,6 +1262,7 @@ Daemon 可以有一个有界 effect executor，但它处理 latest target计划�
 - 资源自行区分临时依赖故障、等待外部输入和安全拒绝；Helper的Session/Home能力用明确的`Unavailable`与`Rejected`错误交接这一判断，不解析错误文本；未知错误保持拒绝，损坏记录、不受管挂载等不因重试绕过安全检查；
 - 已无本地待重试工作时停止计时，继续observe；Client发布变化Actual后仍允许Server用相同target触发一次重新检查。重试复用既有epoch与durable progress，Session pending只绑定原先捕获的确切会话，completed epoch只在durable completion后推进；
 - 旧 plan在副作用之间检查cooperative fence；该fence不声称取消已经发出的外部操作；
+- 新目标排队后，旧计划成功或按要求取消时，Daemon 丢弃旧结果并启动新计划。旧计划执行失败或任务异常终止时，Daemon 记录错误并结束当前 lease，确认 Caddy 为 BLOCKED 后再重连；
 - Caddy子进程、Admin HTTP、local TLS采样和D-Bus method各有10秒deadline；Caddy子进程超时时kill-on-drop；
 - D-Bus deadline只把结果分类为未知，远端调用仍可能完成；后续plan必须通过durable progress或重新观察继续收敛；
 - 资源副作用按安全依赖排序；

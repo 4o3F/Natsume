@@ -542,6 +542,75 @@ async fn observation_keeps_its_original_metadata_when_a_new_target_is_queued() {
 }
 
 #[tokio::test]
+async fn failed_superseded_plan_ends_the_lease_before_replacement() {
+    let _guard = subscriber_guard();
+    let capture = Capture::default();
+    async {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut active = match active_fixture(HelperState {
+            termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
+            ..HelperState::default()
+        })
+        .await
+        {
+            Ok(active) => active,
+            Err(error) => panic!("active fixture failed: {error}"),
+        };
+        assert!(active.target(destructive_target()).await.is_ok());
+        assert!(
+            timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .is_ok()
+        );
+        assert!(active.target(snapshot()).await.is_ok());
+        let queued = timeout(Duration::from_secs(5), async {
+            while capture.records("target received").len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "replacement target was not processed");
+        let targets = capture.records("target received");
+        assert_text(&targets[1], "action", "queued");
+
+        // The owned termination must persist its completion even after cancellation.
+        let path = active
+            .resources
+            .directory
+            .path()
+            .join("session-completion.json");
+        assert!(fs::remove_file(&path).is_ok());
+        assert!(fs::create_dir(&path).is_ok());
+        release.notify_one();
+
+        let finished = timeout(Duration::from_secs(5), &mut active.pump).await;
+        let completed = capture.records("reconcile completed");
+        assert_text(&completed[0], "outcome", "error");
+        assert_eq!(
+            capture.records("reconcile started").len(),
+            1,
+            "replacement ran after a persistence failure"
+        );
+        assert!(matches!(finished, Ok(Ok(_))), "active lease did not end");
+        let warnings = capture.records("Superseded reconciliation plan failed");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level, tracing::Level::WARN);
+        assert_eq!(warnings[0].fields.get("plan"), Some(&Value::Unsigned(1)));
+        assert_eq!(
+            warnings[0].fields.get("target_digest"),
+            targets[0].fields.get("target_digest")
+        );
+        assert_eq!(
+            warnings[0].fields.get("error"),
+            Some(&Value::Text(SnapshotError::Artifact.to_string()))
+        );
+    }
+    .with_subscriber(capture.subscriber())
+    .await;
+}
+
+#[tokio::test]
 async fn pump_keeps_cancelled_completion_when_replacing_an_attempt() {
     let _guard = subscriber_guard();
     let capture = Capture::default();

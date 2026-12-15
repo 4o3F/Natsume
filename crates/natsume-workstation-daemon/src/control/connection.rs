@@ -321,12 +321,23 @@ async fn run_active(
                 let Some(finished) = current.take() else {
                     break;
                 };
-                if let Some(next) = queued.take() {
+                if matches!(result, Ok(Ok(_) | Err(SnapshotError::Cancelled)))
+                    && let Some(next) = queued.take()
+                {
                     current = Some(start_plan(Arc::clone(&snapshots), next, next_plan, &mut retry_wakes));
                     continue;
                 }
                 let outcome = match result {
                     Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) if queued.is_some() => {
+                        tracing::warn!(
+                            plan = finished.context.plan,
+                            target_digest = %finished.context.target.target_digest,
+                            %error,
+                            "Superseded reconciliation plan failed"
+                        );
+                        break;
+                    }
                     Ok(Err(error)) => {
                         snapshot_error = Some(error);
                         break;
