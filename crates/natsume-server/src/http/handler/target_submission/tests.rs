@@ -37,6 +37,7 @@ fn submissions_require_closed_actions_scopes_and_canonical_ids() {
     for scope in [
         json!({"kind":"devices","device_ids":[]}),
         json!({"kind":"devices","device_ids":["bad"]}),
+        json!({"kind":"all_online_enabled"}),
         json!({"kind":"all_enabled", "device_ids":[]}),
         json!({"kind":"unknown"}),
     ] {
@@ -48,6 +49,7 @@ fn submissions_require_closed_actions_scopes_and_canonical_ids() {
         json!({"kind":"reset_home","unexpected":true}),
         json!({"kind":"set_foreground","foreground_target":"greeter"}),
         json!({"kind":"set_foreground"}),
+        json!({"kind":"power_off"}),
         json!({"kind":"unknown"}),
     ] {
         let mut input = valid.clone();
@@ -63,6 +65,15 @@ fn submissions_require_closed_actions_scopes_and_canonical_ids() {
             "accepted {input}"
         );
     }
+    let mut shutdown = valid.clone();
+    shutdown["scope"] = json!({"kind":"all_online_enabled"});
+    shutdown["action"] = json!({"kind":"power_off"});
+    assert!(matches!(
+        serde_json::from_value::<TargetSubmissionBody>(shutdown)
+            .ok()
+            .and_then(TargetSubmissionBody::into_request),
+        Some(super::TargetSubmissionInput::PowerOffAllOnline { .. })
+    ));
     for action in [
         json!({"kind":"set_foreground","foreground_target":"contest"}),
         json!({"kind":"set_foreground","foreground_target":"waiting"}),

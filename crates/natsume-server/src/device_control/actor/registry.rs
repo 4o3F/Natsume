@@ -305,11 +305,11 @@ impl DeviceRegistry {
             .collect::<Vec<_>>();
         let mut queries = JoinSet::new();
         for (device_id, handle) in handles {
-            queries.spawn(async move { (device_id, handle.read_connection_state().await) });
+            queries.spawn(async move { (device_id, handle.is_active().await) });
         }
         let mut ids = Vec::new();
-        for (device_id, state) in queries.join_all().await {
-            if matches!(state, DeviceConnectionState::Active { .. }) {
+        for (device_id, active) in queries.join_all().await {
+            if active {
                 ids.push(device_id);
             }
         }
@@ -518,6 +518,19 @@ impl DeviceHandle {
         {
             let _ = received.await;
         }
+    }
+
+    async fn is_active(&self) -> bool {
+        let (respond, received) = oneshot::channel();
+        if self
+            .sender
+            .send(DeviceEvent::IsActive { respond })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        received.await == Ok(true)
     }
 
     async fn read_connection_state(&self) -> DeviceConnectionState {

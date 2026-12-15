@@ -8,10 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::component::{
@@ -20,8 +17,8 @@ use crate::component::{
     session::ForegroundTarget,
     target_submission::{
         BatchDetail, BatchSummary, TargetAction, TargetRejection, TargetScope,
-        TargetSubmissionComponent, TargetSubmissionError, TargetSubmissionRequest,
-        TargetSubmissionResult,
+        TargetSubmissionComponent, TargetSubmissionError, TargetSubmissionInput,
+        TargetSubmissionRequest, TargetSubmissionResult,
     },
 };
 
@@ -80,23 +77,17 @@ enum TargetActionBody {
 }
 
 impl TargetSubmissionBody {
-    #[cfg(test)]
-    fn into_request(self) -> Option<TargetSubmissionRequest> {
-        self.into_request_with(Vec::new(), 1)
-    }
-
-    fn into_request_with(
-        self,
-        active_devices: Vec<DeviceId>,
-        expires_at_unix_ms: i64,
-    ) -> Option<TargetSubmissionRequest> {
+    fn into_request(self) -> Option<TargetSubmissionInput> {
         let operation_id = Uuid::parse_str(&self.operation_id).ok()?;
         if operation_id.is_nil() || operation_id.hyphenated().to_string() != self.operation_id {
             return None;
         }
         let scope = match self.scope {
             TargetScopeBody::AllEnabled {} => TargetScope::AllEnabled,
-            TargetScopeBody::AllOnlineEnabled {} => TargetScope::AllOnlineEnabled(active_devices),
+            TargetScopeBody::AllOnlineEnabled {} => {
+                return matches!(self.action, TargetActionBody::PowerOff {})
+                    .then_some(TargetSubmissionInput::PowerOffAllOnline { operation_id });
+            }
             TargetScopeBody::Devices { device_ids } => {
                 if device_ids.is_empty() {
                     return None;
@@ -118,18 +109,13 @@ impl TargetSubmissionBody {
             }
             TargetActionBody::TerminateSession {} => TargetAction::TerminateSession,
             TargetActionBody::ResetHome {} => TargetAction::ResetHome,
-            TargetActionBody::PowerOff {} => TargetAction::PowerOff { expires_at_unix_ms },
+            TargetActionBody::PowerOff {} => return None,
         };
-        if matches!(action, TargetAction::PowerOff { .. })
-            != matches!(scope, TargetScope::AllOnlineEnabled(_))
-        {
-            return None;
-        }
-        Some(TargetSubmissionRequest {
+        Some(TargetSubmissionInput::Ready(TargetSubmissionRequest {
             operation_id,
             scope,
             action,
-        })
+        }))
     }
 }
 
@@ -216,16 +202,15 @@ pub(in crate::http) async fn submit_targets(
     let Ok(Json(body)) = body else {
         return ApiError::invalid_request("target_submission_body_rejected").into_response();
     };
-    let active_devices = state.device_control.active_device_ids().await;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|value| i64::try_from(value.as_millis()).ok());
-    let Some(expires_at_unix_ms) = now.and_then(|value| value.checked_add(60_000)) else {
-        return ApiError::internal_error("target_submission_clock_unavailable").into_response();
-    };
-    let Some(request) = body.into_request_with(active_devices, expires_at_unix_ms) else {
+    let Some(input) = body.into_request() else {
         return ApiError::invalid_request("target_submission_body_rejected").into_response();
+    };
+    let request = match state.device_control.prepare_target_submission(input).await {
+        Ok(request) => request,
+        Err(error) => {
+            return ApiError::internal_error_from(error, "target_submission_clock_unavailable")
+                .into_response();
+        }
     };
     audit.record_operation(request.operation_id);
     match state

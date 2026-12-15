@@ -65,6 +65,10 @@ pub(super) enum DeviceEvent {
         end: LeaseEnd,
         evicted: oneshot::Sender<()>,
     },
+    /// Checks for a fresh observation without cloning the full client state.
+    IsActive {
+        respond: oneshot::Sender<bool>,
+    },
     /// Reads the current lease observation without introducing a durable projection.
     ReadConnectionState {
         respond: oneshot::Sender<DeviceConnectionState>,
@@ -230,6 +234,12 @@ pub(super) async fn run_actor(
                 let fence = authority_fence.lock().await;
                 events.terminate(&mut current, fence.as_ref(), end);
                 let _ = evicted.send(());
+            }
+            DeviceEvent::IsActive { respond } => {
+                let active = current
+                    .as_ref()
+                    .is_some_and(|lease| lease.observation.is_some());
+                let _ = respond.send(active);
             }
             DeviceEvent::ReadConnectionState { respond } => {
                 let state = match current.as_ref() {

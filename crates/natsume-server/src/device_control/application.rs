@@ -1,6 +1,10 @@
 //! Device use cases; components retain their own mutation boundaries.
 
-use std::sync::Arc;
+use snafu::{ResultExt as _, Snafu};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 use uuid::Uuid;
@@ -12,6 +16,9 @@ use crate::component::device::{
 
 use crate::component::runtime::incident::{IncidentError, IncidentOverview, Publication};
 use crate::component::runtime::{WaitingError, WorkstationWaiting, WorkstationWaitingStatus};
+use crate::component::target_submission::{
+    TargetAction, TargetScope, TargetSubmissionInput, TargetSubmissionRequest,
+};
 use crate::journal::{JournalContext, event::types::DisconnectReason};
 
 use super::{
@@ -20,7 +27,38 @@ use super::{
     convergence::{DeviceConvergenceError, DeviceStatus, DeviceTargets, build_convergence},
 };
 
+#[derive(Debug, Snafu)]
+pub(crate) enum ShutdownDeadlineError {
+    #[snafu(display("the server clock precedes the Unix epoch"))]
+    BeforeEpoch { source: std::time::SystemTimeError },
+    #[snafu(display("the shutdown deadline is outside the supported range"))]
+    DeadlineOutOfRange { source: std::num::TryFromIntError },
+}
+
 impl DeviceControl {
+    pub(crate) async fn prepare_target_submission(
+        &self,
+        input: TargetSubmissionInput,
+    ) -> Result<TargetSubmissionRequest, ShutdownDeadlineError> {
+        match input {
+            TargetSubmissionInput::Ready(request) => Ok(request),
+            TargetSubmissionInput::PowerOffAllOnline { operation_id } => {
+                let devices = self.active_device_ids().await;
+                // Waiting for actor replies must not consume the shutdown window.
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .context(BeforeEpochSnafu)?;
+                let expires_at_unix_ms =
+                    i64::try_from(now.as_millis() + 60_000).context(DeadlineOutOfRangeSnafu)?;
+                Ok(TargetSubmissionRequest {
+                    operation_id,
+                    scope: TargetScope::AllOnlineEnabled(devices),
+                    action: TargetAction::PowerOff { expires_at_unix_ms },
+                })
+            }
+        }
+    }
+
     pub(crate) async fn incidents(&self) -> Result<IncidentOverview, IncidentError> {
         let (mut overview, enabled) = self.runtime.incidents().await?;
         if overview
