@@ -32,7 +32,16 @@ impl PowerControlComponent {
         id: &DeviceId,
         now: i64,
     ) -> Result<bool, PersistenceError> {
-        Ok(db::find(tx, id)?.is_some_and(|(_, deadline)| deadline.is_some_and(|end| end >= now)))
+        Self::shutdown_pending_at(db::find(tx, id)?.unwrap_or_default(), now)
+    }
+
+    pub(in crate::component) fn shutdown_pending_at(
+        persisted: (Option<i64>, Option<i64>),
+        now: i64,
+    ) -> Result<bool, PersistenceError> {
+        Ok(parse(persisted)?
+            .expires_at_unix_ms
+            .is_some_and(|end| end >= now))
     }
 
     pub(crate) const fn new(database: Database) -> Self {
@@ -52,7 +61,7 @@ impl PowerControlComponent {
                     return Err(PowerError::DeviceNotFound);
                 }
                 if let Some(value) = db::find(transaction, &device_id)? {
-                    parse(value)
+                    parse(value).map_err(PowerError::from)
                 } else {
                     Ok(PowerControlTarget {
                         shutdown_epoch: None,
@@ -98,7 +107,7 @@ fn find_or_insert(
         return Err(PowerError::DeviceNotFound);
     }
     if let Some(value) = db::find(transaction, device_id)? {
-        parse(value)
+        parse(value).map_err(PowerError::from)
     } else {
         require_one(db::insert(transaction, device_id)?)?;
         Ok(PowerControlTarget {
@@ -108,7 +117,9 @@ fn find_or_insert(
     }
 }
 
-fn parse((epoch, deadline): (Option<i64>, Option<i64>)) -> Result<PowerControlTarget, PowerError> {
+fn parse(
+    (epoch, deadline): (Option<i64>, Option<i64>),
+) -> Result<PowerControlTarget, PersistenceError> {
     match (epoch, deadline) {
         (None, None) => Ok(PowerControlTarget {
             shutdown_epoch: None,
@@ -118,9 +129,9 @@ fn parse((epoch, deadline): (Option<i64>, Option<i64>)) -> Result<PowerControlTa
             shutdown_epoch: Some(epoch.cast_unsigned()),
             expires_at_unix_ms: Some(deadline),
         }),
-        _ => Err(PowerError::InvalidPersistedFacts {
-            source: crate::db::PersistenceError::invalid("persisted facts"),
-        }),
+        _ => Err(PersistenceError::invalid(
+            "power shutdown epoch and deadline",
+        )),
     }
 }
 fn require_one(rows: usize) -> Result<(), PowerError> {

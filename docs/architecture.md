@@ -571,7 +571,7 @@ BindingAccessActualState { assignment_state, credential_state, context? }
 
 管理员通过 `PUT /api/v2/devices/{device_id}/spare` 的 `reserved` 字段指定或移除备用机。只有启用且未绑定的设备可以指定。首次指定记录当前 Home 重置目标编号，重复指定保留原编号。指定本身不清理文件。备用期间 Server 忽略本机座位输入，移除指定时更新已有 negotiation，使之前的输入失效。备用标记与设备生命周期独立，既有全体启用设备操作仍包含已启用的备用机。
 
-管理员和查看员通过 `GET /api/v2/spares` 读取备用机设备编号和当前候选状态。备用机须在指定后由管理员明确发起 Home 重置并确认完成。当前连接必须已上报有效状态，绑定凭据已清除，运行配置已生效，Waiting 位于前台且两个桌面均就绪。未绑定时网关应处于 Blocked，凭据编号和叶证书摘要须匹配目标。关机请求有效期内不可换入。
+管理员和查看员通过 `GET /api/v2/spares` 读取备用机设备编号和当前候选状态。备用机须在指定后由管理员明确发起 Home 重置并确认完成。当前连接必须已上报有效状态，绑定凭据已清除，运行配置已生效，Waiting 位于前台且两个桌面均就绪。未绑定时网关应处于 Blocked，凭据编号和叶证书摘要须匹配目标。服务端在查询备用机列表和执行换机事务时都会校验关机目标。`shutdown_epoch` 和关机期限必须同时为空或同时为正数，否则查询或换机失败。关机请求有效期内不可换入。
 
 管理员向 `POST /api/v2/devices/{device_id}/replacement` 提交原绑定编号 `previous_binding_id`、备用机编号 `spare_device_id` 及已现场隔离原机的确认 `original_isolated`。原机可离线，现场人员负责隔离仍可操作的旧会话。服务端在取得原机的 authority fence 前读取备用机的当前观测，避免两个方向相反的换机请求各自持锁等待对方的 DeviceActor。取得锁后，服务端在一个写事务中复核双方启用状态、原绑定、座位映射、备用资格、negotiation、Home 和 Session 目标以及关机期限。事务将原机禁用并解绑，为原机生成新的 negotiation，消费备用机标记和 negotiation，将原座位以新绑定编号分配给备用机并保存回执。提交后，服务端在原机的 authority fence 上标记禁用，释放锁后断开原机当前连接，通知新机读取目标。原机文件保留，新机继续显示 Waiting。操作不迁移本地文件。
 

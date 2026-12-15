@@ -29,15 +29,11 @@ impl BindingComponent {
         self.database
             .read(|tx| {
                 let now = DeviceComponent::now_ms(tx)?;
-                Ok(db::spares(tx)?
-                    .into_iter()
-                    .map(|(id, baseline, deadline)| {
-                        (id, baseline, deadline.is_some_and(|end| end >= now))
-                    })
-                    .collect())
+                db::spares(tx, now)
             })
             .await
             .map_err(TransactionError::into_error)
+            .map_err(BindingError::from)
     }
 
     pub(crate) async fn set_spare(&self, id: DeviceId, reserve: bool) -> Result<(), BindingError> {

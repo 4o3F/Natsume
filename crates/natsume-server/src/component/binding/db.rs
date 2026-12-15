@@ -382,25 +382,31 @@ pub(super) fn spare_baseline(
         .map_err(PersistenceError::from)
 }
 
-type PersistedSpare = (DeviceId, i64, Option<i64>);
-pub(super) fn spares(tx: &mut Transaction<'_>) -> Result<Vec<PersistedSpare>, PersistenceError> {
+pub(super) fn spares(
+    tx: &mut Transaction<'_>,
+    now: i64,
+) -> Result<Vec<(DeviceId, i64, bool)>, PersistenceError> {
+    use crate::component::power::PowerControlComponent;
     use crate::diesel_schema::device_power_targets as power;
     use diesel::{JoinOnDsl as _, NullableExpressionMethods as _};
+    type Row = (String, i64, Option<i64>, Option<i64>);
     spares::table
         .left_join(power::table.on(power::device_id.eq(spares::device_id)))
         .select((
             spares::device_id,
             spares::baseline_reset_epoch,
+            power::shutdown_epoch.nullable(),
             power::expires_at_unix_ms.nullable(),
         ))
         .order(spares::device_id)
-        .load::<(String, i64, Option<i64>)>(tx.connection())
+        .load::<Row>(tx.connection())
         .map_err(PersistenceError::from)?
         .into_iter()
-        .map(|(id, baseline, deadline)| {
-            DeviceId::parse(&id)
-                .map(|id| (id, baseline, deadline))
-                .ok_or_else(|| PersistenceError::invalid("spare device id"))
+        .map(|(id, baseline, epoch, deadline)| {
+            let id =
+                DeviceId::parse(&id).ok_or_else(|| PersistenceError::invalid("spare device id"))?;
+            let pending = PowerControlComponent::shutdown_pending_at((epoch, deadline), now)?;
+            Ok((id, baseline, pending))
         })
         .collect()
 }
