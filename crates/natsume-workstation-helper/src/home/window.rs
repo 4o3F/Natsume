@@ -261,11 +261,31 @@ pub(crate) fn query(root: &Path) -> Result<Option<HomeResetProgress>, ResourceCo
     Ok(progress)
 }
 
+async fn join_task<T>(
+    epoch: u64,
+    handle: JoinHandle<Result<T, ResetError>>,
+) -> Result<T, ResourceControlError> {
+    handle
+        .await
+        .context(JoinSnafu)
+        .inspect_err(|error| {
+            tracing::warn!(
+                reset_epoch = epoch,
+                phase = "join",
+                error_category = error.category(),
+                "home reset background task unavailable"
+            );
+        })
+        .and_then(|result| result)
+        .map_err(ResetError::into_control)
+}
+
 async fn enter(
     root: &Path,
     connection: &Connection,
     window: &mut Window,
-) -> Result<admission::MaintenanceGuard, ResourceControlError> {
+    mutation: admission::MutationGuard,
+) -> Result<(admission::MutationGuard, admission::MaintenanceGuard), ResourceControlError> {
     admission::close(root)?;
     session::drain_contest(connection, root, window.captured().as_ref()).await?;
     let guard = admission::maintenance(root)?;
@@ -287,8 +307,18 @@ async fn enter(
         window.maintaining = true;
         window.persist(root)?;
     }
-    super::cleanup::run(root, window.epoch)?;
-    Ok(guard)
+    let epoch = window.epoch;
+    let root = root.to_owned();
+    let worker = tokio::task::spawn_blocking(move || {
+        super::cleanup::run(&root, epoch).context(OperationSnafu)?;
+        Ok((mutation, guard))
+    });
+    // Keep joining the worker even if the request times out. Only a live caller
+    // can take the guards back and continue the Home transaction.
+    tokio::spawn(join_task(epoch, worker))
+        .await
+        .context(JoinSnafu)
+        .map_err(ResetError::into_control)?
 }
 
 fn require_epoch(root: &Path, epoch: u64) -> Result<Option<Window>, ResourceControlError> {
@@ -314,7 +344,7 @@ pub(crate) async fn prepare(
     epoch: u64,
     waiting: &GraphicalSession,
 ) -> Result<(), ResourceControlError> {
-    let _mutation = admission::mutation(root)?;
+    let mutation = admission::mutation(root)?;
     let owned = require_epoch(root, epoch)?;
     if owned.is_none() && verified_mount(root, epoch)? {
         return admission::open(root);
@@ -369,7 +399,7 @@ pub(crate) async fn prepare(
         window.persist(root)?;
         window
     };
-    let _admission = enter(root, connection, &mut window).await?;
+    let _guards = enter(root, connection, &mut window, mutation).await?;
     super::prepare(root, epoch)
 }
 
@@ -379,7 +409,7 @@ pub(crate) async fn apply(
     epoch: u64,
     worked: &mut bool,
 ) -> Result<(), ResourceControlError> {
-    let _mutation = admission::mutation(root)?;
+    let mutation = admission::mutation(root)?;
     let window = require_epoch(root, epoch)?;
     if window.is_none() && verified_mount(root, epoch)? {
         return Ok(());
@@ -387,7 +417,7 @@ pub(crate) async fn apply(
     *worked = true;
     let mut window =
         window.ok_or_else(|| rejected("Home maintenance window has not been prepared"))?;
-    let _admission = enter(root, connection, &mut window).await?;
+    let _guards = enter(root, connection, &mut window, mutation).await?;
     super::apply(root, epoch)
 }
 
@@ -469,7 +499,7 @@ async fn recover_owned(
         window.persist(root)?;
         window
     };
-    let guard = enter(root, connection, &mut window).await?;
+    let (mutation, guard) = enter(root, connection, &mut window, mutation).await?;
     let progress = super::query(root)?;
     if progress
         .as_ref()
@@ -541,14 +571,15 @@ async fn verify_with_removal(
             phase: HomeResetPhase::Draining,
         });
     }
-    let guard = if let Some(mut window) = owned {
-        Some(enter(root, connection, &mut window).await?)
+    let (mutation, guard) = if let Some(mut window) = owned {
+        let (mutation, guard) = enter(root, connection, &mut window, mutation).await?;
+        (mutation, Some(guard))
     } else {
         if !super::cleanup::complete(root, epoch)? {
             admission::close(root)?;
             return Err(rejected("native reset completion has not been established"));
         }
-        None
+        (mutation, None)
     };
     let phase = super::require_target_progress(root, epoch)?;
     if phase != HomeResetPhase::Prepared
@@ -1297,6 +1328,46 @@ mod tests {
         })
         .await
         .unwrap_or_else(|error| panic!("background task did not finish: {error}"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_timeout_retains_both_guards_until_the_worker_exits() -> Result<(), TestError> {
+        use tokio::time::{Duration, timeout};
+
+        let root = pending_fixture(HomeResetPhase::Prepared)?;
+        fs::remove_file(super::super::state_directory(root.path()).join("cleanup-complete"))?;
+        let (connection, _peer) = maintenance_peer().await?;
+        let (reading, release) = crate::tests::stall_read(root.path().join("proc/self/mountinfo"))?;
+        {
+            let mut worked = false;
+            let request = apply(root.path(), &connection, 7, &mut worked);
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                result = &mut request => panic!("request blocked the runtime until cleanup ended: {result:?}"),
+                started = reading => assert!(started.is_ok(), "cleanup never read mount information"),
+            }
+            assert!(timeout(Duration::from_millis(50), request).await.is_err());
+        }
+        assert!(admission::mutation(root.path()).is_err());
+        assert!(admission::maintenance(root.path()).is_err());
+        assert!(admission::require_open(root.path()).is_err());
+        assert!(release.send(()).is_ok());
+        let finished = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(_mutation) = admission::mutation(root.path())
+                    && let Ok(_maintenance) = admission::maintenance(root.path())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(finished.is_ok(), "cleanup did not release its guards");
+        assert!(Window::read(root.path())?.is_some());
+        assert!(admission::require_open(root.path()).is_err());
+        Ok(())
     }
 
     #[tokio::test]

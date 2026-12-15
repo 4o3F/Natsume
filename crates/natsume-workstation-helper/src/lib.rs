@@ -437,19 +437,51 @@ pub(crate) mod tests {
         HardwareSourceStatus, MachineIdentityOutcome, PRIVILEGED1_PATH, Privileged1Proxy,
     };
     use tempfile::TempDir;
-    use tokio::net::UnixStream;
+    use tokio::{net::UnixStream, sync::oneshot};
 
     use super::*;
 
     use std::{
         collections::BTreeMap,
-        sync::{Arc, Mutex, MutexGuard},
+        sync::{Arc, Mutex, MutexGuard, mpsc},
     };
     use tracing::{
         Event, Subscriber,
         field::{Field, Visit},
     };
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    /// A writer on a separate thread can unblock a stalled runtime if the test fails.
+    pub(crate) fn stall_read(
+        path: PathBuf,
+    ) -> Result<(oneshot::Receiver<()>, mpsc::Sender<()>), home::cleanup::tests::TestError> {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        use std::time::{Duration, Instant};
+
+        fs::remove_file(&path)?;
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        let (opened, reading) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let _writer = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match open(&path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+                    Ok(writer) => {
+                        fs::remove_file(&path)?;
+                        let _sent = opened.send(());
+                        let _released = wait.recv_timeout(Duration::from_secs(3));
+                        drop(writer);
+                        return Ok::<_, home::cleanup::tests::TestError>(());
+                    }
+                    Err(rustix::io::Errno::NXIO) if Instant::now() < deadline => {
+                        std::thread::yield_now();
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        });
+        Ok((reading, release))
+    }
 
     static SUBSCRIBER_LOCK: Mutex<()> = Mutex::new(());
     pub(crate) struct SubscriberGuard {
