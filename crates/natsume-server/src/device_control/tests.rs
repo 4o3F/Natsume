@@ -1202,6 +1202,83 @@ fn reconcile_faults_distinguish_client_transient_and_server_errors() {
 }
 
 #[tokio::test]
+async fn invalid_and_single_device_submissions_do_not_wait_for_an_unrelated_actor()
+-> Result<(), crate::test_error::TestError> {
+    use crate::{component::operator::tests::PasswordVerificationTestGuard, test_error::TestError};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use serde_json::json;
+    use tower::ServiceExt as _;
+
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let fixture = Fixture::new().await;
+    let device = fixture.activate(&fixture_key(0x77)).await;
+    let credentials = json!({"login_name":"target-admin", "password":"target-password1!"});
+    crate::http::tests::seed_operator(&fixture.database, "target-admin", "target-password1!")
+        .await?;
+    let login = fixture
+        .application
+        .clone()
+        .oneshot(
+            Request::post("/api/v2/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(credentials.to_string()))?,
+        )
+        .await?;
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .ok_or(TestError::missing("session cookie"))?
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or(TestError::missing("session cookie"))?;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let unrelated =
+        DeviceId::parse(&Uuid::now_v7().to_string()).ok_or(TestError::missing("device"))?;
+    let (_handle, supervisor) = super::actor::spawn_test_actor(
+        &fixture.runtime.device_control().registry,
+        unrelated,
+        async move {
+            let _ = released.await;
+        },
+    )
+    .await
+    .ok_or(TestError::missing("unrelated actor"))?;
+    let submit = |operation_id: &str| {
+        let payload = json!({
+            "operation_id": operation_id,
+            "scope": {"kind":"devices", "device_ids":[device.as_text()]},
+            "action": {"kind":"reset_home"}
+        });
+        Request::post("/api/v2/target-submissions")
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+    };
+    let invalid = fixture.application.clone().oneshot(submit("bad")?);
+    let reset = fixture
+        .application
+        .clone()
+        .oneshot(submit(&Uuid::now_v7().to_string())?);
+    let bound = Duration::from_secs(3);
+    let (invalid, reset) = tokio::join!(timeout(bound, invalid), timeout(bound, reset));
+    release.send(())?;
+    timeout(bound, supervisor).await?;
+    assert!(
+        invalid.is_ok() && reset.is_ok(),
+        "timed out waiting for unrelated actor: invalid={}, reset_home={}",
+        invalid.is_err(),
+        reset.is_err()
+    );
+    assert_eq!(invalid??.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(reset??.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_http_mutation_commits_and_publishes_the_complete_target()
 -> Result<(), crate::test_error::TestError> {
     use crate::component::operator::{
@@ -1519,22 +1596,24 @@ async fn periodic_refresh_recovers_the_current_target_without_dirty() {
 }
 
 #[tokio::test]
-async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
+async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path()
+-> Result<(), crate::test_error::TestError> {
+    use crate::component::target_submission::{
+        TargetAction, TargetScope, TargetSubmissionInput, TargetSubmissionRequest,
+    };
+
     let fixture = Fixture::new().await;
+    let control = fixture.runtime.device_control();
     let device_id = fixture.activate(&fixture_key(0x64)).await;
     let (outbound, mut outgoing) = mpsc::channel(1);
-    let (session_id, handle) =
-        replace_current_lease(fixture.runtime.device_control(), device_id, outbound).await;
+    let (session_id, handle) = replace_current_lease(control, device_id, outbound).await;
+    let bound = Duration::from_secs(5);
 
     assert!(matches!(
-        fixture
-            .runtime
-            .device_control()
-            .registry
-            .read_connection_state(device_id)
-            .await,
+        control.registry.read_connection_state(device_id).await,
         DeviceConnectionState::AwaitingFreshState
     ));
+    assert_eq!(timeout(bound, control.active_device_ids()).await?, []);
     let expected_actual = valid_snapshot()
         .actual
         .unwrap_or_else(|| panic!("the fixture Actual is absent"));
@@ -1561,13 +1640,7 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
         .await
         .unwrap_or_else(|_| panic!("the initial target was not emitted"))
         .unwrap_or_else(|| panic!("the active lease closed unexpectedly"));
-    match fixture
-        .runtime
-        .device_control()
-        .registry
-        .read_connection_state(device_id)
-        .await
-    {
+    match control.registry.read_connection_state(device_id).await {
         DeviceConnectionState::Active {
             actual,
             received_at_unix_ms,
@@ -1577,10 +1650,21 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
         }
         _ => panic!("the current fresh Actual was not reported"),
     }
+    let operation_id = Uuid::now_v7();
+    let input = TargetSubmissionInput::PowerOffAllOnline { operation_id };
+    let earliest = crate::component::runtime::unix_ms() + 60_000;
+    let shutdown = timeout(bound, control.prepare_target_submission(input)).await?;
+    let latest = crate::component::runtime::unix_ms() + 60_000;
+    assert!(matches!(
+        shutdown,
+        Ok(TargetSubmissionRequest {
+            operation_id: id,
+            scope: TargetScope::AllOnlineEnabled(ids),
+            action: TargetAction::PowerOff { expires_at_unix_ms },
+        }) if id == operation_id && ids == [device_id] && (earliest..=latest).contains(&expires_at_unix_ms)
+    ));
 
-    fixture
-        .runtime
-        .device_control()
+    control
         .evict_current_lease(
             device_id,
             FenceReason {
@@ -1590,20 +1674,17 @@ async fn connection_query_is_lease_scoped_and_evict_closes_the_outbound_path() {
         )
         .await;
     assert!(matches!(
-        fixture
-            .runtime
-            .device_control()
-            .registry
-            .read_connection_state(device_id)
-            .await,
+        control.registry.read_connection_state(device_id).await,
         DeviceConnectionState::Offline
     ));
+    assert_eq!(timeout(bound, control.active_device_ids()).await?, []);
     assert!(
         timeout(Duration::from_secs(5), outgoing.recv())
             .await
             .unwrap_or_else(|_| panic!("Evict did not close the outbound path"))
             .is_none()
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1748,6 +1829,56 @@ async fn missing_lifecycle_mutations_do_not_create_an_actor() {
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn opposing_replacements_and_shutdown_complete_with_pending_evictions()
+-> Result<(), crate::test_error::TestError> {
+    use crate::component::binding::{BindingError, Replacement};
+
+    let fixture = Fixture::new().await;
+    let first = fixture.activate(&fixture_key(0x71)).await;
+    let other_machine = MachineHardwareId::parse("a9aa9d04-3ece-5567-8260-910930ff5e04")
+        .ok_or(crate::test_error::TestError::missing("second machine"))?;
+    let second = fixture.activate_on(other_machine, &fixture_key(0x72)).await;
+    let control = fixture.runtime.device_control();
+    let queries_queued = Arc::new(tokio::sync::Barrier::new(3));
+    for device_id in [first, second] {
+        control
+            .registry
+            .spawn_actor_with_pending_eviction(device_id, Arc::clone(&queries_queued))
+            .await;
+    }
+
+    let accepted = admission(control);
+    let replace = |original, spare| {
+        control.replace_device(
+            &accepted,
+            Replacement {
+                original,
+                previous: Uuid::now_v7(),
+                spare,
+            },
+            JournalContext::default(),
+        )
+    };
+    let replacements = async { tokio::join!(replace(first, second), replace(second, first)) };
+    tokio::pin!(replacements);
+    assert!(futures_util::poll!(&mut replacements).is_pending());
+    timeout(Duration::from_secs(5), queries_queued.wait()).await?;
+    let completed = timeout(Duration::from_secs(5), replacements).await;
+    // Check shutdown even if the admitted replacements are still waiting for the actors.
+    timeout(Duration::from_secs(3), control.shutdown()).await?;
+    let (forward, reverse) = completed?;
+    for result in [forward, reverse] {
+        assert!(matches!(
+            result,
+            Err(super::DeviceConvergenceError::Binding {
+                source: BindingError::DeviceNotEligible
+            })
+        ));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -3647,9 +3778,21 @@ impl Fixture {
     }
 
     async fn activate(&self, signing_key: &ControlSigningKey) -> DeviceId {
-        let evidence = ValidatedEnrollmentEvidence::new(
+        self.activate_on(
             MachineHardwareId::parse(MACHINE_HARDWARE_ID)
                 .unwrap_or_else(|| panic!("the fixture Machine Hardware ID is valid")),
+            signing_key,
+        )
+        .await
+    }
+
+    async fn activate_on(
+        &self,
+        machine: MachineHardwareId,
+        signing_key: &ControlSigningKey,
+    ) -> DeviceId {
+        let evidence = ValidatedEnrollmentEvidence::new(
+            machine,
             ControlPublicKey::parse(signing_key.public_key())
                 .unwrap_or_else(|| panic!("the fixture control key is valid")),
             EvidenceQuality::Strong,

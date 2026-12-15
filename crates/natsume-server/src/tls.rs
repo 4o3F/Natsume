@@ -127,8 +127,12 @@ impl Listener for TlsListener {
             tokio::select! {
                 biased;
                 completed = self.handshakes.join_next(), if has_in_flight_handshakes => {
-                    if let Some(Ok(Some(connection))) = completed {
-                        return connection;
+                    match completed {
+                        Some(Ok(Some(connection))) => return connection,
+                        Some(Err(source)) => {
+                            tracing::warn!(error = %crate::task::TaskFailure::from(source), "TLS handshake task failed");
+                        }
+                        Some(Ok(None)) | None => {}
                     }
                 }
                 accepted = self.tcp_listener.accept() => {
@@ -465,6 +469,40 @@ pub(crate) mod tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(2);
     const HEALTH_REQUEST: &[u8] =
         b"GET /api/v2/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn handshake_task_failures_are_reported_without_panic_payloads()
+    -> Result<(), crate::test_error::TestError> {
+        use crate::{
+            config::LogLevel,
+            logging::tests::{CapturedLogs, SubscriberTestGuard},
+        };
+        use tracing::instrument::WithSubscriber as _;
+
+        let identity = TestIdentity::new(LOCALHOST)?;
+        let mut listener = bind_identity(&identity).await?;
+        listener
+            .handshakes
+            .spawn(async { panic!("handshake_secret_canary") });
+        listener.handshakes.spawn(std::future::pending()).abort();
+        let _guard = SubscriberTestGuard::acquire();
+        let captured = CapturedLogs::default();
+        timeout(TEST_TIMEOUT, async {
+            while !listener.handshakes.is_empty() {
+                let mut accepting = std::pin::pin!(listener.accept());
+                assert!(futures_util::poll!(&mut accepting).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .with_subscriber(captured.subscriber(LogLevel::Warn))
+        .await?;
+        let logs = captured.text()?;
+        assert_eq!(logs.matches("TLS handshake task failed").count(), 2);
+        assert!(logs.contains("the task panicked"));
+        assert!(logs.contains("the task was cancelled"));
+        assert!(!logs.contains("handshake_secret_canary"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn accepted_connection_uses_hybrid_key_exchange_and_nodelay() -> Result<(), TestFailure> {

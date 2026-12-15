@@ -1070,6 +1070,45 @@ impl BindingComponent {
 }
 
 #[tokio::test]
+async fn spare_listing_and_replacement_reject_an_invalid_expired_shutdown()
+-> Result<(), crate::test_error::TestError> {
+    use crate::diesel_schema::device_power_targets as power;
+    let f = Fixture::new().await;
+    let id = f.insert_device("enabled").await;
+    let proof = f.prepare_spare(id).await;
+    let request = f.original("A-01", id).await;
+    f.database
+        .write(move |tx| {
+            diesel::insert_into(power::table)
+                .values((
+                    power::device_id.eq(id.as_text()),
+                    power::shutdown_epoch.eq(0_i64),
+                    power::expires_at_unix_ms.eq(1_i64),
+                ))
+                .execute(tx.connection())
+        })
+        .await?;
+
+    let listing = f.component.spares().await;
+    let replacement = f.component.replace_for_test(request, Some(proof)).await;
+    assert!(
+        matches!(listing, Err(BindingError::InvalidPersistedFacts { .. }))
+            && matches!(replacement, Err(BindingError::InvalidPersistedFacts { .. })),
+        "listing = {listing:?}, replacement = {replacement:?}"
+    );
+    assert_eq!(
+        f.bound(request.original)
+            .await
+            .context()
+            .binding_id()
+            .value(),
+        request.previous
+    );
+    assert_eq!(f.negotiation_id(id).await.value(), proof.negotiation);
+    Ok(())
+}
+
+#[tokio::test]
 async fn spare_shutdown_blocks_checkout_until_deadline() {
     use crate::component::power::PowerControlComponent;
     let f = Fixture::new().await;

@@ -7,6 +7,34 @@ use super::*;
 use crate::device_control::{ConnectionEnd, DispatchCause, DispatchMetadata, OutboundSnapshot};
 use crate::logging::tests::SubscriberTestGuard;
 
+#[tokio::test]
+async fn photo_refresh_reports_a_failed_settings_read_without_failing_the_mutation()
+-> Result<(), crate::test_error::TestError> {
+    use crate::{config::LogLevel, logging::tests::CapturedLogs};
+
+    let fixture = Fixture::new().await;
+    fixture
+        .database
+        .write(|tx| {
+            tx.connection()
+                .batch_execute("DROP TABLE workstation_waiting")
+                .map_err(PersistenceError::from)
+        })
+        .await?;
+    let _guard = SubscriberTestGuard::acquire();
+    let captured = CapturedLogs::default();
+    fixture
+        .runtime
+        .device_control()
+        .refresh_waiting_photos()
+        .with_subscriber(captured.subscriber(LogLevel::Warn))
+        .await;
+    let logs = captured.text()?;
+    assert!(logs.contains("Waiting photo refresh settings read failed"));
+    assert!(logs.contains("Waiting screen persistence failed"));
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Value {
     Text(String),

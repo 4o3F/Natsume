@@ -144,6 +144,10 @@ impl WorkstationReportQuery {
                 break;
             }
         }
+        let recorded_loss = self
+            .journal
+            .has_recorded_loss(from, to, bounds.high_water)
+            .await?;
         let journal = self.journal.health(&bounds);
         let mut report = WorkstationReport {
             from,
@@ -157,13 +161,13 @@ impl WorkstationReportQuery {
             replacements_without_timestamp,
             batches,
         };
-        report.missing = report.missing_data(unreadable);
+        report.missing = report.missing_data(unreadable, recorded_loss);
         Ok(report)
     }
 }
 
 impl WorkstationReport {
-    fn missing_data(&self, unreadable: bool) -> Vec<String> {
+    fn missing_data(&self, unreadable: bool, recorded_loss: bool) -> Vec<String> {
         let mut missing = Vec::new();
         if self.observed_from.is_none() {
             missing.push("no_records".to_owned());
@@ -178,10 +182,7 @@ impl WorkstationReport {
         if unreadable {
             missing.push("unreadable_events".to_owned());
         }
-        if self.journal.paused
-            || self.journal.dropped_total > 0
-            || !matches!(self.journal.status, super::dto::Availability::Ready)
-        {
+        if recorded_loss {
             missing.push("journal_loss_or_unavailable".to_owned());
         }
         if self.devices.iter().any(|row| !row.observed) {

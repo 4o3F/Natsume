@@ -104,7 +104,7 @@ pub struct InstallationSummary {
 pub struct WizardRollback {
     /// Filesystem removal, retention, and failure records for deployment and PKI entries.
     pub files: RollbackOutcome,
-    /// Failed stop or disable operations, retaining their original sources.
+    /// Failed enablement checks, stop or disable operations, retaining their original sources.
     pub service_failures: Vec<ServiceError>,
 }
 
@@ -344,6 +344,12 @@ impl CaMaterial {
     }
 }
 
+enum EnablementRollback {
+    Preserve,
+    Disable,
+    Recheck,
+}
+
 struct Wizard<'a, I, H> {
     interaction: &'a mut I,
     host: &'a mut H,
@@ -354,7 +360,7 @@ struct Wizard<'a, I, H> {
     applied: Option<ApplyReport>,
     pki_files: Vec<CreatedFile>,
     pki_directories: Vec<PathBuf>,
-    enabled: bool,
+    enablement_rollback: EnablementRollback,
     revealed: bool,
 }
 
@@ -395,7 +401,7 @@ pub fn run<I: Interaction, H: Host>(
         applied: None,
         pki_files: Vec::new(),
         pki_directories: Vec::new(),
-        enabled: false,
+        enablement_rollback: EnablementRollback::Preserve,
         revealed: false,
     };
     match wizard.execute() {
@@ -408,6 +414,9 @@ pub fn run<I: Interaction, H: Host>(
                     | WizardFailure::Back
                     | WizardFailure::Interaction {
                         source: InteractionError::Interrupted
+                    }
+                    | WizardFailure::Health {
+                        source: HealthError::Interrupted
                     }
             ) {
                 Ok(WizardOutcome::Aborted)

@@ -3,7 +3,7 @@ use crate::{
     db::{PersistenceError, Transaction},
     diesel_schema::{operator_invitations as invites, operator_password_resets as resets},
 };
-use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, sql_types::BigInt};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 use uuid::Uuid;
 
 type InvitationRow = (String, String, String, i64, i64);
@@ -11,11 +11,7 @@ type InvitationRow = (String, String, String, i64, i64);
 pub(in crate::component::operator) fn now(
     transaction: &mut Transaction<'_>,
 ) -> Result<i64, PersistenceError> {
-    diesel::select(diesel::dsl::sql::<BigInt>(
-        "CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-    ))
-    .get_result(transaction.connection())
-    .map_err(PersistenceError::from)
+    transaction.current_time_unix_ms()
 }
 
 fn invitation(row: InvitationRow) -> Result<InvitationSummary, PersistenceError> {

@@ -27,6 +27,10 @@ pub(crate) enum AcceptanceError {
     Authorization { source: validation::ValidationError },
     #[snafu(display("Photo saved manifest is invalid"))]
     Json { source: serde_json::Error },
+    #[snafu(display("Photo saved manifest violates the result contract"))]
+    Manifest {
+        source: natsume_photo_protocol::results::ResultError,
+    },
     #[snafu(display("Photo saved manifest is inconsistent"))]
     Corrupt,
 }
@@ -179,24 +183,38 @@ pub(crate) struct PhotoDecision {
 }
 
 fn load_verified_manifest(tx: &mut Transaction<'_>, id: Uuid) -> Result<(bool, SignedResults)> {
-    let (state, json) = db::jobs::load_manifest(tx, id)
+    let stored = db::jobs::load_manifest(tx, id)
         .context(PersistenceSnafu)?
         .context(NotFoundSnafu)?;
     ensure!(
         matches!(
-            state,
+            stored.state,
             super::imports::ResultImportState::Ready | super::imports::ResultImportState::Committed
         ),
         ConflictSnafu
     );
-    let json = json.context(CorruptSnafu)?;
+    let json = stored.json.context(CorruptSnafu)?;
     ensure!(
         json.len() <= natsume_photo_protocol::MANIFEST_LIMIT,
         CorruptSnafu
     );
-    let signed = serde_json::from_str(&json).context(JsonSnafu)?;
+    let signed: SignedResults = serde_json::from_str(&json).context(JsonSnafu)?;
+    // signing_bytes validates the manifest before canonicalizing it.
+    let hash = Sha256Digest::of(&signed.manifest.signing_bytes().context(ManifestSnafu)?);
+    let images: BTreeSet<_> = signed
+        .manifest
+        .results
+        .iter()
+        .map(TeamResult::image_entry)
+        .collect();
+    ensure!(
+        stored.manifest_id.as_deref() == Some(signed.manifest.manifest_id.as_str())
+            && stored.sha256.as_deref() == Some(hash.as_str())
+            && usize::try_from(stored.verified_images) == Ok(images.len()),
+        CorruptSnafu
+    );
     Ok((
-        state == super::imports::ResultImportState::Committed,
+        stored.state == super::imports::ResultImportState::Committed,
         signed,
     ))
 }
@@ -556,5 +574,178 @@ impl PhotoComponent {
             })
             .await
             .map_err(TransactionError::into_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::{Database, DatabaseConfig},
+        diesel_schema::{
+            photo_import_jobs as jobs, photo_initializations as initializations,
+            photo_sources as sources, photo_submissions,
+        },
+        test_error::TestError,
+    };
+    use diesel::{ExpressionMethods as _, QueryDsl as _, RunQueryDsl as _};
+    use natsume_photo_protocol::results::{ManifestId, ResultError};
+
+    type TestResult<T = ()> = std::result::Result<T, TestError>;
+
+    const SIGNED: &str =
+        include_str!("../../../../natsume-photo-protocol/tests/fixtures/results-v1.signed.json");
+
+    async fn fixture() -> TestResult<(tempfile::TempDir, Database)> {
+        let dir = tempfile::tempdir()?;
+        let database =
+            Database::connect_and_migrate(&DatabaseConfig::new(dir.path().join("photo.db"), true))
+                .await?;
+        Ok((dir, database))
+    }
+
+    fn ready_import(tx: &mut Transaction<'_>, signed: &SignedResults) -> TestResult<Uuid> {
+        let manifest = &signed.manifest;
+        let context = &manifest.context;
+        diesel::insert_into(sources::table)
+            .values((
+                sources::source_id.eq(context.source_id.as_str()),
+                sources::name.eq("Desk"),
+                sources::state.eq("enabled"),
+                sources::public_key.eq(manifest.signing_public_key.as_str()),
+                sources::confirmed.eq(1),
+                sources::created_at_unix_ms.eq(1_i64),
+            ))
+            .execute(tx.connection())?;
+        diesel::insert_into(initializations::table)
+            .values((
+                initializations::initialization_id.eq(context.initialization_id.as_str()),
+                initializations::source_id.eq(context.source_id.as_str()),
+                initializations::manifest_json.eq("{}"),
+                initializations::manifest_sha256.eq(context.initialization_sha256.as_str()),
+                initializations::completed_at_unix_ms.eq(1_i64),
+            ))
+            .execute(tx.connection())?;
+        let id = Uuid::now_v7();
+        let hash = Sha256Digest::of(&manifest.signing_bytes()?);
+        diesel::insert_into(jobs::table)
+            .values((
+                jobs::import_id.eq(id.to_string()),
+                jobs::state.eq("ready"),
+                jobs::manifest_id.eq(manifest.manifest_id.as_str()),
+                jobs::manifest_sha256.eq(hash.as_str()),
+                jobs::manifest_json.eq(serde_json::to_string_pretty(signed)?),
+                jobs::verified_images.eq(1_i64),
+                jobs::created_at_unix_ms.eq(1_i64),
+                jobs::updated_at_unix_ms.eq(1_i64),
+            ))
+            .execute(tx.connection())?;
+        Ok(id)
+    }
+
+    #[tokio::test]
+    async fn damaged_manifest_cannot_be_previewed_or_committed() -> TestResult {
+        let (_dir, database) = fixture().await?;
+        database
+            .write(|tx| {
+                let signed: SignedResults = serde_json::from_str(SIGNED)?;
+                let id = ready_import(tx, &signed)?;
+                let roster = PhotoRoster::from(Vec::new());
+                let mut empty = signed.clone();
+                empty.manifest.results.clear();
+                let mut changed = signed.clone();
+                changed.manifest.results[0].account.push('x');
+                let saved_id = &signed.manifest.manifest_id;
+                for (case, envelope, manifest_id, images) in [
+                    ("empty results", &empty, saved_id, 1_i64),
+                    ("changed contents", &changed, saved_id, 1),
+                    ("wrong ID", &signed, &ManifestId::generate(), 1),
+                    ("wrong image count", &signed, saved_id, 2),
+                ] {
+                    diesel::update(jobs::table.find(id.to_string()))
+                        .set((
+                            jobs::manifest_json.eq(serde_json::to_string(envelope)?),
+                            jobs::manifest_id.eq(manifest_id.as_str()),
+                            jobs::verified_images.eq(images),
+                        ))
+                        .execute(tx.connection())?;
+                    let preview = PhotoComponent::preview_in(tx, id, &roster);
+                    let commit = PhotoComponent::commit_in(tx, id, &roster);
+                    let state = jobs::table
+                        .find(id.to_string())
+                        .select(jobs::state)
+                        .first::<String>(tx.connection())?;
+                    assert_eq!(state, "ready", "{case}");
+                    for result in [preview, commit] {
+                        if envelope.manifest.results.is_empty() {
+                            assert!(
+                                matches!(
+                                    result,
+                                    Err(AcceptanceError::Manifest {
+                                        source: ResultError::Count
+                                    })
+                                ),
+                                "{case}"
+                            );
+                        } else {
+                            assert!(matches!(result, Err(AcceptanceError::Corrupt)), "{case}");
+                        }
+                    }
+                    assert_eq!(
+                        photo_submissions::table
+                            .count()
+                            .get_result::<i64>(tx.connection())?,
+                        0
+                    );
+                }
+                Ok::<_, TestError>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_image_counts_once_for_canonical_manifest_acceptance() -> TestResult {
+        let (_dir, database) = fixture().await?;
+        database
+            .write(|tx| {
+                let mut signed: SignedResults = serde_json::from_str(SIGNED)?;
+                let second = TeamResult {
+                    account_id: "account-B".into(),
+                    account: "team-B".into(),
+                    submission_id: SubmissionId::generate(),
+                    result_id: ResultId::generate(),
+                    ..signed.manifest.results[0].clone()
+                };
+                signed.manifest.results.push(second);
+                let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+                signed.manifest.signing_public_key =
+                    serde_json::from_value(hex::encode(key.verifying_key().to_bytes()).into())?;
+                let signed = signed.manifest.sign(&key)?;
+                let id = ready_import(tx, &signed)?;
+                let roster = PhotoRoster::from(Vec::new());
+                assert!(
+                    PhotoComponent::preview_in(tx, id, &roster)
+                        .is_ok_and(|preview| preview.entries.len() == 2)
+                );
+                assert!(
+                    PhotoComponent::commit_in(tx, id, &roster)
+                        .is_ok_and(|preview| preview.committed && preview.entries.len() == 2)
+                );
+                diesel::update(jobs::table.find(id.to_string()))
+                    .set(jobs::manifest_sha256.eq(None::<String>))
+                    .execute(tx.connection())?;
+                assert!(matches!(
+                    PhotoComponent::preview_in(tx, id, &roster),
+                    Err(AcceptanceError::Corrupt)
+                ));
+                assert!(matches!(
+                    PhotoComponent::commit_in(tx, id, &roster),
+                    Err(AcceptanceError::Corrupt)
+                ));
+                Ok::<_, TestError>(())
+            })
+            .await?;
+        Ok(())
     }
 }

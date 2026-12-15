@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use natsume_workstation_protocol::generated::{ClientStateSnapshot, ServerStateSnapshot};
+use natsume_workstation_ipc::WaitingTeam;
+use natsume_workstation_protocol::generated::{
+    ClientStateSnapshot, IncidentBoard, ServerStateSnapshot, WaitingAnnouncement,
+};
+use snafu::ResultExt as _;
 use tokio::{
     sync::watch,
     task::JoinHandle,
@@ -15,6 +19,60 @@ use crate::reconcile::{
 };
 
 pub(super) type LocalSnapshotTask = JoinHandle<Result<ClientStateSnapshot, SnapshotError>>;
+
+pub(super) struct PresentationUpdate {
+    team: Option<WaitingTeam>,
+    announcement: Option<WaitingAnnouncement>,
+    incidents: Option<IncidentBoard>,
+}
+
+pub(super) type Publication = JoinHandle<Result<i64, SnapshotError>>;
+
+/// Keep the latest full display, retaining an intervening unbind as a durable barrier.
+#[derive(Default)]
+pub(super) struct PresentationWrites {
+    pub(super) running: Option<Publication>,
+    unbind: Option<PresentationUpdate>,
+    latest: Option<PresentationUpdate>,
+}
+
+impl PresentationWrites {
+    pub(super) fn queue(&mut self, snapshots: &SnapshotReconciler, update: PresentationUpdate) {
+        if update.team.is_none() {
+            self.unbind = Some(update);
+            self.latest = None;
+        } else {
+            self.latest = Some(update);
+        }
+        if self.running.is_none() {
+            self.start_next(snapshots);
+        }
+    }
+
+    fn start_next(&mut self, snapshots: &SnapshotReconciler) {
+        self.running = self
+            .unbind
+            .take()
+            .or_else(|| self.latest.take())
+            .map(|update| {
+                snapshots.accept_presentation(update.team, update.announcement, update.incidents)
+            });
+    }
+
+    pub(super) async fn completed(
+        &mut self,
+        snapshots: &SnapshotReconciler,
+    ) -> Result<i64, SnapshotError> {
+        let Some(task) = self.running.as_mut() else {
+            return std::future::pending().await;
+        };
+        let result = task.await;
+        self.running = None;
+        let revision = result.context(crate::reconcile::StorageWorkerSnafu)??;
+        self.start_next(snapshots);
+        Ok(revision)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct ObservedTarget {
@@ -95,17 +153,15 @@ impl RetrySchedule {
     reason = "explicit scheduling and observation state preserve pump ownership"
 )]
 pub(super) fn queue_latest_plan(
-    snapshots: &Arc<SnapshotReconciler>,
-    current: &mut Option<CurrentPlan>,
+    snapshots: &SnapshotReconciler,
+    current: Option<&CurrentPlan>,
     pending: &mut Option<PendingPlan>,
     retry: &mut RetrySchedule,
-    retry_wakes: &mut watch::Receiver<()>,
     awaiting_target: bool,
     observation_running: bool,
     target: ServerStateSnapshot,
     last_received: &mut Option<Instant>,
-    next_plan: &mut u64,
-) -> Result<i64, SnapshotError> {
+) -> Result<PresentationUpdate, SnapshotError> {
     let received_at = Instant::now();
     let metadata = TargetMetadata::new(
         target
@@ -113,14 +169,15 @@ pub(super) fn queue_latest_plan(
             .as_ref()
             .ok_or(SnapshotError::InvalidServerSnapshot)?,
     );
-    let presentation = crate::reconcile::snapshot_presentation(&target);
     let mut target = target;
-    let announcement = target.waiting.take();
-    let incidents = target.incidents.take();
+    let presentation = PresentationUpdate {
+        team: crate::reconcile::snapshot_presentation(&target),
+        announcement: target.waiting.take(),
+        incidents: target.incidents.take(),
+    };
     let target = Arc::new(validate_server_snapshot(target)?);
-    let revision = snapshots.accept_presentation(presentation, announcement, incidents)?;
     let redundant = target_is_redundant(
-        current.as_ref().map(|plan| plan.target.state.as_ref()),
+        current.map(|plan| plan.target.state.as_ref()),
         pending.as_ref().map(|plan| plan.target.state.as_ref()),
         retry.target.as_ref().map(|target| target.state.as_ref()),
         awaiting_target && retry.deadline.is_none(),
@@ -128,7 +185,7 @@ pub(super) fn queue_latest_plan(
     );
     let action = if redundant {
         "coalesced"
-    } else if current.is_some() || observation_running {
+    } else if current.is_some() || pending.is_some() || observation_running {
         "queued"
     } else {
         "started"
@@ -139,7 +196,7 @@ pub(super) fn queue_latest_plan(
     );
     *last_received = Some(received_at);
     if redundant {
-        return Ok(revision);
+        return Ok(presentation);
     }
     let unchanged =
         retry.target.as_ref().map(|target| target.state.as_ref()) == Some(target.as_ref());
@@ -159,22 +216,13 @@ pub(super) fn queue_latest_plan(
         target,
         queued_at: received_at,
     };
-    if current.is_some() || observation_running {
-        if let Some(current) = current.as_ref() {
-            current.fence.cancel();
-        }
-        if let Some(replaced) = pending.replace(latest) {
-            replaced.fence.cancel();
-        }
-    } else {
-        *current = Some(start_plan(
-            Arc::clone(snapshots),
-            latest,
-            next_plan,
-            retry_wakes,
-        ));
+    if let Some(current) = current {
+        current.fence.cancel();
     }
-    Ok(revision)
+    if let Some(replaced) = pending.replace(latest) {
+        replaced.fence.cancel();
+    }
+    Ok(presentation)
 }
 
 pub(super) fn target_is_redundant(

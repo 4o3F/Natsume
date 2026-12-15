@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::http::Routes;
 use crate::http::middleware::audit::RequestAudit;
@@ -6,7 +6,7 @@ use axum::Extension;
 
 use axum::{
     Json,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware as axum_middleware,
@@ -15,10 +15,15 @@ use axum::{
     routing::{delete, get, post},
 };
 use base64::Engine as _;
+use futures_util::TryStreamExt as _;
 use serde::{Deserialize, Serialize};
+use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
-use super::super::{error::ApiError, middleware};
+use super::super::{
+    error::{ApiError, ApiErrorCode},
+    middleware,
+};
 use crate::component::import::{
     ImportComponent, ImportOperation, OrganizationDetails, PendingImportCandidate,
     RedactedImportPreview, TeamDetails,
@@ -38,6 +43,9 @@ pub(crate) struct RosterUpload {
     bytes: Bytes,
 }
 
+const ROSTER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const ROSTER_UPLOAD_TIMEOUT: Duration = Duration::from_mins(2);
+
 impl FromRequest<ImportState> for RosterUpload {
     type Rejection = Response;
 
@@ -46,9 +54,45 @@ impl FromRequest<ImportState> for RosterUpload {
             .import
             .try_begin()
             .map_err(|error| ApiError::from(error).into_response())?;
-        let bytes = Bytes::from_request(request, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
+        let Some(admission) = request
+            .extensions()
+            .get::<crate::lifecycle::Admission>()
+            .cloned()
+        else {
+            return Err(ApiError::unavailable("import_upload_not_admitted").into_response());
+        };
+        // Observe progress while leaving the body limit and rejections to Axum.
+        let progress = Arc::new(Notify::new());
+        let received = Arc::clone(&progress);
+        let request = request.map(|body| {
+            Body::from_stream(body.into_data_stream().inspect_ok(move |chunk| {
+                if !chunk.is_empty() {
+                    received.notify_one();
+                }
+            }))
+        });
+        let deadline = Instant::now() + ROSTER_UPLOAD_TIMEOUT;
+        let read = Bytes::from_request(request, state);
+        tokio::pin!(read);
+        let bytes = loop {
+            let idle = Instant::now() + ROSTER_IDLE_TIMEOUT;
+            tokio::select! {
+                biased;
+                () = admission.stopping() => {
+                    return Err(ApiError::unavailable("server_stopping").into_response());
+                }
+                () = tokio::time::sleep_until(deadline.min(idle)) => {
+                    return Err(ApiError::new(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "Request Timeout",
+                        ApiErrorCode::InvalidRequest,
+                        "import_upload_timeout",
+                    ).into_response());
+                }
+                result = &mut read => break result.map_err(IntoResponse::into_response)?,
+                () = progress.notified() => {}
+            }
+        };
         Ok(Self { operation, bytes })
     }
 }
@@ -392,7 +436,6 @@ fn decode_preview_token(value: &str) -> Option<[u8; PREVIEW_TOKEN_BYTES]> {
 impl From<crate::component::import::ImportError> for ApiError {
     fn from(error: crate::component::import::ImportError) -> Self {
         use crate::component::import::ImportError;
-        use crate::http::error::ApiErrorCode;
         match error {
             ImportError::Busy => Self::unavailable("import_busy"),
             ImportError::InvalidWorkbook { source: diagnostic } => Self::new(

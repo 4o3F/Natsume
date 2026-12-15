@@ -125,7 +125,7 @@ impl Source {
 }
 
 pub(super) struct RetryWake {
-    connection: Connection,
+    pub(super) connection: Connection,
     changes: watch::Sender<()>,
 }
 

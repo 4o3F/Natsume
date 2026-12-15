@@ -149,11 +149,7 @@ pub(super) struct InitializationRecord {
 }
 
 pub(super) fn now(tx: &mut Transaction<'_>) -> Result<i64, PersistenceError> {
-    diesel::select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-        "CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-    ))
-    .get_result(tx.connection())
-    .map_err(PersistenceError::from)
+    tx.current_time_unix_ms().map_err(PersistenceError::from)
 }
 
 pub(super) fn source(

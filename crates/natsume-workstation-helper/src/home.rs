@@ -1,7 +1,7 @@
 use std::{
     ffi::{CString, OsStr},
-    fs::{self, File, OpenOptions},
-    io::{Read as _, Write as _},
+    fs::{self, File},
+    io::Read as _,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
@@ -14,6 +14,8 @@ use rustix::{
     fs::{Gid, Uid, chown},
     mount::{MountFlags, UnmountFlags, mount, unmount},
 };
+
+use crate::atomic_write::{self, Record};
 
 const TEMPLATE_RELATIVE_PATH: &str = "usr/lib/natsume/home-templates/current/lower";
 const STATE_RELATIVE_PATH: &str = "var/lib/natsume-privileged/home-reset";
@@ -157,9 +159,7 @@ fn prepare_generation(
     let mut fsync: Option<std::time::Duration> = None;
     let result = (|| {
         let state = state_directory(root);
-        if directory_metadata(&state).is_none() {
-            return Err(unavailable("Home reset state directory is unavailable"));
-        }
+        cleanup::require_state_directory(root)?;
         let generations = state.join("generations");
         ensure_directory(&generations)?;
         let generation = generations.join(epoch.to_string());
@@ -273,26 +273,9 @@ fn write_progress(
 }
 
 fn write_state(root: &Path, name: &str, encoded: &str) -> Result<(), ResourceControlError> {
+    cleanup::require_state_directory(root)?;
     let directory = state_directory(root);
-    if directory_metadata(&directory).is_none() {
-        return Err(unavailable("Home reset progress cannot be persisted"));
-    }
-    let temporary = directory.join(format!("{name}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    file.write_all(encoded.as_bytes())
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    file.sync_all()
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    fs::rename(temporary, directory.join(name))
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))
+    atomic_write::write(&directory.join(name), encoded.as_bytes(), Record::Home)
 }
 
 fn require_target_progress(
@@ -598,6 +581,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn state_publication_never_truncates_a_linked_temporary()
+    -> Result<(), super::cleanup::tests::TestError> {
+        let root = tempfile::tempdir()?;
+        let directory = state_directory(root.path());
+        fs::create_dir_all(&directory)?;
+        let outside = root.path().join("keep");
+        fs::write(&outside, "keep")?;
+        fs::hard_link(&outside, directory.join("progress.tmp"))?;
+        let result = super::write_state(root.path(), "progress", "7\nprepared\n");
+        assert_eq!(fs::read_to_string(outside)?, "keep");
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
     fn prepared_upper_inherits_the_contestant_home_metadata() {
         let fixture = fixture();
         prepare(fixture.path(), 7).unwrap_or_else(|error| panic!("prepare failed: {error}"));
@@ -786,6 +784,48 @@ pub(super) mod tests {
             verify(fixture.path(), 8).unwrap_or_else(|error| panic!("verify failed: {error}"));
 
         assert_eq!(progress.phase, HomeResetPhase::RecoveryRequired);
+    }
+
+    #[test]
+    fn state_rejects_a_symlink_in_the_publication_parent_chain()
+    -> Result<(), super::cleanup::tests::TestError> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir_all(state_directory(root.path()))?;
+        let original = root.path().join("original");
+        let parent = root.path().join("var/lib");
+        fs::rename(&parent, &original)?;
+        symlink(&original, &parent)?;
+        assert!(super::write_state(root.path(), "progress", "7\nprepared\n").is_err());
+        assert!(!super::marker_path(root.path()).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn state_rejects_writable_parents_before_replacing_progress()
+    -> Result<(), super::cleanup::tests::TestError> {
+        for relative in [
+            "var/lib",
+            "var",
+            "var/lib/natsume-privileged",
+            super::STATE_RELATIVE_PATH,
+            "",
+        ] {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(state_directory(root.path()))?;
+            let marker = super::marker_path(root.path());
+            fs::write(&marker, "original")?;
+            fs::set_permissions(
+                root.path().join(relative),
+                fs::Permissions::from_mode(0o775),
+            )?;
+            let result = super::write_state(root.path(), "progress", "7\nprepared\n");
+            assert!(
+                result.is_err(),
+                "accepted group-writable parent {relative:?}"
+            );
+            assert_eq!(fs::read_to_string(marker)?, "original");
+        }
+        Ok(())
     }
 
     #[test]

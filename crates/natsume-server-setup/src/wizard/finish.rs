@@ -1,4 +1,7 @@
-use super::{Host, InstallationSummary, Interaction, Step, Wizard, WizardFailure, WizardRollback};
+use super::{
+    EnablementRollback, Host, InstallationSummary, Interaction, Step, Wizard, WizardFailure,
+    WizardRollback,
+};
 use crate::{
     cli::ProbeCommand,
     deployment::{
@@ -12,7 +15,7 @@ use crate::{
     },
     probe::ProbeExit,
     process::BootstrapExit,
-    service::ServiceAction,
+    service::{ServiceAction, ServiceError},
 };
 use std::net::SocketAddr;
 
@@ -87,8 +90,17 @@ impl<I: Interaction, H: Host> Wizard<'_, I, H> {
         let result = self.host.systemctl(ServiceAction::DaemonReload);
         result?;
         self.check_interrupted()?;
+        let was_enabled = self.host.service_enabled()?;
+        self.check_interrupted()?;
         let result = self.host.systemctl(ServiceAction::Enable);
-        self.enabled = true;
+        if !was_enabled {
+            self.enablement_rollback = match &result {
+                Ok(()) => EnablementRollback::Disable,
+                Err(ServiceError::Launch { .. }) => EnablementRollback::Preserve,
+                // The command may have installed links before reporting failure.
+                Err(_) => EnablementRollback::Recheck,
+            };
+        }
         result?;
         self.check_interrupted()?;
         let result = self.host.systemctl(ServiceAction::Start);
@@ -179,12 +191,21 @@ impl<I: Interaction, H: Host> Wizard<'_, I, H> {
         }
         let mut outcome = WizardRollback::default();
         if system_writes {
+            let disable = match self.enablement_rollback {
+                EnablementRollback::Preserve => false,
+                EnablementRollback::Disable => true,
+                EnablementRollback::Recheck => match self.host.service_enabled() {
+                    Ok(enabled) => enabled,
+                    Err(error) => {
+                        outcome.service_failures.push(error);
+                        false
+                    }
+                },
+            };
             if let Err(error) = self.host.systemctl(ServiceAction::Stop) {
                 outcome.service_failures.push(error);
             }
-            if self.enabled
-                && let Err(error) = self.host.systemctl(ServiceAction::Disable)
-            {
+            if disable && let Err(error) = self.host.systemctl(ServiceAction::Disable) {
                 outcome.service_failures.push(error);
             }
             if let WizardFailure::Apply { source } = source {

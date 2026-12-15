@@ -553,6 +553,7 @@ BindingAccessActualState { assignment_state, credential_state, context? }
 - Server 不发送 `OPEN_BINDING_PROMPT`；
 - 每个 UNBOUND Device 恰有一个 current negotiation；
 - 志愿者确认时 Client 先持久化新 `submission_epoch` 和 Seat，再发布完整 Input；
+- 仅当本地 Binding 输入文件不存在时，Client 才按无记录处理。读取、解析或校验失败时，Client 报错并保留原文件，暂停分配新的 `submission_epoch` 和接受提交，直到能确定原记录的状态；
 - 网络 replay 不推进 epoch；
 - same epoch + same Seat 是 replay；
 - same epoch + different Seat 是 protocol violation；
@@ -570,9 +571,9 @@ BindingAccessActualState { assignment_state, credential_state, context? }
 
 管理员通过 `PUT /api/v2/devices/{device_id}/spare` 的 `reserved` 字段指定或移除备用机。只有启用且未绑定的设备可以指定。首次指定记录当前 Home 重置目标编号，重复指定保留原编号。指定本身不清理文件。备用期间 Server 忽略本机座位输入，移除指定时更新已有 negotiation，使之前的输入失效。备用标记与设备生命周期独立，既有全体启用设备操作仍包含已启用的备用机。
 
-管理员和查看员通过 `GET /api/v2/spares` 读取备用机设备编号和当前候选状态。备用机须在指定后由管理员明确发起 Home 重置并确认完成。当前连接必须已上报有效状态，绑定凭据已清除，运行配置已生效，Waiting 位于前台且两个桌面均就绪。未绑定时网关应处于 Blocked，凭据编号和叶证书摘要须匹配目标。关机请求有效期内不可换入。
+管理员和查看员通过 `GET /api/v2/spares` 读取备用机设备编号和当前候选状态。备用机须在指定后由管理员明确发起 Home 重置并确认完成。当前连接必须已上报有效状态，绑定凭据已清除，运行配置已生效，Waiting 位于前台且两个桌面均就绪。未绑定时网关应处于 Blocked，凭据编号和叶证书摘要须匹配目标。服务端在查询备用机列表和执行换机事务时都会校验关机目标。`shutdown_epoch` 和关机期限必须同时为空或同时为正数，否则查询或换机失败。关机请求有效期内不可换入。
 
-管理员向 `POST /api/v2/devices/{device_id}/replacement` 提交原绑定编号 `previous_binding_id`、备用机编号 `spare_device_id` 及已现场隔离原机的确认 `original_isolated`。原机可离线，现场人员负责隔离仍可操作的旧会话。服务端先读取备用机当前观测，再在一个写事务中复核双方启用状态、原绑定、座位映射、备用资格、negotiation、Home 和 Session 目标以及关机期限。事务将原机禁用并解绑，为原机生成新的 negotiation，消费备用机标记和 negotiation，将原座位以新绑定编号分配给备用机并保存回执。提交后断开原机当前连接，通知新机读取目标。原机文件保留，新机继续显示 Waiting。操作不迁移本地文件。
+管理员向 `POST /api/v2/devices/{device_id}/replacement` 提交原绑定编号 `previous_binding_id`、备用机编号 `spare_device_id` 及已现场隔离原机的确认 `original_isolated`。原机可离线，现场人员负责隔离仍可操作的旧会话。服务端在取得原机的 authority fence 前读取备用机的当前观测，避免两个方向相反的换机请求各自持锁等待对方的 DeviceActor。取得锁后，服务端在一个写事务中复核双方启用状态、原绑定、座位映射、备用资格、negotiation、Home 和 Session 目标以及关机期限。事务将原机禁用并解绑，为原机生成新的 negotiation，消费备用机标记和 negotiation，将原座位以新绑定编号分配给备用机并保存回执。提交后，服务端在原机的 authority fence 上标记禁用，释放锁后断开原机当前连接，通知新机读取目标。原机文件保留，新机继续显示 Waiting。操作不迁移本地文件。
 
 同一原绑定编号只能成功转移一次。两台设备及原绑定编号相同的重试返回原 `replacement_binding_id` 和 `replayed=true`，冲突请求拒绝。回执确认数据库中发生过这次转移，当前桌面和凭据状态由最新连接观测确认。
 
@@ -607,7 +608,7 @@ SessionControlTarget
 - 开机无有效 Target 或设备未绑定时显示 waiting；Home 健康后可通过固定 GDM API 预备 contest，再返回 waiting，不恢复旧 lease 的比赛放行。已经比赛中断网时保持现有会话，不因断网自动切换或重置；
 - 重启后重新连接 Server，收到当前有效 Target 且 Binding、Home、会话就绪条件满足时，恢复 Server 保存的前台目标；不以重启前的物理前台覆盖远程目标；
 - terminate 是仅作用于捕获的 contest 会话的单调 Transition；副作用前重检 boot/session，不得追逐 replacement。完成后正常收敛可经 GDM 重新准备 contest，不隐式 reset Home；
-- Helper 串行执行激活、登录、terminate 与 Home mutation，共享固定排他边界；新 plan 的最终呈现必须晚于旧副作用重新观测，不能把 D-Bus 超时解释为已取消；
+- Helper 串行执行激活、登录、terminate 与 Home mutation，共享固定排他边界。等待会话操作或 Home 恢复时，Helper 仍可响应只读查询。新 plan 的最终呈现必须晚于旧副作用重新观测，不能把 D-Bus 超时解释为已取消；
 - `/var/lib/natsume/state`由tmpfiles在Daemon启动前固定创建；Daemon不在运行时重建丢失的状态根目录；
 - Client 只在 durable completion 后推进 completed epoch。
 
@@ -631,9 +632,9 @@ UI 选择推进 revision 后，旧帧不再证明 readiness，但替换帧尚未
 
 Helper 仅接受固定角色和捕获的精确身份。登录通过固定的 gdm 身份单次入口，调用 GDM/libgdm 的 greeter API：创建或复用 greeter，选择镜像的 Wayland session entry，以固定 `gdm-contest`/`gdm-waiting` PAM 服务开始验证并请求启动桌面。调用者退出不影响由 GDM 管理的桌面；不接受任意账户、session entry、PAM 名或 unit，不直接启动 Xorg/GNOME，不修改 GDM/GNOME 程序或资源。
 
-开始认证前，固定 gdm 入口必须等待同一 seat0 Wayland greeter 的 GNOME 启动及 GDM 实际接收注册。Helper 的独立 system-bus observer 关联 RegisterSession 调用与成功回执，缓存仅对当前 boot、bus、GDM owner 和 greeter PID/start 有效；它不持有图形变更锁。固定 gdm UID 子进程核对 greeter 私有总线、SessionManager、原生 Wayland 输出/input 及精确前台，认证与启动前重复核对捕获身份。
+开始认证前，固定 gdm 入口必须等待同一 seat0 Wayland greeter 的 GNOME 启动及 GDM 实际接收注册。Helper 的独立 system-bus observer 关联 RegisterSession 调用与成功回执，缓存仅对当前 boot、bus、GDM owner 和 greeter PID/start 有效；它不持有图形变更锁。观察任务在 2 秒内依次建立查询连接和监控连接并完成 `BecomeMonitor` 调用，超时后重试。固定 gdm UID 子进程核对 greeter 私有总线、SessionManager、原生 Wayland 输出/input 及精确前台，认证与启动前重复核对捕获身份。
 
-整个准备由固定 root unit 在既有 40 秒内执行并记录阶段，退出或未知结果后重读真实会话。GDM 继续拥有 worker、display 和桌面；缺失注册回执不授权终止不明 greeter，也不能凭 SessionManager Running 提前开始登录。失败保留明确阶段和错误，有条件时返回 waiting；调用者退出不代表已开始的 GDM 登录被取消。
+固定 root unit 的准备时限为 40 秒。它先连接系统总线，再取得图形变更锁并重新核验对应角色的登录条件。建连、取锁和准备桌面共用前 35 秒，最后 5 秒用于在比赛登录失败时恢复 waiting。准备过程中记录各阶段，进程退出或结果未知时重读真实会话。GDM 继续拥有 worker、display 和桌面；缺失注册回执不授权终止不明 greeter，也不能凭 SessionManager Running 提前开始登录。失败保留明确阶段和错误，有条件时返回 waiting；调用者退出不代表已开始的 GDM 登录被取消。
 
 Registration 的既有失败事件与 prepare 结果事件附带 `registration_stage`、`registration_kind`、`registration_elapsed_us` 和 `registration_stage_elapsed_us`。阶段与分类使用固定值，区分 probe 不可用或错误、proof 缺失、缓存不匹配、GDM owner 缺失、重复 proof、身份不匹配和 greeter 替换。计时从进入 Registration 开始，在成功离开、失败或超时时冻结，两条事件复用冻结值；未进入 Registration 的路径省略计时字段。新增字段只包含固定分类和数值，轮询不增加事件。
 
@@ -654,10 +655,10 @@ Home reset 使用单调 `reset_epoch`：
 - Helper与原生systemd主机的PID 1共享mount namespace，Home的挂载和验证都在该域内执行；unit显式设置`PrivateMounts=no`，同时保留`PrivateNetwork=yes`与`RestrictAddressFamilies=AF_UNIX`；
 - systemd通过`OpenFile=/proc/1/ns/mnt:host-mount-namespace:read-only`预先打开固定宿主namespace，以唯一的fd 3交给Helper；Helper现有capability集合保持不变，无需`CAP_SYS_PTRACE`；该部署要求systemd支持`OpenFile`（253及以上）；
 - Helper注册D-Bus服务前核验`LISTEN_PID/FDS/FDNAMES`，跟随`/proc/self/ns/mnt`与`/proc/self/fd/3`并比较namespace对象的device/inode；缺失交接、读取失败或不一致都拒绝启动，防止其他unit配置或drop-in引入私有挂载域后仍报告`Verified`；
-- Helper状态固定在root-owned的`/var/lib/natsume-privileged/home-reset`，Daemon不能重命名或替换其目录树；
+- Helper 状态固定在 `/var/lib/natsume-privileged/home-reset`。写入前，Helper 逐级确认状态目录及其父目录均归 root 所有，且不允许组或其他用户写入。Daemon 不能重命名或替换其目录树。
 - reset 是切到 waiting、关闭 contest 登录入口、结束旧 contest、清 Home、由 GDM 重建 contest 的完整流程；正常 reset 保持 waiting 的 session/GNOME compositor/Agent 及 GDM 实例不变，允许 greeter、闪屏及短暂前台变化；
 - Helper 持有覆盖 Prepare/Apply/Verify/Recover 的 root-only 维护窗口。确认 waiting 可展示并激活后，先持久化 reset epoch、阶段和捕获的 contest boot/session，再撤销每次开机重建的 `/run/natsume-privileged/contest-permit` 许可；Prepare 负责结束捕获的比赛会话，不要求管理员另发 terminate；
-- 采用发行版 pam_exec 调用固定 Helper 门禁子命令，覆盖允许的 contest 图形登录栈的 auth/account/open_session。门禁在共享短锁内确认许可并原子登记 GDM worker 的 boot/PID/start-time；登记保留到精确 worker 退出，不因 pam_exec 返回或 close_session 提前删除；
+- 采用发行版 pam_exec 调用固定 Helper 门禁子命令，覆盖允许的 contest 图形登录栈的 auth/account/open_session。门禁在共享短锁内确认许可并原子登记 GDM worker 的 boot/PID/start-time。Helper 先同步临时文件，重命名后再同步登记目录。扫描登记时，只有持有排他锁的 Helper 才能清理写入中断留下的私有 `<pid>.pending` 文件。正式登记保留到对应 worker 退出，不因 pam_exec 返回或 close_session 提前删除。
 - Helper 关闭比赛登录许可、取消并排空登录事务，在同一文件排他锁内确认登记 worker、contest 会话、UID 进程、用户 manager 和 Home 占用均已消失。仅以 logind `GetUser` 返回的精确错误 `org.freedesktop.login1.NoSuchUser` 确认用户已最终退出并完成 `RemoveIPC`，其他 D-Bus 错误均保持比赛登录关闭；此后才允许普通卸载、清理或更换 Home。镜像设置 `UserStopDelaySec=0`，以满足现有 8 秒操作预算。取得 flock 后仍须核验上述条件；记录未知、损坏或操作超时时保持比赛登录关闭，禁止 force/lazy umount；
 - 移除旧的全局 home-ready/GDM 启动互锁，不停止 display-manager。waiting/greeter 不受 contest 门禁阻塞；双方禁用其他登录入口及 linger。只操作固定角色，不开放任意 unit 控制；
 - 当前 epoch 的宿主挂载和模板通过 Verify、完成进度 durable 后才允许 contest 登录；登录失败只重试桌面准备，不再次清空同一 generation。Home 完成与桌面/前台收敛独立上报，最终按最新 foreground_target 留在 waiting 或返回 contest；
@@ -670,8 +671,8 @@ Home reset 使用单调 `reset_epoch`：
 - Verify、RecoverHomeReset、RecoverLocalHome 和启动恢复共用一个任务槽；同 epoch 运行中只返回进度。Helper 重启或下一次调用发现持久待办时，在原 epoch 和捕获的 boot/session 下重新建立维护边界，继续删除剩余旧代次。RecoverLocalHome 在恢复持久进度前取得 mutation 锁、关闭比赛准入并核验清理策略；已运行的同 epoch 任务继续持有原维护边界。RPC 超时、Daemon 计划取消和控制连接断开不取消已接受的后台任务；删除失败保留进行中记录、维护窗口和剩余旧目录，供同 epoch 重试；
 - 扩展清理的完成记录归 root 所有，文件名为 `cleanup-complete`，精确格式为 `2\n<reset_epoch>\n`。确认用户最终退出、临时文件及 FUSE 和 keyring 清理完成后，先持久化该记录，再发布 Home `Verified` 和登录许可。Prepare/Apply/Verify/Recover、启动恢复和 PAM 许可重放均要求同一 epoch 的当前版本清理记录。旧版仅验证 Home 的 `Verified` 或仅证明 CLEAR 成功的 v1 记录均不足以放行；升级时保留旧状态、关闭比赛登录，并显式提交新的 reset epoch 捕获、排空和清理旧会话。恢复流程不得捕获或终止未经授权的新会话；
 - Daemon 对 Helper 的 `InProgress` 报告 Home `Resetting`，继续保留上一个 completed epoch 并维持访问关闭；仅在 Helper 报告 `HomeResetPhase::InProgress` 期间，按 500–1000 ms 抖动间隔轮询且不增长错误退避。Draining、Prepared、Applied 等其他阶段的重试沿用既有指数退避；实际 Home 控制错误继续报告 `RecoveryRequired` 并使用既有指数退避；已有唤醒提示仍可缩短当前等待。只有当前计划通过 Verify 确认 `Verified` 后才推进持久完成记录，周期观察不推进完成 epoch 或授予访问；
-- reset 仅清理 contestant Home，以及 `/tmp`、`/var/tmp`、`/run/lock` 和存在且有效的 `/var/crash` 中已确认属于 teams UID 的对象。目录遍历基于已打开的目录描述符，使用 nofollow 和 `NO_XDEV`，不跟随符号链接，也不跨越任何子挂载（包括同设备 bind mount）；保留共享目录和其他用户拥有的对象。遍历前，按精确 `user_id` 和固定路径范围识别遗留的 teams FUSE，并以普通方式卸载；未知、层叠、忙碌或不受管挂载均导致清理失败。teams 目录内含其他用户拥有的对象，或待删除对象的上级目录可被其他用户修改或重命名时，保留相关对象并保持比赛登录关闭，等待维护处理；
-- keyring 清理通过固定 `setpriv` 直接执行 Helper 的固定 `cleanup-keyrings` 子命令。子进程使用实际 teams UID/GID、空补充组、清空的环境、已移除的 inheritable/ambient capabilities 和 `NoNewPrivileges`，在新建的私有 session keyring 中调用安全 Rust API；长驻 Helper 的凭据保持不变，不使用 shell 或手写 unsafe。Helper 同步等待子进程；失败或超时时终止并回收子进程后才释放维护锁，避免留下后台清理任务。凭据核验失败、操作被拒绝或超时均保持比赛登录关闭；
+- reset 仅清理 contestant Home，以及 `/tmp`、`/var/tmp`、`/run/lock` 和存在且有效的 `/var/crash` 中已确认属于 teams UID 的对象。清理前，Helper 在上述各临时目录内准备同一文件系统上的 `.natsume-cleanup` 隔离目录，确认其归 root 所有、权限为 `0700` 且为空。待删除对象先移入隔离目录，再通过文件描述符复核设备号、inode 和属主，核验通过后才在隔离目录内删除。目录遍历基于已打开的目录描述符，使用 nofollow 和 `NO_XDEV`，不跟随符号链接，也不跨越任何子挂载（包括同设备 bind mount）；保留共享目录和其他用户拥有的对象。遍历前，按精确 `user_id` 和固定路径范围识别遗留的 teams FUSE，并以普通方式卸载；未知、层叠、忙碌或不受管挂载均导致清理失败。teams 目录内含其他用户拥有的对象，或待删除对象的上级目录可被其他用户修改或重命名时，保留相关对象并保持比赛登录关闭，等待维护处理；
+- keyring 清理通过固定 `setpriv` 直接执行 Helper 的固定 `cleanup-keyrings` 子命令。子进程使用实际 teams UID/GID、空补充组、清空的环境、已移除的 inheritable/ambient capabilities 和 `NoNewPrivileges`，在新建的私有 session keyring 中调用安全 Rust API；长驻 Helper 的凭据保持不变，不使用 shell 或手写 unsafe。Helper 在阻塞线程中执行清理并同步等待子进程。等待失败或超过清理时限时，Helper 终止并回收子进程。D-Bus 请求超时后，清理任务继续持有图形变更锁和维护锁，直到子进程已回收且清理结束。凭据核验失败、操作被拒绝或超时均保持比赛登录关闭；
 - keyring 清理用内核 Describe 逐一核验 `/proc/keys` 中密钥 serial 的实际属主并去重，再与 `/proc/key-users` 记录的该 UID 密钥总数比较，描述中的伪造换行或 UID 不参与属主判定。所有旧密钥和 keyring（包括仅被 keyring 限制规则引用的对象）均须失效（invalidate）；只有在原有时间预算内确认旧 serial 及描述已从内核中消失、该 UID 的密钥总数仅剩新建的 worker session，才允许发布完成记录。不延长预算等待默认 300 秒的垃圾回收。恶意移除 keyring WRITE/SETATTR/SEARCH 权限可能使清理无法完成，需要维护或重启；此时保持比赛登录关闭，不保证任意 ACL 下都能无重启恢复；
 - 镜像必须先限制受管用户通过系统服务持久写入并处理旧状态，最后发布归 root 所有的 `/etc/natsume/contest-reset-policy`，内容精确为 `1\n`；文件及每级父目录均须归 root 所有，且不得是符号链接或允许非特权用户写入。该文件是静态镜像契约，与站点配置和首次启动状态独立；每次发布或使用登录许可时均重新核验，包括已有 permit。镜像拒绝受管 UID 修改 colord、NetworkManager 和 power-profile 的状态或配置，保留只读功能和管理员操作；停用并 mask 本地 CUPS 的所有激活入口，保留 DOMjudge HTTP 打印；限制 privileged FUSE/utempter helpers。journald 设置 `SplitMode=none`，维护时撤销旧 per-UID journal 的受管用户 ACL，保护 utmp/wtmp 历史，并保留管理员及共享日志；
 - 当前版本清理记录对应的 epoch 已完成且宿主挂载仍有效时，同 epoch 重放或健康 Helper 重启仅重新核验，保留现有比赛桌面及完成后写入的 Home、临时文件和 keyring 数据。重启后若挂载丢失，只有确认不存在未捕获的比赛会话，才能在关闭比赛登录的维护窗口中恢复原 generation；已完成的清理范围不再清空；
@@ -688,6 +689,8 @@ Daemon 在现有 `SnapshotReconciler` 中从当前 Target 与新鲜 Actual 推�
 | 满足本地许可，且已绑定 | 不开放新绑定 | 同时满足Gateway/Binding/Runtime条件才READY |
 | Home为Resetting、RecoveryRequired，或reset epoch未完成 | 禁止 | BLOCKED |
 | Session为None、Starting、Terminating、Ambiguous、Error、未知，或terminate epoch未完成 | 禁止 | BLOCKED |
+
+Daemon 应用 Caddy 配置并设置 Binding 输入资格后，再次观测 Session。若本地访问许可在此期间失效，Daemon 立即撤销 Binding 输入资格，确认 Caddy 已加载 BLOCKED 后再上报，并安排重试。撤销资格导致 UI revision 变化时，`waiting_ready` 置为 `false`，直到 Agent 确认新画面。
 
 切到 waiting 本身允许保留上游访问，不撤销既有 Binding，不因前台切换必然重载 Caddy。关闭访问保留 Server 的 Binding 关系、身份及凭据，控制通信、状态上报和资源恢复仍可继续；观测错误沿用现有 lease 撤销、BLOCKED 确认和重连路径。Home 维护窗口的图形登录互锁仍由 Helper 独立持有。
 
@@ -1232,7 +1235,7 @@ Gateway和Binding各自由所属concrete implementation生成、持久化并重�
 
 Daemon 独占 Client 部署配置的读取与解析；在身份预检成功后、控制连接和桌面预备前，将从 `/etc/natsume/config.toml` 解析出的 `[site].gateway_hostname` 通过固定 `ConfigureLocalGateway` 能力传给 Helper。Helper 只校验传入域名的合法性，再同步本机 `/etc/hosts` 的 Gateway loopback 映射、`/etc/firefox/policies/policies.json` 的主页和比赛书签，以及 `/etc/natsume/submit.env` 的公开提交地址；不读取或解析 Client 配置，不接受任意路径或文件内容。镜像提供 Firefox 基础策略、CA 信任及读取提交配置的 `submit` 启动器，部署域名由 Natsume 启动时派生，修改配置后重启 Daemon 生效，已运行的 Firefox 需重新打开。此能力不依赖 Enrollment 或 Server 在线，不触碰 teams Home。
 
-Helper 仅替换 hosts 的 Natsume 标记区块，清除其他行中当前 Gateway 名称的冲突别名，保留其余地址、别名和注释；改名时清理旧受管映射。Firefox 保留无关策略、CA 和书签，迁移 `Contest Site` 工具栏书签、主页，以及已有的旧 Gateway/镜像默认 domjudge 通知许可。`submit.env` 由 Helper 独占生成，内容仅为 `SUBMITBASEURL='https://<gateway_hostname>/'`，权限为 root:root/0644；不包含账号、密码或 Cookie，不是第二份部署输入。输入损坏或不可信时明确拒绝，不覆盖现有文件。三个文件分别原子替换：先写 Firefox 和提交配置、最后写 hosts，失败可幂等重放，重复启动不重写内容和权限均未变的文件。
+Helper 仅替换 hosts 的 Natsume 标记区块，清除其他行中当前 Gateway 名称的冲突别名，保留其余地址、别名和注释；改名时清理旧受管映射。Firefox 保留无关策略、CA 和书签，迁移 `Contest Site` 工具栏书签、主页，以及已有的旧 Gateway/镜像默认 domjudge 通知许可。`submit.env` 由 Helper 独占生成，内容仅为 `SUBMITBASEURL='https://<gateway_hostname>/'`，权限为 root:root/0644；不包含账号、密码或 Cookie，不是第二份部署输入。Helper 逐级检查三个文件的父目录，要求目录归 root 所有，且不允许组或其他用户写入。输入损坏或不可信时明确拒绝，不覆盖现有文件。三个文件分别原子替换：先写 Firefox 和提交配置、最后写 hosts，失败可幂等重放，重复启动不重写内容和权限均未变的文件。
 
 镜像的 `submit` 启动器每次读取上述公开配置，以系统 Python 执行固定版本的 DOMjudge 脚本，保留上游命令行参数和交互确认；仅为该进程设置 Local Origin CA 的 `REQUESTS_CA_BUNDLE` 和包含 Gateway 域名的代理绕过配置。CLI 不持有 Binding 密码，不依赖 Firefox 登录或 teams Home 中的 `.netrc`；API 请求沿用 Caddy 的 READY/BLOCKED 与凭据更新流程。
 
@@ -1260,6 +1263,7 @@ Daemon 可以有一个有界 effect executor，但它处理 latest target计划�
 - 资源自行区分临时依赖故障、等待外部输入和安全拒绝；Helper的Session/Home能力用明确的`Unavailable`与`Rejected`错误交接这一判断，不解析错误文本；未知错误保持拒绝，损坏记录、不受管挂载等不因重试绕过安全检查；
 - 已无本地待重试工作时停止计时，继续observe；Client发布变化Actual后仍允许Server用相同target触发一次重新检查。重试复用既有epoch与durable progress，Session pending只绑定原先捕获的确切会话，completed epoch只在durable completion后推进；
 - 旧 plan在副作用之间检查cooperative fence；该fence不声称取消已经发出的外部操作；
+- 新目标排队后，旧计划成功或按要求取消时，Daemon 丢弃旧结果并启动新计划。旧计划执行失败或任务异常终止时，Daemon 记录错误并结束当前 lease，确认 Caddy 为 BLOCKED 后再重连；
 - Caddy子进程、Admin HTTP、local TLS采样和D-Bus method各有10秒deadline；Caddy子进程超时时kill-on-drop；
 - D-Bus deadline只把结果分类为未知，远端调用仍可能完成；后续plan必须通过durable progress或重新观察继续收敛；
 - 资源副作用按安全依赖排序；
@@ -1271,6 +1275,8 @@ Daemon 可以有一个有界 effect executor，但它处理 latest target计划�
 Helper进程由systemd独占监督；`Type=dbus`以取得`org.natsume.Privileged1`作为启动就绪条件，不安装D-Bus activation service。`Restart=on-failure`、`RestartSec=2s`和`StartLimitIntervalSec=60s`/`StartLimitBurst=5`使异常退出后延迟重启，并限制60秒内最多5次启动（包括首次和手动启动）。触发限制后不再自动尝试；修复故障后显式`reset-failed`并启动服务。`systemctl stop`是维护停机，不触发自动重启。
 
 Daemon保留对Helper的`Requires`/`After`启动依赖；运行期通过原system bus连接重新创建指向well-known name的代理，Helper更换bus owner不改变Session/Home的持久化epoch或pending确切会话。观测失败终止active lease时，仍先确认Caddy为BLOCKED再重连；不能确认BLOCKED则失败退出并触发现有Caddy硬终止。新lease从本地重新观测，旧Actual不跨lease复用。
+
+Daemon 在等待重连、握手和控制会话期间持续监测系统总线连接。连接断开时，Daemon 结束当前控制会话，撤销 Binding 提交权限，确认 Caddy 为 BLOCKED 后失败退出。systemd 重启 Daemon，重新建立总线连接、注册本地服务并恢复信号订阅。
 
 ### 14.4 Client 离线诊断证据
 
@@ -1415,7 +1421,7 @@ Import预览token仅保留在创建它的当前前端会话内，页面刷新或
 
 `events`支持重复的`category[]`／`kind[]`／`severity[]`、device、字面seat prefix、actor、operation、request和Unix-ms `from`／`to`过滤。每个读事务最多1000行，默认500，结果按ID降序；一般页以limit+1做lookahead，请求1000行时将额外ID探测放在另一短只读事务，保持事务行数上限；`before`翻旧页，`after`取头部增量；`has_more`时用`next_before`及相同after下界继续，避免一次新增超过500条时漏页。响应附writer可用性、暂停、分类丢弃的总数／起点、保留边界与main在tracing初始化后、Tokio及其他线程启动前捕获的UTC offset（分钟；失败仅在启动时告警一次并退回UTC，响应不再向OS查询）。业务显示名按页批量解析；不把尝试登录名当显示名。不可解码行只返回有界`Unreadable{id,kind}`，未知kind归一为unknown，不返回原始JSON或损坏的common columns。
 
-时间线以ID保持因果顺序，回溯窗口前最近的lease开启／终止及必要的binding、pause快照，再分别通过device/ID索引读取设备行、通过kind/ID索引读取全局journal kinds，并按ID有序合并、去重，保持统一cursor及high-water；不使用device OR category全表扫描。Disconnect、replace旧lease、ActorStopped关闭对应session；新boot／ServerStopping只给未知终点的上界，不伪造精确断开。无终止记录的末次session仅在LiveLeaseView确认同一session仍在线时标ongoing，否则unknown；窗口前已结束的不复活。anchor同样受已捕获high-water约束；检测到窗口前的ID顺序时间回拨或不可读证据时从保留起点保守回溯。迟到终止按session关联，可修正旧区间的未知原因；无session的ActorStopped不关闭当前lease。扫描时丢弃窗口外已完成区间和gap，每请求最多保留最近500个session与500个gap，超出时首个保留session标truncated_start，不声称返回完整窗口历史。返回保留裁剪、丢弃、暂停和不可读缺口，窗口截断标记及墙钟回拨标记；负时长钳为零，未知终点的duration为空。座位只取Binding提交快照，不读取当前座位来补历史。
+时间线以ID保持因果顺序，回溯窗口前最近的lease开启／终止及必要的binding、pause快照，再分别通过device/ID索引读取设备行、通过kind/ID索引读取全局journal kinds，并按ID有序合并、去重，保持统一cursor及high-water；不使用device OR category全表扫描。Disconnect、replace旧lease、ActorStopped关闭对应session；新boot／ServerStopping只给未知终点的上界，不伪造精确断开。无终止记录的末次session仅在LiveLeaseView确认同一session仍在线时标ongoing，否则unknown；窗口前已结束的不复活。anchor同样受已捕获high-water约束；检测到窗口前的ID顺序时间回拨或不可读证据时从保留起点保守回溯。迟到终止按session关联，可修正旧区间的未知原因；无session的ActorStopped不关闭当前lease。服务端固定日志读取上界时，将查询窗口的结束时间限制在当前时刻以内。扫描时先排除窗口结束后才开始的session、可确定在窗口开始前已结束的session和窗口外的gap，再按因果顺序保留最近500个session与500个gap，超出时首个保留session标truncated_start，不声称返回完整窗口历史。返回保留裁剪、丢弃、暂停和不可读缺口，窗口截断标记及墙钟回拨标记；负时长钳为零，未知终点的duration为空。座位只取Binding提交快照，不读取当前座位来补历史。
 
 设备概要仅按kind索引扫描窗口内连接终止事实；设备ID元数据按device索引有界分页，最后连接／终止时间按每设备最新事实作有界查询，不加载全量device类payload历史。
 
@@ -1509,7 +1515,7 @@ Session foreground、terminate、Home reset 的单台/批量写入口统一为 `
 
 HTTP 方法表达资源语义，不为动词机械创建伪资源，也不把实际状态转换伪装成普通字段覆盖。`/api/v2` 根层在认证和路由处理前统一拒绝 `HEAD`。Panel API 不设置路由正文大小覆盖，JSON 和 Bytes 提取器使用 Axum 默认的 2 MiB 上限。JSON 提取失败沿用 400 错误映射，包括正文超限、格式错误和不支持的媒体类型；名单上传的 Bytes 提取超限返回 413。解析组件继续执行自己的格式、解压和解码限制；Import 内部的 XLSX 原始文件上限为 8 MiB，但不覆盖 HTTP 提取器的 2 MiB 上限。
 
-当前 Operator API 尚未设置统一请求处理期限，也不对正文读取独立计时；慢速名单上传可长期占用Import名额，直到正文读取结束或传输失败；仅取消外层请求future不会释放仍在读取正文的进程任务所持名额。
+Operator API 尚未设置统一请求处理期限。创建名单预览和提交名单时，Server 在读取正文前取得唯一的导入名额。连续 30 秒未收到新的正文数据，或正文读取总时长达到 2 分钟时，Server 停止读取并返回 408 `INVALID_REQUEST`。读取期间开始停机时返回 503 `SERVICE_UNAVAILABLE`。超时、停机或传输失败都会释放导入名额。仅取消外层请求时，已获准的任务仍受上述读取期限约束。
 
 Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP任务通过`DeviceControl::publish`通知已有Actor。receipt重放也只触发从当前数据库重新读取，不恢复旧Target。HTTP请求取消不影响该提交与通知序列；周期刷新和重连仍为独立反熵路径。通知不在数据库事务内，也不等待终端执行。HTTP handler不直接访问组件表。
 
@@ -1529,7 +1535,7 @@ Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP�
 
 #### Waiting 赛事名称、手动公告与队伍合照
 
-管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name`、两种语言的纯文本 `announcement_zh`、`announcement_en` 和默认关闭的全场开关 `photo_rotation_enabled`。响应还包含当前有效照片数 `photo_count` 和已分配座位的队伍数 `team_count`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝控制字符，去掉首尾空白。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
+管理员和查看员可通过 `GET /api/v2/workstation-waiting` 读取全场配置。管理员通过 `PUT` 提交读取时的 `revision`、赛事名称 `contest_name`、两种语言的纯文本 `announcement_zh`、`announcement_en` 和默认关闭的全场开关 `photo_rotation_enabled`。响应还包含当前有效照片数 `photo_count` 和已分配座位的队伍数 `team_count`。名称最多 128 个 Unicode 标量，每种语言最多 500 个。服务端拒绝含控制字符的输入，写入前去掉首尾空白。读取时，服务端拒绝超长、含控制字符或带首尾空白的文本，轮播开关只接受整数 0 和 1。初始版本为 0，内容变更时版本递增。版本过期返回 409。两段公告置空撤回公告，名称可单独保留。
 
 配置保存在 `workstation_waiting`。写事务提交后，服务端通知所有已连接工作站重新读取完整快照。三项文字均为空且轮播关闭时省略 `ServerStateSnapshot.waiting`。该字段独立于控制目标、摘要和执行计划。Daemon 只在 Waiting 快照中提供公告，内容相同时保留当前显示版本。断线清除公告，重连后采用新快照。
 
@@ -1567,7 +1573,7 @@ Daemon 在系统总线服务 `org.natsume.Device1` 上提供对象 `/org/natsume
 
 #### 赛事技术报告
 
-管理员通过 `GET /api/v2/workstation-report?from=…&to=…` 查询包含两端的 Unix 毫秒区间。服务端固定日志读取上界并分页扫描，返回可读设备事件的最早和最晚时间、日志健康状态、时区和缺失原因。设备按断连事件计数。Home 从 Resetting 转为 Steady 才计一次重置确认，转为 RecoveryRequired 计一次失败。快速重置可能在一次执行中完成，未上报中间状态时无法从日志计入确认次数。设备缺少事件时标记 `observed=false`。
+管理员通过 `GET /api/v2/workstation-report?from=…&to=…` 查询包含两端的 Unix 毫秒区间。服务端固定日志读取上界并分页扫描，返回可读设备事件的最早和最晚时间、日志健康状态、时区和缺失原因。`journal` 返回当前进程的写入状态和本次启动以来的丢弃计数。服务端按日志编号读取已保存的暂停、恢复和丢弃标记。暂停区间从暂停时开始，恢复时结束。丢弃区间从 `since` 延续到丢弃标记的发生时间。暂停区间或 `device`、`journal` 类事件的丢弃区间与查询区间相交时，`missing` 包含 `journal_loss_or_unavailable`。设备按断连事件计数。Home 从 Resetting 转为 Steady 才计一次重置确认，转为 RecoveryRequired 计一次失败。快速重置可能在一次执行中完成，未上报中间状态时无法从日志计入确认次数。设备缺少事件时标记 `observed=false`。
 
 换机事务在 `workstation_replacements` 中保存服务端时间。旧记录缺少时间时仅返回全库缺失数量。批次按提交时间筛选，缺少持久化完成时间时 `completed_at_unix_ms` 为 null。日志不可用返回 503。
 
@@ -1659,7 +1665,7 @@ async调用依靠tracing instrumentation传播；进入`spawn_blocking`时共享
 
 事件载荷为普通struct，显式实现sealed `JournalEvent`；`DetailsWriter::field<T: JournalField>`是唯一details写入入口，顶层Event以穷举match分发。sealed白名单限typed ID、受限SeatCode／静态错误码与cause、IP、实际使用的整数／bool、封闭枚举及其Option／有界Vec；不允许任意String、`&str`、bytes或`serde_json::Value`作为事件字段。包装构造器按值来源命名，details带kind与版本v且编码后不超过2 KiB。trybuild覆盖String、Value字段及外部实现sealed trait不能编译；类型白名单不证明任意值都无秘密，仍须审查出处。解码坏行只返回Unreadable，精确目录及编码权威见§1。
 
-生产者通过显式注入的`Journal`同步`try_send`到8192容量队列；emit只捕获墙钟和typed事件，不做I/O、await、序列化或DB读取。队列满、关闭、degraded或paused造成的丢失按类别计数；每次状态转换至多尝试发出一次，不保证恰好一次持久化。单writer每批最多256条，序列化并写库；transient写失败在首次尝试后按50／100／200毫秒退避重试3次，耗尽后丢批，计write_failed和dropped。积压清空后writer直接尽力写JournalDropped，包含分类、数量和最早已知丢失事件的发生时间；失败批次按类别取最早发生时间，较早的失败可向前修正此前队列满的丢失起点。计数属于本次boot，进程重启不恢复内存计数；读侧仍可见保留的缺口标记。
+生产者通过显式注入的`Journal`同步`try_send`到8192容量队列；emit只捕获墙钟和typed事件，不做I/O、await、序列化或DB读取。队列满、关闭、degraded或paused造成的丢失按类别计数；每次状态转换至多尝试发出一次，不保证恰好一次持久化。单writer每批最多256条，序列化并写库；transient写失败在首次尝试后按50／100／200毫秒退避重试3次，耗尽后丢弃该批。事件序列化失败或最终写入失败时，每条失败事件都计入全局和所属类别的`write_failed`，同时计入该类别的`dropped`。writer直接写入的日志健康事件按同一规则计数，不计入`queued`。积压清空后writer直接尽力写JournalDropped，包含分类、数量和最早已知丢失事件的发生时间；失败批次按类别取最早发生时间，较早的失败可向前修正此前队列满的丢失起点。计数属于本次boot，进程重启不恢复内存计数；读侧仍可见保留的缺口标记。
 
 保留天数、行数、DB＋WAL＋SHM预算、可用空间下限、degraded重开及paused恢复均由writer独立负责（§12.8），不让日志失败改变业务响应。JournalComponent启动writer后投递ServerStarted；正常关闭先静默生产者、终止lease和后台任务，再ServerStopping→closed→排空→join，精确顺序见§11.1。flush默认最多10秒，超时将剩余queued计为丢失、记录tracing，并额外最多250毫秒尽力写`ServerStopping.lost_on_flush`；停写、锁库或异常退出时终止标记也可能缺失，不承诺保存所有关闭事件。
 
@@ -1884,7 +1890,7 @@ crates/natsume-server/src/
 
 `http.rs`集中组装Public、Operator、Print Source、Print Client四个principal group；handler只贡献各组路由，认证在受保护组构造时统一施加。`http/middleware/completion.rs`保护所有API mutation运行至完成；内层`audit.rs`仅为Operator API及公开认证流程保存typed请求上下文并在完成时发出一次`OperatorRequest`，`audit/route.rs`维护封闭路由分类和typed路径target解析。TLS入口在`tls.rs`，Origin CA加载与签发在`component/gateway/issuer.rs`。
 
-`db.rs`只提供连接和transaction；目标 `crates/natsume-server/diesel/business/schema.rs` 是由业务 migration 生成、通过 `crate::diesel_schema`引用的独立类型入口；`diesel/journal/schema.rs` 由日志库 migration 生成，通过 `crate::journal_schema`引用。`sqlite-integer-to-bigint.patch`只表达 SQLite STRICT `INTEGER`到Diesel `BigInt`的类型映射差异。业务SQL进入owning component的私有`db.rs`。组件父文件先容纳types/rules/implementation；只有实际 变大后才拆`types.rs`或`resolve.rs`。
+`db.rs`提供连接和事务，并统一从 SQLite 读取当前时间。组件在查询中使用 `current_time_unix_ms_expr()`，单独读取 Unix 毫秒时间戳时调用 `Transaction::current_time_unix_ms()`。`crates/natsume-server/diesel/business/schema.rs` 是由业务 migration 生成、通过 `crate::diesel_schema`引用的独立类型入口；`diesel/journal/schema.rs` 由日志库 migration 生成，通过 `crate::journal_schema`引用。`sqlite-integer-to-bigint.patch`只表达 SQLite STRICT `INTEGER`到Diesel `BigInt`的类型映射差异。业务SQL进入owning component的私有`db.rs`。组件父文件先容纳types/rules/implementation；只有实际 变大后才拆`types.rs`或`resolve.rs`。
 
 Contest的三个只读查询只占`contest.rs`与`contest/db.rs`，不按每个查询拆子模块； Facts用具名字段交给HTTP转换。Gateway/Binding的原始持久化row字段只在owning component内 可见，领域转换继续验证；不为直接字段读写增加无校验constructor/getter。 普通HTTP JSON响应使用Axum `Json`，不维护重复的手工序列化response wrapper。
 
@@ -2533,13 +2539,13 @@ Client 在创建初始化目录之前取得目标同级排他锁；只有没有�
 
 Server 成果使用独立配置 `[storage].photo_results`（默认从数据库路径派生 `.photo-results`），不能与初始化目录重叠。启动校验服务账号拥有的 0700 根目录及 uploads、staging、objects、exports 子目录，持有目录句柄拒绝符号链接，不更改现有权限或清扫未知文件。migration 10 仅新增 photo_import_jobs 与 photo_submissions，不修改账号、队伍或座位表。图片在磁盘，以摘要和格式命名的不可变文件可自然共享；格式及长度存于 submission，不另建对象表。
 
-admin `POST /photo/imports` 流式写入 application/zip，64 KiB 缓冲，实际输入最多 8 GiB，空闲读取三十秒、整体十五分钟。读取请求体之前在共享写事务中检查 uploading/processing 并登记新任务，作为唯一上传队列准入；Busy 返回 503/Retry-After。仅记录开始及最终字节数，不逐 MiB 写进度。文件与目录同步后记录 processing 并返回 202；`GET /photo/imports/{import_id}` 查询任务。任务状态为 uploading、processing、ready、committed、failed；processing 同时涵盖待验证与运行中，图片数量只在验证完成时记录。启动将残留 uploading 终结为 failed/interrupted，完整 processing 输入可重新验证。后台处理由 BackgroundTasks 管理；目录 flock 阻止不同进程同时处理同一目录，并非额外上传配额。
+admin `POST /photo/imports` 流式写入 application/zip，64 KiB 缓冲，实际输入最多 8 GiB，空闲读取三十秒、整体十五分钟。读取请求体之前在共享写事务中检查 uploading/processing 并登记新任务，作为唯一上传队列准入；Busy 返回 503/Retry-After。仅记录开始及最终字节数，不逐 MiB 写进度。文件与目录同步后记录 processing 并返回 202；`GET /photo/imports/{import_id}` 查询任务。任务状态为 uploading、processing、ready、committed、failed；processing 同时涵盖待验证与运行中，图片数量只在验证完成时记录。启动将残留 uploading 终结为 failed/interrupted，完整 processing 输入可重新验证。后台验证遇到暂时性数据库故障时持续重试，间隔从 50 毫秒起逐次翻倍，最长 5 秒。单个任务遇到不可重试的基础设施故障时，Server 将其记为 failed/storage 并继续处理后续任务，完整上传包只在 ready 或 failed 状态提交后删除。后台处理由 BackgroundTasks 管理；目录 flock 阻止不同进程同时处理同一目录，并非额外上传配额。
 
 验证先有界预检 ZIP/ZIP64 的目录及文件集合，再从可信来源的完成初始化校验签名和原始队伍身份，逐图核对实际字节、SHA-256、真实格式、尺寸及完整解码。一次解码一图，单图 8000 万像素、320 MiB 分配，包级限额沿用协议。发布文件后在短事务中再次授权并检查 Manifest ID/规范化内容摘要，写 ready；此时没有提交或当前照片业务事实。任务不重复保存 source_id/initialization_id，授权上下文来自已验证 Manifest；每个来源至多一个完成初始化。基础设施失败由后台生命周期报告；中断 staging/无引用对象留待维护，不盲目删除。
 
 `PhotoComponent` 自己开启 read/write 事务，在同一事务内通过 ContestComponent::photo_roster_in 取得当前名单并一次建立按 account_id 索引的 PhotoRoster，执行预览、commit 与 decisions；同步事务辅助函数只在组件内部可见。所有 Photo HTTP 路由直接使用同一个 Arc<PhotoComponent>，错误经统一 from_photo 入口映射；HTTP 只解析和映射。新增 photo_submissions 保存原始 source/submission/result/import 身份、不可变原 account_id/account、assigned_account_id、图片摘要/格式/长度、state 及唯一一份 submission revision。当前照片只由 state=active 和 assigned_account_id 表达，部分唯一索引保证每个目标至多一条 active。没有 team_photos、关联版本号或 NULL 墓碑。
 
-admin `GET /photo/imports/{id}/preview` 查看投影，`POST /photo/imports/{id}/commit` 明确接收。首照 active，不同补拍 pending_review，同图新成果 superseded，原队伍不在当前名单时 needs_association。同 source 的 submission/result 身份不得改变原始内容；重复 commit/换包不重复接收或推进版本。`POST /photo/imports/{id}/decisions` 使用 submission_id、expected_submission_revision 与 action 对象（对象内仍以 action 标签区分 reject/activate）；reject 拒绝待处理项，activate 只传目标 account_id，由 Server 当前名单取得 account。空目标 expected_current=null，替换携带预期 source_id/submission_id，检测普通的过时目标；没有独立目标 revision 或原关联版本的 ABA 保证。替换在同一事务中先 supersede 旧提交，再激活新提交并递增该提交 revision。原始队伍仍存在时只能分配给它；原队伍失效时才允许明确改配其他目标。首次验证对照可信初始化校验签名，发布、接收和决定在写事务中重查来源授权；只读预览在来源禁用或撤销后仍可查看，不重复验签。预览批量读取提交与当前关联，不按条目查询。已接收照片不因来源撤销被删除。已保存签名 manifest 是不可变来源凭据，submission 列是用于查询和状态转换的持久化投影；仅新提交输入需要与现有身份交叉核对。
+admin `GET /photo/imports/{id}/preview` 查看投影，`POST /photo/imports/{id}/commit` 明确接收。预览、接收和处理审核决定前，服务端重新校验已保存的 manifest，并核对验证时记录的 Manifest ID、规范化签名输入的 SHA-256 摘要和图片数。多个结果共用同一张图片时只计一次。校验失败或任一项不符时拒绝操作。首照 active，不同补拍 pending_review，同图新成果 superseded，原队伍不在当前名单时 needs_association。同 source 的 submission/result 身份不得改变原始内容；重复 commit/换包不重复接收或推进版本。`POST /photo/imports/{id}/decisions` 使用 submission_id、expected_submission_revision 与 action 对象（对象内仍以 action 标签区分 reject/activate）；reject 拒绝待处理项，activate 只传目标 account_id，由 Server 当前名单取得 account。空目标 expected_current=null，替换携带预期 source_id/submission_id，检测普通的过时目标；没有独立目标 revision 或原关联版本的 ABA 保证。替换在同一事务中先 supersede 旧提交，再激活新提交并递增该提交 revision。原始队伍仍存在时只能分配给它；原队伍失效时才允许明确改配其他目标。首次验证对照可信初始化校验签名，发布、接收和决定在写事务中重查来源授权；只读预览在来源禁用或撤销后仍可查看，不重复验签。预览批量读取提交与当前关联，不按条目查询。已接收照片不因来源撤销被删除。已保存签名 manifest 是不可变来源凭据，submission 列是用于查询和状态转换的持久化投影；仅新提交输入需要与现有身份交叉核对。
 
 目标身份采用稳定 account_id：同 ID 修改用户名仍有效，导出使用当前用户名；删除后同名重建的新 ID 不继承照片。名单校验在一个共享事务内批量完成。待处理读取和预览通过同一规则把失效 active/pending_review 投影为 needs_association，读取不写状态。`GET /photo/submissions` 使用完整的 source/submission 游标，默认 50、最多 100；`GET /photo/photos` 不分页，按 account_id 排序一次返回全部有效照片记录的 JSON 数组，不提供分页参数，也不返回 next。Photo 私有 SQL 在 LIMIT 前筛选需处理项或当前有效分配，没有逐行 association 回查，也不要求调用者穿过空 entries 页。
 

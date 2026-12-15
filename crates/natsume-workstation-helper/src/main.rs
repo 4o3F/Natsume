@@ -101,27 +101,25 @@ mod application {
         let service = PrivilegedService::production();
         connection
             .object_server()
-            .at(PRIVILEGED1_PATH, service)
+            .at(PRIVILEGED1_PATH, service.clone())
             .await
             .map_err(|_| ServiceError::Bus)?;
-        let interface = connection
-            .object_server()
-            .interface::<_, PrivilegedService>(PRIVILEGED1_PATH)
+        // Publish the API even when Home recovery fails. Waiting observation and
+        // local recovery remain available while the contest gate stays closed.
+        // Mutations queue behind startup recovery; read-only queries do not.
+        let serial = service.serialize_mutations().await;
+        connection
+            .request_name(PRIVILEGED1_SERVICE)
             .await
             .map_err(|_| ServiceError::Bus)?;
+        let _observer = service.observe_gdm_registration();
+        if let Err(error) = service
+            .recover_local_home_serialized(&connection, &serial)
+            .await
         {
-            // Publish the API even when Home recovery fails. Waiting observation and
-            // local recovery remain available while the contest gate stays closed.
-            let mut service = interface.get_mut().await;
-            connection
-                .request_name(PRIVILEGED1_SERVICE)
-                .await
-                .map_err(|_| ServiceError::Bus)?;
-            let _observer = service.observe_gdm_registration();
-            if let Err(error) = service.recover_local_home(&connection).await {
-                tracing::error!(%error, "Home recovery incomplete; contest admission remains closed");
-            }
+            tracing::error!(%error, "Home recovery incomplete; contest admission remains closed");
         }
+        drop(serial);
         tracing::info!(service = PRIVILEGED1_SERVICE, "privileged helper ready");
         future::pending::<()>().await;
         Ok(())

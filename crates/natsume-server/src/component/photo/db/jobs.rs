@@ -118,21 +118,39 @@ pub(in crate::component::photo) fn read(
         .transpose()
 }
 
+pub(in crate::component::photo) struct StoredManifest {
+    pub state: ResultImportState,
+    pub manifest_id: Option<String>,
+    pub sha256: Option<String>,
+    pub verified_images: i64,
+    pub json: Option<String>,
+}
+
 pub(in crate::component::photo) fn load_manifest(
     tx: &mut Transaction<'_>,
     id: Uuid,
-) -> Result<Option<(ResultImportState, Option<String>)>, PersistenceError> {
+) -> Result<Option<StoredManifest>, PersistenceError> {
+    type Row = (String, Option<String>, Option<String>, i64, Option<String>);
     jobs::table
         .find(id.to_string())
-        .select((jobs::state, jobs::manifest_json))
-        .first::<(String, Option<String>)>(tx.connection())
+        .select((
+            jobs::state,
+            jobs::manifest_id,
+            jobs::manifest_sha256,
+            jobs::verified_images,
+            jobs::manifest_json,
+        ))
+        .first::<Row>(tx.connection())
         .optional()?
-        .map(|(state, json)| {
-            Ok((
-                ResultImportState::parse(&state)
+        .map(|(state, manifest_id, sha256, verified_images, json)| {
+            Ok(StoredManifest {
+                state: ResultImportState::parse(&state)
                     .ok_or_else(|| PersistenceError::invalid("Photo import state"))?,
+                manifest_id,
+                sha256,
+                verified_images,
                 json,
-            ))
+            })
         })
         .transpose()
 }

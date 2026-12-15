@@ -82,14 +82,14 @@ pub(super) enum GatewayMaterialState {
 }
 
 /// Certificate grant parsed at the complete Server snapshot boundary.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ValidatedGatewayCertificate {
     leaf_der: Vec<u8>,
     leaf_public_key: Vec<u8>,
 }
 
 /// Gateway target accepted at the complete Server snapshot boundary.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ValidatedGatewayTarget {
     pub(super) credential_id: Uuid,
     certificate: Option<ValidatedGatewayCertificate>,
@@ -125,11 +125,20 @@ impl GatewayReconciler {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn current_input(
         &self,
         target: &ValidatedGatewayTarget,
     ) -> Result<GatewayCredentialInput, SnapshotError> {
-        let mut intent = self.intent.lock().map_err(|_| SnapshotError::Artifact)?;
+        self.prepare_input(target, &CancellationToken::new())
+    }
+
+    pub(super) fn prepare_input(
+        &self,
+        target: &ValidatedGatewayTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<GatewayCredentialInput, SnapshotError> {
+        check_cancellation(cancellation)?;
         let credential_id = target.credential_id;
         self.clear_replaced_active(credential_id)?;
         let input = if target.certificate.is_some() {
@@ -141,8 +150,10 @@ impl GatewayReconciler {
         } else {
             self.load_or_create_input(credential_id)?
         };
+        check_cancellation(cancellation)?;
         self.remove_other_generations(credential_id)?;
-        *intent = Some(credential_id);
+        check_cancellation(cancellation)?;
+        *self.intent.lock().map_err(|_| SnapshotError::Artifact)? = Some(credential_id);
         Ok(input)
     }
 
@@ -190,6 +201,7 @@ impl GatewayReconciler {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+                    .map(Zeroizing::new)
                     .map_err(|_| SnapshotError::Artifact)?;
                 let pem = pem_private_key(key.serialized_der());
                 atomic_write(&key_path, pem.as_bytes(), 0o640, WritePolicy::CreateOnly)
@@ -199,7 +211,7 @@ impl GatewayReconciler {
             Err(_) => return Err(SnapshotError::Artifact),
         };
         let csr_der = CertificateParams::default()
-            .serialize_request(&key)
+            .serialize_request(&*key)
             .map_err(|_| SnapshotError::Artifact)?
             .der()
             .to_vec();
@@ -255,7 +267,7 @@ impl GatewayReconciler {
 
     /// Reads the input owned by the most recently completed Gateway intent.
     pub(super) fn observed_input(&self) -> Result<Option<GatewayCredentialInput>, SnapshotError> {
-        let intent = self.intent.lock().map_err(|_| SnapshotError::Artifact)?;
+        let intent = *self.intent.lock().map_err(|_| SnapshotError::Artifact)?;
         Ok(intent.and_then(|credential_id| self.read_input(credential_id)))
     }
 
@@ -475,7 +487,7 @@ fn read_input_and_key(
     input_path: &Path,
     key_path: &Path,
     credential_id: Uuid,
-) -> Option<(Vec<u8>, KeyPair)> {
+) -> Option<(Vec<u8>, Zeroizing<KeyPair>)> {
     let encoded = fs::read(input_path).ok()?;
     let artifact = serde_json::from_slice::<GatewayInputArtifact>(&encoded).ok()?;
     if artifact.format_version != INPUT_FORMAT_VERSION
@@ -538,9 +550,9 @@ fn pem_private_key(der: &[u8]) -> Zeroizing<String> {
     pem
 }
 
-fn parse_key(encoded: &[u8]) -> Option<KeyPair> {
-    let key = PrivatePkcs8KeyDer::from_pem_slice(encoded).ok()?;
-    KeyPair::try_from(&key).ok()
+fn parse_key(encoded: &[u8]) -> Option<Zeroizing<KeyPair>> {
+    let der = Zeroizing::new(PrivatePkcs8KeyDer::from_pem_slice(encoded).ok()?);
+    KeyPair::try_from(&*der).map(Zeroizing::new).ok()
 }
 
 pub(super) fn recovery_required(credential_id: &str) -> GatewayActualState {
@@ -698,7 +710,7 @@ pub(super) mod tests {
         );
         let key = parse_key(&encoded_key).unwrap_or_else(|| panic!("key must parse"));
         let leaf_der = CertificateParams::default()
-            .self_signed(&key)
+            .self_signed(&*key)
             .unwrap_or_else(|error| panic!("certificate must be generated: {error}"))
             .der()
             .to_vec();
@@ -828,7 +840,7 @@ pub(super) mod tests {
         );
         let key = parse_key(&encoded_key).unwrap_or_else(|| panic!("key must parse"));
         let leaf_der = CertificateParams::default()
-            .self_signed(&key)
+            .self_signed(&*key)
             .unwrap_or_else(|error| panic!("certificate must be generated: {error}"))
             .der()
             .to_vec();

@@ -46,6 +46,114 @@ fn unread_body() -> Body {
 }
 
 #[tokio::test]
+async fn roster_upload_releases_admission_on_idle_timeout() -> TestResult {
+    check_stalled_upload("/api/v2/imports", StatusCode::REQUEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn roster_upload_releases_admission_on_shutdown() -> TestResult {
+    check_stalled_upload(
+        "/api/v2/imports/01900000-0000-7000-8000-000000000001/actions/commit",
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn roster_upload_progress_resets_only_the_idle_deadline() -> TestResult {
+    use crate::http::handler::import::{ImportState, RosterUpload};
+    use crate::test_error::TestError;
+    use axum::extract::FromRequest as _;
+
+    let fixture = TestDatabase::new().await?;
+    let features = crate::feature::tests::ServerFixture::new(
+        fixture.database.clone(),
+        fixture.documents_path(),
+    )
+    .build_with_features()?;
+    let state = ImportState {
+        import: features.import.component().clone(),
+        device_control: features.loaded.runtime.device_control().clone(),
+    };
+    let admission = features
+        .loaded
+        .lifecycle
+        .admit()
+        .ok_or(TestError::missing("admission"))?;
+    let (sender, mut chunks) = tokio::sync::mpsc::channel(1);
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        chunks.poll_recv(cx)
+    }));
+    let request = Request::post("/api/v2/imports")
+        .extension(admission)
+        .body(body)?;
+    tokio::time::pause();
+    let mut upload = std::pin::pin!(RosterUpload::from_request(request, &state));
+    assert!(futures_util::poll!(&mut upload).is_pending());
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(
+            sender
+                .try_send(Ok::<_, std::io::Error>(Bytes::from_static(b"x")))
+                .is_ok()
+        );
+        assert!(futures_util::poll!(&mut upload).is_pending());
+    }
+    tokio::time::advance(Duration::from_secs(21)).await;
+    let response = tokio::time::timeout(Duration::from_secs(1), upload)
+        .await?
+        .err()
+        .ok_or(TestError::missing("upload timeout"))?;
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(state.import.try_begin().is_ok());
+    Ok(())
+}
+
+async fn check_stalled_upload(path: &str, expected: StatusCode) -> TestResult {
+    let _guard = PasswordVerificationTestGuard::acquire().await;
+    let fixture = TestDatabase::new().await?;
+    seed_operator(&fixture.database, LOGIN_NAME, PASSWORD).await?;
+    let features = crate::feature::tests::ServerFixture::new(
+        fixture.database.clone(),
+        fixture.documents_path(),
+    )
+    .build_with_features()?;
+    let application = features.loaded.http_router(unused_web_root());
+    let login = drive(&application, login_request(LOGIN_NAME, PASSWORD)?).await?;
+    let cookie = header_text(&login.headers, &header::SET_COOKIE)?
+        .split(';')
+        .next()
+        .ok_or(crate::test_error::TestError::missing("cookie"))?;
+    let (body, entered, _disconnect) = stalled_body();
+    let task = tokio::spawn(
+        application.oneshot(
+            Request::post(path)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, XLSX)
+                .body(body)?,
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered).await??;
+    assert!(features.import.component().try_begin().is_err());
+    let expected_code = if expected == StatusCode::REQUEST_TIMEOUT {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        "INVALID_REQUEST"
+    } else {
+        features.loaded.lifecycle.begin_shutdown();
+        "SERVICE_UNAVAILABLE"
+    };
+    let response = tokio::time::timeout(Duration::from_secs(2), task).await???;
+    assert_eq!(response.status(), expected);
+    let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(error["code"], expected_code);
+    assert!(features.import.component().try_begin().is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn import_rejects_busy_requests_before_buffering_and_recovers_after_body_disconnect()
 -> TestResult {
     let _guard = PasswordVerificationTestGuard::acquire().await;

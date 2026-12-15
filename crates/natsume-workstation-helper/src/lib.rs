@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 mod admission;
+mod atomic_write;
 mod boot;
 mod display;
 mod gateway;
@@ -37,26 +38,45 @@ pub fn close_admission() -> Result<(), natsume_workstation_ipc::ResourceControlE
 pub use login::{GreeterStatus, probe_greeter, run_gdm_client, run_prepare};
 pub use session::probe_desktop;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use natsume_workstation_ipc::{
     GraphicalSession, GraphicalSessionObservation, HomeResetProgress, MachineIdentityError,
     MachineIdentityReport, ManagedSessionsObservation, ResourceControlError, SessionRole,
 };
+use snafu::{ResultExt as _, Snafu};
+
+#[derive(Debug, Snafu)]
+#[snafu(display("hardware identity collection task stopped"))]
+struct HardwareProbeError {
+    source: tokio::task::JoinError,
+}
+
+#[derive(Default)]
+struct ServiceState {
+    // Serialize mutations without making observations wait for session or Home work.
+    mutations: tokio::sync::Mutex<()>,
+    home_reset_task: home::window::ResetTaskSlot,
+}
 
 /// Closed root capabilities exposed to the Device Daemon.
+#[derive(Clone)]
 pub struct PrivilegedService {
     filesystem_root: PathBuf,
-    home_reset_task: Option<home::window::ResetTask>,
+    state: Arc<ServiceState>,
 }
 
 impl PrivilegedService {
     /// Creates the production collector rooted at the host filesystem.
     #[must_use]
     pub fn production() -> Self {
+        Self::new("/")
+    }
+
+    fn new(filesystem_root: impl Into<PathBuf>) -> Self {
         Self {
-            filesystem_root: PathBuf::from("/"),
-            home_reset_task: None,
+            filesystem_root: filesystem_root.into(),
+            state: Arc::default(),
         }
     }
 
@@ -66,6 +86,56 @@ impl PrivilegedService {
     pub fn observe_gdm_registration(&self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(gdm_registration::observe(self.filesystem_root.clone()))
     }
+
+    /// Holds mutation serialization so startup can publish its bus name and finish
+    /// Home recovery before any D-Bus mutation runs.
+    pub async fn serialize_mutations(&self) -> MutationSerial<'_> {
+        MutationSerial {
+            _guard: self.state.mutations.lock().await,
+        }
+    }
+
+    /// Runs startup Home recovery under serialization acquired before publication.
+    ///
+    /// # Errors
+    /// Keeps admission closed on invalid state, incomplete drainage or mount failure.
+    pub async fn recover_local_home_serialized(
+        &self,
+        connection: &zbus::Connection,
+        _serial: &MutationSerial<'_>,
+    ) -> Result<(), ResourceControlError> {
+        self.restore_local_home(connection).await
+    }
+
+    async fn restore_local_home(
+        &self,
+        connection: &zbus::Connection,
+    ) -> Result<(), ResourceControlError> {
+        let started = tokio::time::Instant::now();
+        let mut observation = home::window::RecoveryObservation::default();
+        let (result, timed_out) = bounded_session_attempt(home::window::restore_home(
+            &self.filesystem_root,
+            connection,
+            &mut observation,
+            &self.state.home_reset_task,
+        ))
+        .await;
+        let elapsed = started.elapsed();
+        tracing::info!(
+            reset_epoch = observation.reset_epoch,
+            action = observation.action.map(home::window::RecoveryAction::name),
+            elapsed_us = duration_micros(elapsed),
+            result = local_result(&result, timed_out),
+            "home recovery"
+        );
+        result
+    }
+}
+
+/// Proof that the caller holds the helper's mutation serialization.
+pub struct MutationSerial<'a> {
+    /// Released on drop, letting queued mutations proceed.
+    _guard: tokio::sync::MutexGuard<'a, ()>,
 }
 
 async fn bounded_session_operation<T>(
@@ -124,20 +194,24 @@ fn trace_home_request<T>(
 #[zbus::interface(name = "org.natsume.Privileged1")]
 impl PrivilegedService {
     #[zbus(name = "ConfigureLocalGateway")]
-    fn configure_local_gateway(
-        &mut self,
+    async fn configure_local_gateway(
+        &self,
         gateway_hostname: &str,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         gateway::configure(&self.filesystem_root, gateway_hostname)
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "The typed D-Bus contract retains MachineIdentityError for transport failures"
-    )]
     #[zbus(name = "DeriveMachineIdentity")]
-    fn derive_machine_identity(&self) -> Result<MachineIdentityReport, MachineIdentityError> {
-        Ok(hardware_identity::derive_identity(&self.filesystem_root))
+    async fn derive_machine_identity(&self) -> Result<MachineIdentityReport, MachineIdentityError> {
+        let root = self.filesystem_root.clone();
+        tokio::task::spawn_blocking(move || hardware_identity::derive_identity(&root))
+            .await
+            .context(HardwareProbeSnafu)
+            .map_err(|error| {
+                tracing::warn!(%error, "machine identity unavailable");
+                MachineIdentityError::ZBus(std::io::Error::other(error).into())
+            })
     }
 
     /// Retries local mount recovery without granting any remote foreground target.
@@ -146,27 +220,11 @@ impl PrivilegedService {
     /// Keeps admission closed on invalid state, incomplete drainage or mount failure.
     #[zbus(name = "RecoverLocalHome")]
     pub async fn recover_local_home(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
-        let started = tokio::time::Instant::now();
-        let mut observation = home::window::RecoveryObservation::default();
-        let (result, timed_out) = bounded_session_attempt(home::window::restore_home(
-            &self.filesystem_root,
-            connection,
-            &mut observation,
-            &mut self.home_reset_task,
-        ))
-        .await;
-        let elapsed = started.elapsed();
-        tracing::info!(
-            reset_epoch = observation.reset_epoch,
-            action = observation.action.map(home::window::RecoveryAction::name),
-            elapsed_us = duration_micros(elapsed),
-            result = local_result(&result, timed_out),
-            "home recovery"
-        );
-        result
+        let _serial = self.state.mutations.lock().await;
+        self.restore_local_home(connection).await
     }
 
     #[zbus(name = "IsHomeReady")]
@@ -205,28 +263,31 @@ impl PrivilegedService {
 
     #[zbus(name = "PrepareBootSessions")]
     async fn prepare_boot_sessions(
-        &mut self,
+        &self,
         waiting: GraphicalSession,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<bool, ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         bounded_session_operation(boot::prepare(connection, &self.filesystem_root, &waiting)).await
     }
 
     #[zbus(name = "PrepareSession")]
     async fn prepare_session(
-        &mut self,
+        &self,
         role: SessionRole,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<GraphicalSessionObservation, ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         bounded_session_operation(login::start(connection, &self.filesystem_root, role)).await
     }
 
     #[zbus(name = "RecoverWaitingSession")]
     async fn recover_waiting_session(
-        &mut self,
+        &self,
         expected: Option<GraphicalSession>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<bool, ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         bounded_session_operation(waiting::rebuild(
             connection,
             &self.filesystem_root,
@@ -237,19 +298,21 @@ impl PrivilegedService {
 
     #[zbus(name = "ResumeWaitingRecovery")]
     async fn resume_waiting_recovery(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<bool, ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         bounded_session_operation(waiting::resume(connection, &self.filesystem_root)).await
     }
 
     #[zbus(name = "ActivateSession")]
     async fn activate_session(
-        &mut self,
+        &self,
         role: SessionRole,
         target: GraphicalSession,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         let started = tokio::time::Instant::now();
         let mut activate_us = None;
         let mut timed_out = false;
@@ -285,18 +348,20 @@ impl PrivilegedService {
 
     #[zbus(name = "CloseContestAdmission")]
     async fn close_contest_admission(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         bounded_session_operation(login::close_contest(connection, &self.filesystem_root)).await
     }
 
     #[zbus(name = "TerminateContestSession")]
     async fn terminate_contest_session(
-        &mut self,
+        &self,
         target: GraphicalSession,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         let _mutation = admission::mutation(&self.filesystem_root)?;
         bounded_session_operation(session::terminate(
             connection,
@@ -308,19 +373,21 @@ impl PrivilegedService {
 
     #[zbus(name = "RequestPowerOff")]
     async fn request_power_off(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         bounded_session_operation(session::power_off(connection)).await
     }
 
     #[zbus(name = "PrepareHomeReset")]
     async fn prepare_home_reset(
-        &mut self,
+        &self,
         reset_epoch: u64,
         waiting: GraphicalSession,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         let started = tokio::time::Instant::now();
         let (result, timed_out) = bounded_session_attempt(home::window::prepare(
             &self.filesystem_root,
@@ -342,10 +409,11 @@ impl PrivilegedService {
 
     #[zbus(name = "ApplyHomeReset")]
     async fn apply_home_reset(
-        &mut self,
+        &self,
         reset_epoch: u64,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         let started = tokio::time::Instant::now();
         let mut worked = false;
         let (result, timed_out) = bounded_session_attempt(home::window::apply(
@@ -367,10 +435,10 @@ impl PrivilegedService {
     }
 
     #[zbus(name = "QueryHomeReset")]
-    fn query_home_reset(&self) -> Result<Option<HomeResetProgress>, ResourceControlError> {
+    async fn query_home_reset(&self) -> Result<Option<HomeResetProgress>, ResourceControlError> {
+        let task = self.state.home_reset_task.lock().await;
         let progress = home::window::query(&self.filesystem_root)?;
-        Ok(self
-            .home_reset_task
+        Ok(task
             .as_ref()
             .and_then(home::window::ResetTask::progress)
             .or(progress))
@@ -378,10 +446,11 @@ impl PrivilegedService {
 
     #[zbus(name = "VerifyHomeReset")]
     async fn verify_home_reset(
-        &mut self,
+        &self,
         reset_epoch: u64,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<HomeResetProgress, ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         let started = tokio::time::Instant::now();
         let mut worked = false;
         let (result, timed_out) = bounded_session_attempt(home::window::verify(
@@ -389,7 +458,7 @@ impl PrivilegedService {
             connection,
             reset_epoch,
             &mut worked,
-            &mut self.home_reset_task,
+            &self.state.home_reset_task,
         ))
         .await;
         trace_home_request(
@@ -405,16 +474,17 @@ impl PrivilegedService {
 
     #[zbus(name = "RecoverHomeReset")]
     async fn recover_home_reset(
-        &mut self,
+        &self,
         reset_epoch: u64,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), ResourceControlError> {
+        let _serial = self.state.mutations.lock().await;
         let started = tokio::time::Instant::now();
         let (result, timed_out) = bounded_session_attempt(home::window::recover(
             &self.filesystem_root,
             connection,
             reset_epoch,
-            &mut self.home_reset_task,
+            &self.state.home_reset_task,
         ))
         .await;
         trace_home_request(
@@ -437,19 +507,51 @@ pub(crate) mod tests {
         HardwareSourceStatus, MachineIdentityOutcome, PRIVILEGED1_PATH, Privileged1Proxy,
     };
     use tempfile::TempDir;
-    use tokio::net::UnixStream;
+    use tokio::{net::UnixStream, sync::oneshot};
 
     use super::*;
 
     use std::{
         collections::BTreeMap,
-        sync::{Arc, Mutex, MutexGuard},
+        sync::{Arc, Mutex, MutexGuard, mpsc},
     };
     use tracing::{
         Event, Subscriber,
         field::{Field, Visit},
     };
     use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    /// A writer on a separate thread can unblock a stalled runtime if the test fails.
+    pub(crate) fn stall_read(
+        path: PathBuf,
+    ) -> Result<(oneshot::Receiver<()>, mpsc::Sender<()>), home::cleanup::tests::TestError> {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        use std::time::{Duration, Instant};
+
+        fs::remove_file(&path)?;
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        let (opened, reading) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let _writer = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match open(&path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+                    Ok(writer) => {
+                        fs::remove_file(&path)?;
+                        let _sent = opened.send(());
+                        let _released = wait.recv_timeout(Duration::from_secs(3));
+                        drop(writer);
+                        return Ok::<_, home::cleanup::tests::TestError>(());
+                    }
+                    Err(rustix::io::Errno::NXIO) if Instant::now() < deadline => {
+                        std::thread::yield_now();
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        });
+        Ok((reading, release))
+    }
 
     static SUBSCRIBER_LOCK: Mutex<()> = Mutex::new(());
     pub(crate) struct SubscriberGuard {
@@ -534,15 +636,6 @@ pub(crate) mod tests {
         );
     }
 
-    impl PrivilegedService {
-        fn fixture(filesystem_root: &Path) -> Self {
-            Self {
-                filesystem_root: filesystem_root.to_owned(),
-                home_reset_task: None,
-            }
-        }
-    }
-
     fn tempdir() -> TempDir {
         match TempDir::new() {
             Ok(directory) => directory,
@@ -579,8 +672,45 @@ pub(crate) mod tests {
         if let Err(error) = fs::create_dir_all(&dev_block) {
             panic!("sysfs block fixture must be created: {error}");
         }
-        let service = PrivilegedService::fixture(fixture.path());
+        let service = PrivilegedService::new(fixture.path());
         (fixture, service)
+    }
+
+    #[tokio::test]
+    async fn home_queries_remain_responsive_during_hardware_collection()
+    -> Result<(), home::cleanup::tests::TestError> {
+        use tokio::time::{Duration, timeout};
+
+        let (root, service) = service_fixture();
+        let (left, right) = UnixStream::pair()?;
+        let server = zbus::connection::Builder::unix_stream(left.into_std()?)
+            .server(zbus::Guid::generate())
+            .p2p()
+            .serve_at(PRIVILEGED1_PATH, service);
+        let client = zbus::connection::Builder::unix_stream(right.into_std()?).p2p();
+        let (_server, client) = tokio::try_join!(server.build(), client.build())?;
+        let proxy = Privileged1Proxy::new(&client).await?;
+        let (reading, release) = stall_read(root.path().join("sys/class/dmi/id/product_uuid"))?;
+        let identity = proxy.derive_machine_identity();
+        tokio::pin!(identity);
+        tokio::select! {
+            result = &mut identity => panic!("hardware collection ended before the read was released: {result:?}"),
+            started = reading => assert!(started.is_ok(), "hardware collection never read the UUID"),
+        }
+        let query = timeout(Duration::from_secs(1), proxy.has_home_reset_state()).await;
+        assert!(
+            matches!(query, Ok(Ok(false))),
+            "Home query blocked by identity collection"
+        );
+        assert!(
+            release.send(()).is_ok(),
+            "hardware collection blocked the runtime until the writer timed out"
+        );
+        assert!(matches!(
+            timeout(Duration::from_secs(2), identity).await,
+            Ok(Ok(_))
+        ));
+        Ok(())
     }
 
     type IdentitySession = (String, u32, String, String, zbus::OwnedObjectPath);

@@ -39,6 +39,7 @@ use std::sync::Mutex;
 pub(crate) struct HelperState {
     pub(crate) session_queries: usize,
     pub(crate) session_state: Option<GraphicalSessionState>,
+    pub(crate) lock_contest_when: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     pub(crate) foreground: Option<SessionForeground>,
     pub(crate) waiting_observation: Option<GraphicalSessionObservation>,
     pub(crate) session_after_home: Option<GraphicalSessionState>,
@@ -157,7 +158,7 @@ impl FaultyHelper {
                     boot_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
                 }),
                 desktop_ready: lifecycle == GraphicalSessionState::Running,
-                locked_hint: false,
+                locked_hint: state.lock_contest_when.as_ref().is_some_and(|lock| lock()),
             },
             waiting: state.waiting_observation.clone().unwrap_or_else(|| {
                 GraphicalSessionObservation {
@@ -314,15 +315,19 @@ impl FaultyHelper {
 impl HelperState {
     fn assert_blocked(&self) {
         if let Some(path) = &self.require_blocked {
-            let mode = std::fs::read(path).ok().and_then(|encoded| {
-                serde_json::from_slice::<caddy::CaddyModeArtifact>(&encoded).ok()
-            });
             assert!(
-                matches!(mode, Some(caddy::CaddyModeArtifact::Blocked { .. })),
+                matches!(
+                    caddy_mode(path),
+                    Some(caddy::CaddyModeArtifact::Blocked { .. })
+                ),
                 "Home/terminate effect started without confirmed BLOCKED"
             );
         }
     }
+}
+
+fn caddy_mode(path: &Path) -> Option<caddy::CaddyModeArtifact> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 #[tokio::test]
@@ -698,7 +703,7 @@ pub(crate) struct Fixture {
     caddy_task: tokio::task::JoinHandle<()>,
     gateway_task: Option<tokio::task::JoinHandle<()>>,
     agent_task: tokio::task::JoinHandle<()>,
-    _bus: tokio::process::Child,
+    pub(crate) bus: tokio::process::Child,
 }
 
 impl Drop for Fixture {
@@ -712,6 +717,13 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    pub(crate) async fn caddy_blocked(&self) -> bool {
+        matches!(
+            self.snapshots.caddy.observe().await.mode,
+            Some(caddy::CaddyModeArtifact::Blocked { .. })
+        )
+    }
+
     pub(crate) fn wake_retry(&self) {
         self.snapshots.retry_wake.notify();
     }
@@ -796,7 +808,7 @@ pub(crate) async fn fixture(state: HelperState) -> Result<Fixture, Box<dyn std::
         caddy_task,
         gateway_task: None,
         agent_task,
-        _bus: bus,
+        bus,
     })
 }
 
@@ -807,7 +819,7 @@ fn waiting_session() -> GraphicalSession {
     }
 }
 
-pub(super) async fn ready_fixture()
+pub(crate) async fn ready_fixture()
 -> Result<(Fixture, ValidatedSnapshot), Box<dyn std::error::Error>> {
     use natsume_workstation_protocol::generated::{GatewayCertificateGrant, GatewayState};
     use rustls_pki_types::pem::PemObject as _;
@@ -850,7 +862,8 @@ pub(super) async fn ready_fixture()
     target.binding_intent = None;
     let fence = CancellationToken::new();
     resources.begin_plan(&fence)?;
-    let actual = resources
+    let actual = fixture
+        .snapshots
         .reconcile(&target, fence, &plan_context())
         .await?
         .actual
@@ -1500,6 +1513,122 @@ fn local_access_requires_steady_home_and_exact_completed_epochs() -> Result<(), 
             state: HomeState::Steady.into(),
             completed_reset_epoch: Some(7)
         }
+    ));
+    Ok(())
+}
+
+async fn reconcile_with_contest_lock(
+    fixture: &Fixture,
+    target: &ValidatedSnapshot,
+    lock_when: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<ReconcileOutcome<ClientStateSnapshot>, SnapshotError> {
+    use tokio::time::{Duration, timeout};
+
+    fixture
+        .helper
+        .lock()
+        .map_err(|_| SnapshotError::Artifact)?
+        .lock_contest_when = Some(Box::new(lock_when));
+    let fence = CancellationToken::new();
+    fixture.snapshots.begin_plan(&fence)?;
+    match timeout(
+        Duration::from_secs(10),
+        fixture.snapshots.reconcile(target, fence, &plan_context()),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("session lock reconciliation timed out: {error}"),
+    }
+}
+
+#[tokio::test]
+async fn final_session_lock_blocks_caddy_and_retries() -> Result<(), SnapshotError> {
+    use natsume_workstation_protocol::generated::GatewayState;
+
+    let (fixture, target) = match ready_fixture().await {
+        Ok(ready) => ready,
+        Err(error) => panic!("ready fixture failed: {error}"),
+    };
+    fixture.snapshots.deactivate(None).await?;
+    let mode = fixture.directory.path().join("caddy-mode.json");
+    let outcome = reconcile_with_contest_lock(&fixture, &target, move || {
+        matches!(
+            caddy_mode(&mode),
+            Some(caddy::CaddyModeArtifact::Ready { .. })
+        )
+    })
+    .await?;
+    let actual = outcome.actual.actual.ok_or(SnapshotError::LocalControl)?;
+    let session = actual.session_control.ok_or(SnapshotError::LocalControl)?;
+    assert_eq!(session.session_state, i32::from(SessionState::Running));
+    assert!(!session.contest_ready && session.waiting_ready);
+    let blocked = matches!(
+        fixture.snapshots.caddy.observe().await.mode,
+        Some(caddy::CaddyModeArtifact::Blocked { .. })
+    );
+    assert!(
+        blocked && outcome.retry,
+        "Caddy blocked={blocked}, retry={}",
+        outcome.retry
+    );
+    assert_eq!(
+        actual.gateway.ok_or(SnapshotError::Caddy)?.state,
+        i32::from(GatewayState::Blocked)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_session_lock_revokes_binding_and_retries() -> Result<(), SnapshotError> {
+    use natsume_workstation_ipc::SessionScreenKind;
+
+    let fixture = match fixture(HelperState {
+        foreground: Some(SessionForeground::Waiting),
+        ..HelperState::default()
+    })
+    .await
+    {
+        Ok(fixture) => fixture,
+        Err(error) => panic!("waiting fixture failed: {error}"),
+    };
+    let target = validate_server_snapshot(snapshot())?;
+    let input = Arc::clone(&fixture.snapshots.binding_input);
+    let sender = fixture
+        .service
+        .unique_name()
+        .ok_or(SnapshotError::LocalControl)?
+        .to_string();
+    let outcome = reconcile_with_contest_lock(&fixture, &target, move || {
+        let prompt = binding::tests::fixture_snapshot(&input, waiting_session())
+            .is_ok_and(|ui| ui.screen == SessionScreenKind::BindingPrompt);
+        if prompt {
+            // A pending frame would independently request a retry.
+            binding::tests::confirm_fixture_frame(&input, &sender, waiting_session());
+        }
+        prompt
+    })
+    .await?;
+    let session = outcome
+        .actual
+        .actual
+        .and_then(|actual| actual.session_control)
+        .ok_or(SnapshotError::LocalControl)?;
+    assert!(!session.contest_ready);
+    let input = &fixture.snapshots.binding_input;
+    let ui = binding::tests::fixture_snapshot(input, waiting_session())?;
+    assert_eq!(
+        ui.screen,
+        SessionScreenKind::Waiting,
+        "retry={}",
+        outcome.retry
+    );
+    assert!(!input.revoke_eligibility("access_blocked")?);
+    assert!(!session.waiting_ready);
+    assert!(outcome.retry);
+    assert!(matches!(
+        fixture.snapshots.caddy.observe().await.mode,
+        Some(caddy::CaddyModeArtifact::Blocked { .. })
     ));
     Ok(())
 }
@@ -2335,20 +2464,23 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
     );
     let context = &target.binding_target.bound.as_ref().ok_or("bound")?.context;
     for name in ["第一队名", "更新队名"] {
-        fixture.snapshots.accept_presentation(
-            Some(natsume_workstation_ipc::WaitingTeam {
-                binding_id: context.binding_id.clone(),
-                account_id: context.account_id.clone(),
-                seat_code: context.seat_code.clone(),
-                organization_id: "INST-001".into(),
-                team_name_zh: name.into(),
-                team_name_en: String::new(),
-                school_name_zh: "大学".into(),
-                school_name_en: String::new(),
-            }),
-            None,
-            None,
-        )?;
+        fixture
+            .snapshots
+            .accept_presentation(
+                Some(natsume_workstation_ipc::WaitingTeam {
+                    binding_id: context.binding_id.clone(),
+                    account_id: context.account_id.clone(),
+                    seat_code: context.seat_code.clone(),
+                    organization_id: "INST-001".into(),
+                    team_name_zh: name.into(),
+                    team_name_en: String::new(),
+                    school_name_zh: "大学".into(),
+                    school_name_en: String::new(),
+                }),
+                None,
+                None,
+            )
+            .await??;
         fixture.snapshots.observe(Some(&target)).await?;
         let display =
             binding::tests::fixture_snapshot(&fixture.snapshots.binding_input, waiting_session())?;

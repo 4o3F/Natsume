@@ -338,6 +338,68 @@ fn timeline_memory_discards_completed_sessions_and_gaps_outside_the_window() {
 }
 
 #[test]
+fn out_of_window_lease_does_not_evict_the_first_of_500_visible_sessions() {
+    for live in [true, false] {
+        let mut replay = reconstruction(0, 999);
+        for index in 0..500 {
+            let id = session();
+            replay.apply(attach(index * 2 + 1, index * 2, id));
+            replay.apply(disconnect(index * 2 + 2, index * 2 + 1, id));
+        }
+        let later = session();
+        replay.apply(attach(1001, 1000, later));
+        let result = replay.finish(live.then_some(later.value()));
+        assert_eq!(result.sessions.len(), 500, "live = {live}");
+        assert_eq!(result.sessions[0].started_at, 0);
+        assert!(!result.sessions[0].truncated_start);
+    }
+}
+
+#[test]
+fn unknown_end_bounded_before_the_window_does_not_consume_capacity() {
+    let mut replay = reconstruction(100, 200);
+    replay.apply(attach(1, 10, session()));
+    replay.apply(attach(2, 20, session()));
+    assert!(replay.sessions.is_empty());
+}
+
+#[tokio::test]
+async fn timeline_caps_future_windows_before_evicting_sessions()
+-> Result<(), crate::test_error::TestError> {
+    let _guard = crate::component::operator::tests::PasswordVerificationTestGuard::acquire().await;
+    let f = crate::journal_query::tests::Fixture::new().await?;
+    let mut rows: Vec<_> = (1..=500)
+        .map(|at| {
+            f.row(
+                at,
+                Event::LeaseAttached(LeaseAttached {
+                    session_id: session(),
+                }),
+            )
+        })
+        .collect();
+    let future = session();
+    rows.push(f.row(
+        i64::MAX - 1,
+        Event::LeaseAttached(LeaseAttached { session_id: future }),
+    ));
+    rows.push(f.row(
+        i64::MAX,
+        Event::Disconnected(Disconnected {
+            session_id: future,
+            reason: DisconnectReason::ClientClose,
+        }),
+    ));
+    f.seed(rows).await?;
+    let timeline = f.feature.query().timeline(f.device_id, 0, i64::MAX).await?;
+    f.runtime.shutdown_journal().await;
+    assert_eq!(timeline.sessions.len(), 500);
+    assert_eq!(timeline.sessions[0].started_at, 1);
+    assert!(!timeline.sessions[0].truncated_start);
+    Ok(())
+}
+
+#[test]
 fn timeline_memory_caps_sessions_and_gaps_and_marks_omitted_history() {
     let mut reconstruction = reconstruction(0, 10000);
     for index in 0..1200 {

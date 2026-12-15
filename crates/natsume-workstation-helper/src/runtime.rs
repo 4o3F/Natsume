@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::{Read as _, Write as _},
+    io::Read as _,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
@@ -11,7 +11,10 @@ use natsume_workstation_ipc::ResourceControlError;
 use rustix::fs::{Mode, OFlags};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::session::{rejected, unavailable};
+use crate::{
+    atomic_write::{self, Record},
+    session::{rejected, unavailable},
+};
 
 const MAX_RECORD_BYTES: u64 = 65_536;
 
@@ -78,30 +81,12 @@ pub(crate) fn write<T: Serialize>(
 ) -> Result<(), ResourceControlError> {
     let directory = directory(root)?;
     let path = directory.join(name);
-    let temporary = path.with_extension("pending");
-    if let Ok(metadata) = fs::symlink_metadata(&temporary) {
-        checked_file(&metadata)?;
-        fs::remove_file(&temporary)
-            .map_err(|_| unavailable("graphical runtime temporary record cannot be removed"))?;
-    }
     let bytes = serde_json::to_vec(value)
         .map_err(|_| unavailable("graphical runtime record cannot be encoded"))?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(rejected("graphical runtime record exceeds its size limit"));
     }
-    let mut file = File::from(
-        rustix::fs::open(
-            &temporary,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(|_| unavailable("graphical runtime record cannot be prepared"))?,
-    );
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, &path))
-        .and_then(|()| File::open(&directory)?.sync_all())
-        .map_err(|_| unavailable("graphical runtime record cannot be published"))
+    atomic_write::write(&path, &bytes, Record::Runtime)
 }
 
 #[cfg(test)]

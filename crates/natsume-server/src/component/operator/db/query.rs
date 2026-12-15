@@ -1,10 +1,8 @@
-use diesel::{
-    ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, dsl::sql, sql_types::BigInt,
-};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 
 use crate::{
     component::operator::{OperatorIdentity, SessionFacts},
-    db::{PersistenceError, Transaction},
+    db::{PersistenceError, Transaction, current_time_unix_ms_expr},
     diesel_schema::{operator_accounts, operator_sessions},
 };
 
@@ -17,8 +15,7 @@ pub(in crate::component::operator) fn find_session(
         .select((
             operator_accounts::operator_id,
             operator_accounts::role,
-            operator_sessions::expires_at_unix_ms
-                .le(sql::<BigInt>("CAST(unixepoch('subsec') * 1000 AS INTEGER)")),
+            operator_sessions::expires_at_unix_ms.le(current_time_unix_ms_expr()),
         ))
         .filter(operator_sessions::session_credential_hash.eq(credential_hash.as_slice()))
         .get_result::<(String, String, bool)>(transaction.connection())
@@ -62,9 +59,11 @@ mod tests {
                 diesel::sql_query(
                     "EXPLAIN QUERY PLAN \
                      SELECT operator_accounts.operator_id, operator_accounts.role, \
-                     operator_sessions.expires_at_unix_ms <= \
-                     CAST(unixepoch('subsec') * 1000 AS INTEGER) \
-                     FROM operator_sessions \
+                     operator_sessions.expires_at_unix_ms <= ",
+                )
+                .sql(crate::db::CURRENT_TIME_UNIX_MS_SQL)
+                .sql(
+                    " FROM operator_sessions \
                      INNER JOIN operator_accounts \
                      ON operator_accounts.operator_id = operator_sessions.operator_id \
                      WHERE operator_sessions.session_credential_hash = zeroblob(32)",

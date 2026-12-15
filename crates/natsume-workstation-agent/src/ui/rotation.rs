@@ -41,6 +41,7 @@ pub(super) struct Identity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Wanted {
     identity: Identity,
+    ui_revision: u64,
     /// Ready local team photo; revoked when `None`.
     photo: Option<String>,
     /// Real school logo only; the generic placeholder never rotates.
@@ -54,6 +55,7 @@ impl Wanted {
                 session: snapshot.session.clone(),
                 team: team.clone(),
             },
+            ui_revision: snapshot.ui_revision,
             photo: snapshot.rotation.photo_path.clone(),
             logo: snapshot.logo_path.clone(),
         }
@@ -95,9 +97,12 @@ enum Staged<I> {
 
 /// One image slot: the image on screen, plus a newer one waiting to replace it.
 struct Slot<I> {
+    /// Revocation drops the selection but cannot stop a running decoder.
+    running: Option<u64>,
+    pending: Option<Request>,
     key: Option<Key>,
-    /// Id of the only decode whose result is still accepted; 0 when none.
-    request: u64,
+    attempted_revision: u64,
+    failed: bool,
     shown: Option<I>,
     staged: Option<Staged<I>>,
 }
@@ -105,8 +110,11 @@ struct Slot<I> {
 impl<I> Default for Slot<I> {
     fn default() -> Self {
         Self {
+            running: None,
+            pending: None,
             key: None,
-            request: 0,
+            attempted_revision: 0,
+            failed: false,
             shown: None,
             staged: None,
         }
@@ -114,34 +122,51 @@ impl<I> Default for Slot<I> {
 }
 
 impl<I> Slot<I> {
-    /// A missing path revokes everything now, including an in-flight decode. A new key
-    /// starts a decode whose result is staged, never shown directly.
+    fn revoke(&mut self) {
+        *self = Self {
+            running: self.running,
+            ..Self::default()
+        };
+    }
+
+    fn start_pending(&mut self, revision: u64) -> Option<Request> {
+        if self.running.is_some() {
+            return None;
+        }
+        let request = self.pending.take()?;
+        self.running = Some(request.id);
+        self.attempted_revision = revision;
+        Some(request)
+    }
+
     fn want(
         &mut self,
         kind: Kind,
         path: Option<&str>,
         fit: Option<(u32, u32)>,
+        revision: u64,
         last_id: &mut u64,
     ) -> Option<Request> {
         let Some(path) = path else {
-            *self = Self::default();
+            self.revoke();
             return None;
         };
         let key = Key {
             path: path.to_owned(),
             fit: fit?,
         };
-        if self.key.as_ref() == Some(&key) {
-            return None;
+        if self.key.as_ref() != Some(&key) || (self.failed && revision != self.attempted_revision) {
+            *last_id += 1;
+            self.failed = false;
+            self.staged = None;
+            self.key = Some(key.clone());
+            self.pending = Some(Request {
+                kind,
+                id: *last_id,
+                key,
+            });
         }
-        *last_id += 1;
-        self.request = *last_id;
-        self.key = Some(key.clone());
-        Some(Request {
-            kind,
-            id: *last_id,
-            key,
-        })
+        self.start_pending(revision)
     }
 
     fn adopt(&mut self) -> bool {
@@ -190,8 +215,8 @@ impl<I> Model<I> {
 
     fn reset(&mut self) {
         self.identity = None;
-        self.photo = Slot::default();
-        self.logo = Slot::default();
+        self.photo.revoke();
+        self.logo.revoke();
         self.presented = false;
         self.dirty = true;
     }
@@ -216,12 +241,18 @@ impl<I> Model<I> {
         let logo_fit = fit.map(|(width, height)| (width, height * LOGO_SHARE_PERCENT / 100));
         let before = (self.photo.shown.is_some(), self.logo.shown.is_some());
         let requests = [
-            self.photo
-                .want(Kind::Photo, wanted.photo.as_deref(), fit, &mut self.last_id),
+            self.photo.want(
+                Kind::Photo,
+                wanted.photo.as_deref(),
+                fit,
+                wanted.ui_revision,
+                &mut self.last_id,
+            ),
             self.logo.want(
                 Kind::Logo,
                 wanted.logo.as_deref(),
                 logo_fit,
+                wanted.ui_revision,
                 &mut self.last_id,
             ),
         ];
@@ -237,10 +268,14 @@ impl<I> Model<I> {
             Kind::Photo => &mut self.photo,
             Kind::Logo => &mut self.logo,
         };
-        if self.identity.is_none() || slot.request != id {
+        if slot.running != Some(id) {
             return false;
         }
-        slot.request = 0;
+        slot.running = None;
+        if slot.key.is_none() || slot.pending.is_some() {
+            return false;
+        }
+        slot.failed = image.is_none();
         slot.staged = Some(image.map_or(Staged::Failed, Staged::Ready));
         true
     }
@@ -248,7 +283,10 @@ impl<I> Model<I> {
     pub(super) fn page(&self) -> SecondPage {
         if self.photo.shown.is_some() {
             SecondPage::Photo
-        } else if self.photo.request != 0 && !self.presented {
+        } else if self.photo.key.is_some()
+            && (self.photo.running.is_some() || self.photo.pending.is_some())
+            && !self.presented
+        {
             // A photo is being prepared for a second page not yet shown: wait for it
             // instead of flashing the fallback logo first.
             SecondPage::None
@@ -424,12 +462,10 @@ pub(super) fn apply(
     tick(window);
 }
 
-/// The left-body box changed size: decode again at the new display size.
+/// Dispatch the latest selection when the box changes or a decoder becomes idle.
 pub(super) fn refit(window: &SessionWindow) {
-    let requests = STATE.with_borrow_mut(|state| {
-        let wanted = state.wanted.clone();
-        state.model.update(wanted.as_ref(), box_size(window))
-    });
+    let requests =
+        STATE.with_borrow_mut(|state| state.model.update(state.wanted.as_ref(), box_size(window)));
     start_decodes(requests);
     tick(window);
 }
@@ -463,14 +499,12 @@ fn arrived(
             None
         }
     };
-    let matched = STATE.with_borrow_mut(|state| state.model.arrived(kind, id, image));
-    if matched {
-        super::WINDOW.with_borrow(|window| {
-            if let Some(window) = window {
-                tick(window);
-            }
-        });
-    }
+    let _matched = STATE.with_borrow_mut(|state| state.model.arrived(kind, id, image));
+    super::WINDOW.with_borrow(|window| {
+        if let Some(window) = window {
+            refit(window);
+        }
+    });
 }
 
 /// Evaluates the current phase from one clock reading, updates the window, and arms the
@@ -559,6 +593,7 @@ mod tests {
     fn wanted(team: &str, photo: Option<&str>, logo: Option<&str>) -> Wanted {
         Wanted {
             identity: identity(team),
+            ui_revision: 1,
             photo: photo.map(str::to_owned),
             logo: logo.map(str::to_owned),
         }
@@ -772,11 +807,13 @@ mod tests {
         );
         model.settle(0.0);
         let late = model.update(Some(&wanted("a", Some("2.png"), Some("l.png"))), FIT);
-        let other = model.update(Some(&wanted("b", Some("1.png"), None)), FIT);
+        let next = wanted("b", Some("1.png"), None);
+        assert_eq!(model.update(Some(&next), FIT).len(), 0);
         assert_eq!(model.page(), SecondPage::None, "old team's images are gone");
         for request in late {
             assert!(!model.arrived(request.kind, request.id, Some("late")));
         }
+        let other = model.update(Some(&next), FIT);
         assert_eq!(other.len(), 1);
         assert!(model.arrived(Kind::Photo, other[0].id, Some("new")));
 
@@ -797,6 +834,67 @@ mod tests {
         assert_eq!(model.update(Some(&value), FIT).len(), 0);
         model.settle(0.0);
         assert!(!model.take_dirty());
+    }
+
+    #[test]
+    fn resize_burst_starts_only_one_decode_per_slot() {
+        let mut model = Model::<&str>::new();
+        let value = wanted("a", Some("photo.png"), Some("logo.png"));
+        let running = model.update(Some(&value), FIT);
+        assert_eq!(running.len(), 2);
+        for width in [1100, 1200, 1300] {
+            let started = model.update(Some(&value), Some((width, 600)));
+            assert!(started.is_empty(), "extra decodes while busy: {started:?}");
+        }
+        for request in running {
+            assert!(!model.arrived(request.kind, request.id, Some("obsolete")));
+            let latest = model.update(Some(&value), Some((1300, 600)));
+            assert_eq!(latest.len(), 1);
+            assert_eq!(latest[0].kind, request.kind);
+            assert_eq!(latest[0].key.fit.0, 1300);
+            assert!(model.arrived(request.kind, latest[0].id, Some("latest")));
+        }
+        model.settle(0.0);
+        assert_eq!(model.photo(), Some(&"latest"));
+        assert_eq!(model.logo(), Some(&"latest"));
+    }
+
+    #[test]
+    fn repaired_photo_retries_once_on_a_new_ui_revision() {
+        let mut model = Model::new();
+        let mut update = snapshot(SessionScreenKind::Waiting, true, true);
+        update.rotation.photo_path = Some("photo.png".into());
+        update.logo_path = Some("logo.png".into());
+        let team = identity("a").team;
+        let initial = Wanted::new(&update, &team);
+        load(&mut model, &initial, None, Some("logo"));
+        model.settle(0.0);
+        assert_eq!(model.page(), SecondPage::Logo);
+        assert_eq!(model.update(Some(&initial), FIT).len(), 0);
+
+        update.ui_revision += 1;
+        let repaired = Wanted::new(&update, &team);
+        let retry = model.update(Some(&repaired), FIT);
+        assert_eq!(retry.len(), 1, "the failed photo should be retried");
+        assert_eq!(retry[0].kind, Kind::Photo);
+        assert!(model.arrived(Kind::Photo, retry[0].id, Some("repaired")));
+        model.settle(0.0);
+        assert_eq!(model.photo(), Some(&"repaired"));
+        assert_eq!(model.update(Some(&repaired), FIT).len(), 0);
+    }
+
+    #[test]
+    fn repair_during_decode_is_not_lost_or_retried_in_a_loop() {
+        let mut model = Model::<&str>::new();
+        let mut value = wanted("a", None, Some("logo.png"));
+        let first = model.update(Some(&value), FIT);
+        value.ui_revision += 1;
+        assert_eq!(model.update(Some(&value), FIT).len(), 0);
+        assert!(model.arrived(Kind::Logo, first[0].id, None));
+        let retry = model.update(Some(&value), FIT);
+        assert_eq!(retry.len(), 1);
+        assert!(model.arrived(Kind::Logo, retry[0].id, None));
+        assert_eq!(model.update(Some(&value), FIT).len(), 0);
     }
 
     #[test]

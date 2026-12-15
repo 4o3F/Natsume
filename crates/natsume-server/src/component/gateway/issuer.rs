@@ -1,18 +1,12 @@
 use std::{fs, path::Path};
 
-#[cfg(test)]
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
-
 use rcgen::{
     CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType, SerialNumber,
-    SignatureAlgorithm,
+    SignatureAlgorithm, SigningKey,
 };
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
-use snafu::Snafu;
+use snafu::{ResultExt as _, Snafu};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 use x509_parser::{
@@ -21,19 +15,36 @@ use x509_parser::{
     parse_x509_certificate,
     prelude::{FromDer, X509Version},
 };
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::{config::GatewaySiteConfig, tls::read_private_file};
 
 const CLOCK_SKEW_ALLOWANCE: Duration = Duration::minutes(5);
 
+/// Keeps the private key guarded while rcgen owns the signer.
+struct OriginCaKey(Zeroizing<KeyPair>);
+
+impl PublicKeyData for OriginCaKey {
+    fn der_bytes(&self) -> &[u8] {
+        self.0.der_bytes()
+    }
+
+    fn algorithm(&self) -> &'static SignatureAlgorithm {
+        self.0.algorithm()
+    }
+}
+
+impl SigningKey for OriginCaKey {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        self.0.sign(msg)
+    }
+}
+
 /// Concrete Origin CA signer for the fixed Gateway leaf profile.
 pub(in crate::component::gateway) struct GatewayIssuer {
-    issuer: Issuer<'static, KeyPair>,
+    issuer: Issuer<'static, OriginCaKey>,
     gateway_hostname: String,
     gateway_not_after: OffsetDateTime,
-    #[cfg(test)]
-    issue_count: Arc<AtomicUsize>,
 }
 
 impl GatewayIssuer {
@@ -52,16 +63,14 @@ impl GatewayIssuer {
             fs::read(packaged_trust_root_path)
                 .map_err(|source| GatewayIssuerError::TrustRootFile { source })?,
         )?;
-        let mut ca_private_key = read_private_file(ca_private_key_path)
-            .map_err(|source| GatewayIssuerError::IdentityFile { source })?;
-        let result = Self::new(
+        let ca_private_key =
+            Zeroizing::new(read_private_file(ca_private_key_path).context(IdentityFileSnafu)?);
+        Self::new(
             &ca_certificate_der,
             &PrivatePkcs8KeyDer::from(ca_private_key.as_slice()),
             &packaged_trust_root_der,
             site,
-        );
-        ca_private_key.zeroize();
-        result
+        )
     }
 
     pub(super) fn new(
@@ -89,8 +98,8 @@ impl GatewayIssuer {
             return Err(GatewayIssuerError::InvalidOriginCa);
         }
 
-        let key_pair = KeyPair::try_from(ca_private_key_der)
-            .map_err(|source| GatewayIssuerError::OriginCa { source })?;
+        let key_pair =
+            Zeroizing::new(KeyPair::try_from(ca_private_key_der).context(OriginCaSnafu)?);
         if key_pair.public_key_raw()
             != ca_certificate
                 .tbs_certificate
@@ -102,14 +111,12 @@ impl GatewayIssuer {
             return Err(GatewayIssuerError::InvalidOriginCa);
         }
 
-        let issuer = Issuer::from_ca_cert_der(ca_certificate_der, key_pair)
-            .map_err(|source| GatewayIssuerError::OriginCa { source })?;
+        let issuer = Issuer::from_ca_cert_der(ca_certificate_der, OriginCaKey(key_pair))
+            .context(OriginCaSnafu)?;
         Ok(Self {
             issuer,
             gateway_hostname: site.gateway_hostname().to_owned(),
             gateway_not_after: site.gateway_not_after().timestamp(),
-            #[cfg(test)]
-            issue_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -149,8 +156,6 @@ impl GatewayIssuer {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-        #[cfg(test)]
-        self.issue_count.fetch_add(1, Ordering::Relaxed);
         let leaf = params
             .signed_by(&public_key, &self.issuer)
             .map_err(|source| GatewayIssuerError::IssuanceFailed { source })?;
@@ -162,8 +167,7 @@ impl GatewayIssuer {
 
 #[cfg(test)]
 impl GatewayIssuer {
-    pub(in crate::component::gateway) fn for_test()
-    -> Result<(Self, Arc<AtomicUsize>), GatewayIssuerError> {
+    pub(in crate::component::gateway) fn for_test() -> Result<Self, GatewayIssuerError> {
         use rcgen::BasicConstraints;
 
         let site = GatewaySiteConfig::for_test(
@@ -176,24 +180,16 @@ impl GatewayIssuer {
         ca_params.distinguished_name = DistinguishedName::new();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let ca_key =
-            KeyPair::generate().map_err(|source| GatewayIssuerError::IssuanceFailed { source })?;
+        let ca_key = Zeroizing::new(KeyPair::generate().context(IssuanceFailedSnafu)?);
         let ca_certificate = ca_params
-            .self_signed(&ca_key)
-            .map_err(|source| GatewayIssuerError::IssuanceFailed { source })?;
-        let mut ca_private_key = ca_key.serialize_der();
-        let ca_certificate_der = ca_certificate.der().clone();
-        let result = Self::new(
-            &ca_certificate_der,
-            &PrivatePkcs8KeyDer::from(ca_private_key.as_slice()),
-            &ca_certificate_der,
+            .self_signed(&*ca_key)
+            .context(IssuanceFailedSnafu)?;
+        Self::new(
+            ca_certificate.der(),
+            &PrivatePkcs8KeyDer::from(ca_key.serialized_der()),
+            ca_certificate.der(),
             &site,
-        );
-        ca_private_key.zeroize();
-        result.map(|issuer| {
-            let issue_count = Arc::clone(&issuer.issue_count);
-            (issuer, issue_count)
-        })
+        )
     }
 }
 
@@ -320,7 +316,7 @@ impl From<GatewayIssuerError> for crate::test_error::TestError {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::atomic::Ordering};
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
     use base64::Engine as _;
     use rcgen::{
@@ -331,6 +327,7 @@ mod tests {
     use time::{Duration, OffsetDateTime};
     use uuid::Uuid;
     use x509_parser::{extensions::GeneralName, parse_x509_certificate};
+    use zeroize::Zeroizing;
 
     use super::{
         CertificateParams, DistinguishedName, GatewayIssuer, GatewayIssuerError, PrivatePkcs8KeyDer,
@@ -356,7 +353,7 @@ mod tests {
 
     struct TestCa {
         certificate_der: rustls_pki_types::CertificateDer<'static>,
-        private_key_der: Vec<u8>,
+        private_key: Zeroizing<KeyPair>,
     }
 
     impl TestCa {
@@ -365,14 +362,14 @@ mod tests {
             params.distinguished_name = DistinguishedName::new();
             params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
             params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-            let key = KeyPair::generate()
-                .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
+            let private_key =
+                Zeroizing::new(KeyPair::generate().map_err(crate::test_error::TestError::from)?);
             let certificate = params
-                .self_signed(&key)
-                .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
+                .self_signed(&*private_key)
+                .map_err(crate::test_error::TestError::from)?;
             Ok(Self {
                 certificate_der: certificate.der().clone(),
-                private_key_der: key.serialize_der(),
+                private_key,
             })
         }
     }
@@ -416,7 +413,7 @@ mod tests {
     fn issuer(ca: &TestCa) -> Result<GatewayIssuer, TestError> {
         GatewayIssuer::new(
             &ca.certificate_der,
-            &PrivatePkcs8KeyDer::from(ca.private_key_der.as_slice()),
+            &PrivatePkcs8KeyDer::from(ca.private_key.serialized_der()),
             &ca.certificate_der,
             &site()?,
         )
@@ -428,6 +425,17 @@ mod tests {
             .serialize_request(key)
             .map(|request| request.der().as_ref().to_vec())
             .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))
+    }
+
+    #[test]
+    fn origin_ca_signing_key_is_guarded_until_drop() -> Result<(), TestError> {
+        fn require_zeroize_on_drop(_: &impl zeroize::ZeroizeOnDrop) {}
+
+        let ca = TestCa::generate()?;
+        let issuer = issuer(&ca)?;
+        let super::OriginCaKey(key) = issuer.issuer.key();
+        require_zeroize_on_drop(key);
+        Ok(())
     }
 
     #[test]
@@ -534,7 +542,7 @@ mod tests {
         let other = TestCa::generate()?;
         let key_error = GatewayIssuer::new(
             &ca.certificate_der,
-            &PrivatePkcs8KeyDer::from(other.private_key_der.as_slice()),
+            &PrivatePkcs8KeyDer::from(other.private_key.serialized_der()),
             &ca.certificate_der,
             &site()?,
         )
@@ -546,7 +554,7 @@ mod tests {
 
         let root_error = GatewayIssuer::new(
             &ca.certificate_der,
-            &PrivatePkcs8KeyDer::from(ca.private_key_der.as_slice()),
+            &PrivatePkcs8KeyDer::from(ca.private_key.serialized_der()),
             &other.certificate_der,
             &site()?,
         )
@@ -563,7 +571,7 @@ mod tests {
         let ca = TestCa::generate()?;
         let directory = TestDirectory::new()?;
         let certificate_path = directory.write("origin-ca.der", ca.certificate_der.as_ref())?;
-        let key_path = directory.write("origin-ca-key.pk8", &ca.private_key_der)?;
+        let key_path = directory.write("origin-ca-key.pk8", ca.private_key.serialized_der())?;
         let root_path =
             directory.write("local-origin-ca.crt", &pem(ca.certificate_der.as_ref()))?;
 
@@ -581,14 +589,14 @@ mod tests {
         let site = site()?;
 
         for (key, root, expected_error) in [
-            (&ca.private_key_der, &ca.certificate_der, None),
+            (ca.private_key.serialized_der(), &ca.certificate_der, None),
             (
-                &other.private_key_der,
+                other.private_key.serialized_der(),
                 &ca.certificate_der,
                 Some("Origin CA loading or validation failed"),
             ),
             (
-                &ca.private_key_der,
+                ca.private_key.serialized_der(),
                 &other.certificate_der,
                 Some("Origin CA issuing certificate and packaged trust root differ"),
             ),
@@ -604,7 +612,7 @@ mod tests {
                 );
                 let der_result = GatewayComponent::validate_der(
                     &ca.certificate_der,
-                    &PrivatePkcs8KeyDer::from(key.as_slice()),
+                    &PrivatePkcs8KeyDer::from(key),
                     root,
                     &site,
                 );
@@ -620,29 +628,6 @@ mod tests {
                     "DER and file validation must accept or reject the same materials"
                 );
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validation_does_not_increment_the_issue_counter() -> Result<(), TestError> {
-        let (issuer, issue_count) = GatewayIssuer::for_test()
-            .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
-        let params = CertificateParams::default();
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-            .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
-        let csr_der = csr(&params, &key)?;
-
-        GatewayIssuer::validate_csr(&csr_der)
-            .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
-        if issue_count.load(Ordering::Relaxed) != 0 {
-            return Err(TestError::Assertion);
-        }
-        issuer
-            .issue(Uuid::now_v7(), &csr_der)
-            .map_err(|source| TestError::from(crate::test_error::TestError::from(source)))?;
-        if issue_count.load(Ordering::Relaxed) != 1 {
-            return Err(TestError::Assertion);
         }
         Ok(())
     }

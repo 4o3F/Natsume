@@ -290,6 +290,11 @@ fn session_result(
     }
 }
 
+pub(crate) enum TargetSubmissionInput {
+    Ready(TargetSubmissionRequest),
+    PowerOffAllOnline { operation_id: Uuid },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct TargetSubmissionRequest {
     pub(crate) operation_id: Uuid,

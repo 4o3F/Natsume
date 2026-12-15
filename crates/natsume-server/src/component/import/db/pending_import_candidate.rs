@@ -1,6 +1,4 @@
-use diesel::{
-    ExpressionMethods, OptionalExtension, QueryDsl, QueryableByName, RunQueryDsl, sql_types::BigInt,
-};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 
 use crate::{
     component::import::{
@@ -12,21 +10,6 @@ use crate::{
 };
 
 use super::canonical_uuid_v7;
-
-#[derive(QueryableByName)]
-struct CurrentTime {
-    #[diesel(sql_type = BigInt)]
-    value: i64,
-}
-
-pub(in crate::component::import) fn current_time_unix_ms(
-    transaction: &mut Transaction<'_>,
-) -> Result<i64, PersistenceError> {
-    diesel::sql_query("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS value")
-        .get_result::<CurrentTime>(transaction.connection())
-        .map(|row| row.value)
-        .map_err(PersistenceError::from)
-}
 
 pub(in crate::component::import) fn find(
     transaction: &mut Transaction<'_>,
@@ -50,7 +33,7 @@ pub(in crate::component::import) fn find(
     else {
         return Ok(None);
     };
-    let now = current_time_unix_ms(transaction)?;
+    let now = transaction.current_time_unix_ms()?;
     let token_hash = exact_hash(&token_hash)?;
     let candidate_hash = exact_hash(&candidate_hash)?;
     let baseline_hash = exact_hash(&baseline_hash)?;

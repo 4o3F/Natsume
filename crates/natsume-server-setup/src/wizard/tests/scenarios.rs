@@ -25,6 +25,7 @@ fn success_calls(bootstrap: bool) -> Vec<Call> {
     }
     calls.extend([
         Call::Systemctl(ServiceAction::DaemonReload),
+        Call::ServiceEnabled,
         Call::Systemctl(ServiceAction::Enable),
         Call::Systemctl(ServiceAction::Start),
         Call::Health(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8443)),
@@ -692,6 +693,139 @@ fn interruption_before_confirmation_leaves_no_files_at_each_prompt() -> TestResu
         );
         assert_eq!(fixture.host.calls, [Call::Preflight]);
     }
+    Ok(())
+}
+
+#[test]
+fn rollback_preserves_previously_enabled_service_after_health_failure() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    fixture.host.install_probes(ProbeExit::Passed);
+    fixture.host.enablement.push_back(Ok(true));
+    fixture.host.health = Some(Err(HealthError::Unhealthy));
+    assert!(matches!(
+        fixture.run(&mut generated_script(false)),
+        Err(WizardError::Failed {
+            source: WizardFailure::Health {
+                source: HealthError::Unhealthy
+            },
+            rollback: Some(_)
+        })
+    ));
+    fixture.assert_no_deployment()?;
+    let mut expected = success_calls(false);
+    expected.push(Call::Systemctl(ServiceAction::Stop));
+    assert_eq!(fixture.host.calls, expected);
+    Ok(())
+}
+
+fn run_failed_enable(
+    fixture: &mut Fixture,
+    error: ServiceError,
+) -> Result<(ServiceError, WizardRollback), TestError> {
+    fixture.host.install_probes(ProbeExit::Passed);
+    fixture.host.services.extend([
+        (ServiceAction::DaemonReload, Ok(())),
+        (ServiceAction::Enable, Err(error)),
+    ]);
+    let Err(WizardError::Failed {
+        source: WizardFailure::Service { source },
+        rollback: Some(rollback),
+    }) = fixture.run(&mut generated_script(false))
+    else {
+        panic!("expected the original enable failure and cleanup report")
+    };
+    fixture.assert_no_deployment()?;
+    Ok((source, *rollback))
+}
+
+#[test]
+fn rollback_skips_disable_when_enable_cannot_launch() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    let error = ServiceError::Launch {
+        action: ServiceAction::Enable,
+        source: io::Error::from(io::ErrorKind::PermissionDenied),
+    };
+    let (source, rollback) = run_failed_enable(&mut fixture, error)?;
+    assert!(matches!(
+        source,
+        ServiceError::Launch {
+            action: ServiceAction::Enable,
+            ..
+        }
+    ));
+    assert!(rollback.service_failures.is_empty());
+    assert!(fixture.host.calls.ends_with(&[
+        Call::ServiceEnabled,
+        Call::Systemctl(ServiceAction::Enable),
+        Call::Systemctl(ServiceAction::Stop),
+    ]));
+    Ok(())
+}
+
+#[test]
+fn rollback_rechecks_enablement_after_unsuccessful_exit() -> TestResult {
+    use std::{os::unix::process::ExitStatusExt as _, process::ExitStatus};
+
+    let status = ExitStatus::from_raw(1 << 8);
+    for recheck in [
+        Ok(true),
+        Ok(false),
+        Err(ServiceError::UnknownEnablement { status }),
+    ] {
+        let mut fixture = Fixture::new()?;
+        let should_disable = matches!(recheck, Ok(true));
+        let query_failed = recheck.is_err();
+        fixture.host.enablement.extend([Ok(false), recheck]);
+        let error = ServiceError::Status {
+            action: ServiceAction::Enable,
+            status,
+        };
+        let (source, rollback) = run_failed_enable(&mut fixture, error)?;
+        assert!(matches!(
+            source,
+            ServiceError::Status {
+                action: ServiceAction::Enable,
+                ..
+            }
+        ));
+        assert_eq!(rollback.service_failures.len(), usize::from(query_failed));
+        assert_eq!(
+            fixture
+                .host
+                .calls
+                .contains(&Call::Systemctl(ServiceAction::Disable)),
+            should_disable
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_enablement_query_leaves_service_enablement_untouched() -> TestResult {
+    let mut fixture = Fixture::new()?;
+    fixture.host.install_probes(ProbeExit::Passed);
+    fixture
+        .host
+        .enablement
+        .push_back(Err(ServiceError::QueryEnablement {
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        }));
+    assert!(matches!(
+        fixture.run(&mut generated_script(false)),
+        Err(WizardError::Failed {
+            source: WizardFailure::Service {
+                source: ServiceError::QueryEnablement { .. }
+            },
+            rollback: Some(_)
+        })
+    ));
+    assert!(
+        fixture
+            .host
+            .calls
+            .ends_with(&[Call::ServiceEnabled, Call::Systemctl(ServiceAction::Stop)])
+    );
+    fixture.assert_no_deployment()?;
     Ok(())
 }
 
@@ -1548,6 +1682,7 @@ fn interrupt_during_bootstrap_rolls_back() -> TestResult {
 fn interrupt_during_health_rolls_back() -> TestResult {
     let mut fixture = Fixture::new()?;
     fixture.host.install_probes(ProbeExit::Passed);
+    fixture.host.health = Some(Err(HealthError::Interrupted));
     fixture.host.interrupt_after = Some(Call::Health(SocketAddr::new(
         Ipv4Addr::LOCALHOST.into(),
         8443,

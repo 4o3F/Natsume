@@ -13,6 +13,18 @@ pub(crate) struct WorkstationWaiting {
     pub(crate) photo_rotation_enabled: bool,
 }
 
+impl WorkstationWaiting {
+    pub(super) fn valid_text(&self) -> bool {
+        [
+            (&self.contest_name, 128),
+            (&self.announcement_zh, 500),
+            (&self.announcement_en, 500),
+        ]
+        .into_iter()
+        .all(|(text, limit)| !text.chars().any(char::is_control) && text.chars().count() <= limit)
+    }
+}
+
 #[derive(Debug, serde::Serialize, specta::Type)]
 pub(crate) struct WorkstationWaitingStatus {
     #[serde(flatten)]
@@ -54,14 +66,14 @@ impl RuntimeConfigComponent {
         &self,
         mut next: WorkstationWaiting,
     ) -> Result<(WorkstationWaitingStatus, bool), WaitingError> {
-        for (text, limit) in [
-            (&mut next.contest_name, 128),
-            (&mut next.announcement_zh, 500),
-            (&mut next.announcement_en, 500),
+        if !next.valid_text() {
+            return Err(WaitingError::Invalid);
+        }
+        for text in [
+            &mut next.contest_name,
+            &mut next.announcement_zh,
+            &mut next.announcement_en,
         ] {
-            if text.chars().any(char::is_control) || text.chars().count() > limit {
-                return Err(WaitingError::Invalid);
-            }
             *text = text.trim().to_owned();
         }
         self.database

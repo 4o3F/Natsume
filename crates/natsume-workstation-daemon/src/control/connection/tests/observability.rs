@@ -90,6 +90,67 @@ async fn active_fixture_records_shared_digest_and_successful_send_sources() {
     .await;
 }
 
+#[test]
+fn stalled_presentation_storage_does_not_block_heartbeat_or_silence_timeout() {
+    let _guard = subscriber_guard();
+    let capture = Capture::default();
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+    else {
+        panic!("control test runtime failed");
+    };
+    runtime.block_on(async {
+        let Ok(mut active) = active_fixture(HelperState::default()).await else {
+            panic!("active control fixture failed");
+        };
+        // Occupy the sole blocking worker until the socket has closed.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            wait.recv_timeout(Duration::from_secs(10))
+        });
+        let limit = Duration::from_secs(2);
+        assert!(matches!(timeout(limit, ready).await, Ok(Ok(()))));
+        assert!(active.target(canonical_snapshot()).await.is_ok());
+        assert!(active.target(snapshot()).await.is_ok());
+        let received = timeout(limit, async {
+            while capture.records("target received").len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await;
+        assert!(received.is_ok(), "target processing waited for storage");
+        let record = active.resources.directory.path().join("waiting.json");
+        assert!(!record.exists(), "the socket task wrote the presentation cache inline");
+
+        tokio::time::pause();
+        tokio::time::advance(HEARTBEAT_INTERVAL + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let ping = timeout(limit, active.socket.next()).await;
+        assert!(matches!(ping, Ok(Some(Ok(WsMessage::Ping(bytes)))) if bytes == active.session_id.as_slice()));
+        tokio::time::pause();
+        tokio::time::advance(SERVER_SILENCE_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let closed = timeout(limit, async {
+            while matches!(active.socket.next().await, Some(Ok(_))) {}
+        }).await;
+        assert!(closed.is_ok(), "storage delayed silence detection");
+        assert!(!active.pump.is_finished(), "cache publication was detached");
+        assert!(release.send(()).is_ok());
+        assert!(matches!(timeout(limit, worker).await, Ok(Ok(Ok(())))));
+        assert!(matches!(active.finish(limit).await, Ok(false)));
+        let Ok(bytes) = fs::read(record) else {
+            panic!("missing presentation record");
+        };
+        let Ok(cache) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            panic!("invalid presentation record");
+        };
+        assert_eq!(cache.get("team"), Some(&serde_json::Value::Null));
+    }.with_subscriber(capture.subscriber()));
+}
+
 #[tokio::test]
 async fn received_actions_and_metadata_preserve_business_equality_and_retry() {
     let _guard = subscriber_guard();
@@ -298,16 +359,18 @@ async fn execution_counter_survives_two_active_leases() {
                     .unwrap_or_else(|e| panic!("close: {e}"));
             };
             timeout(Duration::from_secs(10), async {
-                tokio::join!(
+                let (result, ()) = tokio::join!(
                     run_active(
                         client,
                         session_id,
                         Arc::clone(&resources.snapshots),
                         None,
+                        None,
                         &mut counter
                     ),
                     remote
                 );
+                assert!(result.is_ok());
             })
             .await
             .unwrap_or_else(|e| panic!("lease: {e}"));
@@ -542,43 +605,107 @@ async fn observation_keeps_its_original_metadata_when_a_new_target_is_queued() {
 }
 
 #[tokio::test]
+async fn failed_superseded_plan_ends_the_lease_before_replacement() {
+    let _guard = subscriber_guard();
+    let capture = Capture::default();
+    async {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut active = match active_fixture(HelperState {
+            termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
+            ..HelperState::default()
+        })
+        .await
+        {
+            Ok(active) => active,
+            Err(error) => panic!("active fixture failed: {error}"),
+        };
+        assert!(active.target(destructive_target()).await.is_ok());
+        assert!(
+            timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .is_ok()
+        );
+        assert!(active.target(snapshot()).await.is_ok());
+        let queued = timeout(Duration::from_secs(5), async {
+            while capture.records("target received").len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "replacement target was not processed");
+        let targets = capture.records("target received");
+        assert_text(&targets[1], "action", "queued");
+
+        // The owned termination must persist its completion even after cancellation.
+        let path = active
+            .resources
+            .directory
+            .path()
+            .join("session-completion.json");
+        assert!(fs::remove_file(&path).is_ok());
+        assert!(fs::create_dir(&path).is_ok());
+        release.notify_one();
+
+        let finished = timeout(Duration::from_secs(5), &mut active.pump).await;
+        let completed = capture.records("reconcile completed");
+        assert_text(&completed[0], "outcome", "error");
+        assert_eq!(
+            capture.records("reconcile started").len(),
+            1,
+            "replacement ran after a persistence failure"
+        );
+        assert!(matches!(finished, Ok(Ok(_))), "active lease did not end");
+        let warnings = capture.records("Superseded reconciliation plan failed");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level, tracing::Level::WARN);
+        assert_eq!(warnings[0].fields.get("plan"), Some(&Value::Unsigned(1)));
+        assert_eq!(
+            warnings[0].fields.get("target_digest"),
+            targets[0].fields.get("target_digest")
+        );
+        assert_eq!(
+            warnings[0].fields.get("error"),
+            Some(&Value::Text(SnapshotError::Artifact.to_string()))
+        );
+    }
+    .with_subscriber(capture.subscriber())
+    .await;
+}
+
+#[tokio::test]
 async fn pump_keeps_cancelled_completion_when_replacing_an_attempt() {
     let _guard = subscriber_guard();
     let capture = Capture::default();
     async {
-        let mut active = active_fixture(HelperState::default())
-            .await
-            .unwrap_or_else(|e| panic!("fixture: {e}"));
-        let targets = [snapshot(), canonical_snapshot()];
-        let old_digest = natsume_workstation_protocol::target_digest(
-            targets[0]
-                .target
-                .as_ref()
-                .unwrap_or_else(|| panic!("target")),
-        );
-        for target in targets {
-            active
-                .socket
-                .feed(WsMessage::Binary(
-                    ServerActiveEnvelope {
-                        session_id: active.session_id.to_vec(),
-                        body: Some(server_active_envelope::Body::ServerState(target)),
-                    }
-                    .encode_to_vec()
-                    .into(),
-                ))
-                .await
-                .unwrap_or_else(|e| panic!("feed: {e}"));
-        }
-        active
-            .socket
-            .flush()
-            .await
-            .unwrap_or_else(|e| panic!("flush: {e}"));
-        active
-            .next_snapshot()
-            .await
-            .unwrap_or_else(|e| panic!("snapshot: {e}"));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let Ok(mut active) = active_fixture(HelperState {
+            termination_barrier: Some((Arc::clone(&entered), Arc::clone(&release))),
+            ..HelperState::default()
+        })
+        .await
+        else {
+            panic!("active control fixture failed");
+        };
+        let first = destructive_target();
+        let Some(target) = first.target.as_ref() else {
+            panic!("missing target")
+        };
+        let old_digest = natsume_workstation_protocol::target_digest(target);
+        assert!(active.target(first).await.is_ok());
+        let limit = Duration::from_secs(5);
+        assert!(timeout(limit, entered.notified()).await.is_ok());
+        assert!(active.target(snapshot()).await.is_ok());
+        let queued = timeout(limit, async {
+            while capture.records("target received").len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(queued.is_ok(), "replacement target was not processed");
+        release.notify_one();
+        assert!(active.next_snapshot().await.is_ok());
         let completed = capture.records("reconcile completed");
         assert_eq!(completed.len(), 2);
         assert_text(&completed[0], "outcome", "cancelled");

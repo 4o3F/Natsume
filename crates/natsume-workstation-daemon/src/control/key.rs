@@ -44,6 +44,6 @@ pub(super) fn create_or_load(path: &Path) -> Result<ControlSigningKey, ControlId
         Err(AtomicWriteError::Conflict) => {
             load(path)?.ok_or(ControlIdentityError::ControlKeyPersistence)
         }
-        Err(AtomicWriteError::Failed) => Err(ControlIdentityError::ControlKeyPersistence),
+        Err(AtomicWriteError::Failed { .. }) => Err(ControlIdentityError::ControlKeyPersistence),
     }
 }

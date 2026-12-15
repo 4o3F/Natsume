@@ -411,7 +411,7 @@ async fn connect_keeps_one_deadline_for_a_silent_tls_peer() -> Result<(), Box<dy
 struct ActiveFixture {
     resources: Fixture,
     socket: WebSocketStream<TcpStream>,
-    pump: JoinHandle<bool>,
+    pump: JoinHandle<Result<bool, ControlLoopError>>,
     session_id: [u8; 16],
 }
 
@@ -422,6 +422,14 @@ impl Drop for ActiveFixture {
 }
 
 impl ActiveFixture {
+    async fn finish(&mut self, limit: Duration) -> Result<bool, ControlLoopError> {
+        let ended = timeout(limit, &mut self.pump).await;
+        let Ok(Ok(result)) = ended else {
+            panic!("control task did not finish normally: {ended:?}");
+        };
+        result
+    }
+
     async fn target(
         &mut self,
         target: ServerStateSnapshot,
@@ -484,7 +492,7 @@ async fn start_active(
     let pump = tokio::spawn(
         async move {
             let _ = started.send(());
-            run_active(client, session_id, snapshots, local, &mut 0).await
+            run_active(client, session_id, snapshots, local, None, &mut 0).await
         }
         .with_current_subscriber(),
     );
@@ -737,7 +745,7 @@ async fn active_stability_requires_valid_traffic_after_sixty_seconds()
         })
         .await?;
         release.abort();
-        let stable = timeout(Duration::from_secs(10), &mut active.pump).await??;
+        let stable = active.finish(Duration::from_secs(10)).await?;
         assert_eq!(
             stable,
             expected,
@@ -749,13 +757,33 @@ async fn active_stability_requires_valid_traffic_after_sixty_seconds()
 }
 
 #[tokio::test]
+async fn system_bus_loss_ends_an_idle_active_lease() {
+    let Ok((resources, _)) = crate::reconcile::tests::ready_fixture().await else {
+        panic!("ready fixture failed");
+    };
+    let initial = tokio::spawn(async { Ok(ClientStateSnapshot::default()) });
+    let Ok(mut active) = start_active(resources, Some(initial)).await else {
+        panic!("active control fixture failed");
+    };
+    assert!(active.next_snapshot().await.is_ok());
+    assert!(!active.resources.caddy_blocked().await);
+    assert!(active.resources.bus.kill().await.is_ok());
+    let ended = active.finish(Duration::from_secs(2)).await;
+    assert!(
+        matches!(ended, Err(ControlLoopError::SystemBusClosed)),
+        "expected supervised recovery after system bus closure: {ended:?}"
+    );
+    assert!(active.resources.caddy_blocked().await);
+}
+
+#[tokio::test]
 async fn a_silent_active_session_does_not_earn_a_backoff_reset()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut active = active_fixture(HelperState::default()).await?;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
-    assert!(!timeout(Duration::from_secs(10), &mut active.pump).await??);
+    assert!(!active.finish(Duration::from_secs(10)).await?);
     Ok(())
 }
 
@@ -1064,9 +1092,7 @@ async fn silence_closes_transport_but_joins_owned_recovery_before_reconnect()
         [] as [u64; 0]
     );
     release.notify_one();
-    timeout(Duration::from_secs(5), &mut active.pump)
-        .await
-        .map_err(|_| "owned recovery did not finish after release")??;
+    active.finish(Duration::from_secs(5)).await?;
     let state = active.resources.helper.lock().map_err(|_| "fixture lock")?;
     assert_eq!(state.home_calls, [8]);
     assert!(
@@ -1101,17 +1127,26 @@ fn queue_latest_plan(
 ) -> Result<(), SnapshotError> {
     super::queue_latest_plan(
         snapshots,
-        current,
+        current.as_ref(),
         pending,
         retry,
-        &mut snapshots.retry_wakes(),
         awaiting_target,
         observation_running,
         target,
         last_received,
-        next_plan,
-    )
-    .map(|_| ())
+    )?;
+    if !observation_running
+        && current.is_none()
+        && let Some(next) = pending.take()
+    {
+        *current = Some(start_plan(
+            Arc::clone(snapshots),
+            next,
+            next_plan,
+            &mut snapshots.retry_wakes(),
+        ));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1127,24 +1162,22 @@ async fn duplicate_target_does_not_reset_retry_even_when_awaiting_reply()
     retry.completed(target, true, false);
     let deadline = retry.deadline;
     let delay = retry.delay_ms;
-    let (mut current, mut queued) = (None, None);
+    let mut queued = None;
     for _ in 0..20 {
         super::queue_latest_plan(
             &resources.snapshots,
-            &mut current,
+            None,
             &mut queued,
             &mut retry,
-            &mut resources.snapshots.retry_wakes(),
             true,
             false,
             wire.clone(),
             &mut None,
-            &mut 0,
         )?;
     }
     assert_eq!(retry.deadline, deadline);
     assert_eq!(retry.delay_ms, delay);
-    assert!(current.is_none() && queued.is_none());
+    assert!(queued.is_none());
     Ok(())
 }
 
@@ -1307,26 +1340,32 @@ async fn starting_a_new_plan_discards_old_hints() {
             .has_changed()
             .unwrap_or_else(|error| panic!("wake sender alive: {error}"))
     );
-    let mut current = None;
+    let mut queued = None;
     super::queue_latest_plan(
         &resources.snapshots,
-        &mut current,
-        &mut None,
+        None,
+        &mut queued,
         &mut RetrySchedule::new(),
-        &mut wakes,
         false,
         false,
         snapshot(),
         &mut None,
-        &mut 0,
     )
     .unwrap_or_else(|error| panic!("start plan: {error}"));
+    let Some(pending) = queued else {
+        panic!("missing plan")
+    };
+    let plan = start_plan(
+        Arc::clone(&resources.snapshots),
+        pending,
+        &mut 0,
+        &mut wakes,
+    );
     assert!(
         !wakes
             .has_changed()
             .unwrap_or_else(|error| panic!("wake sender alive: {error}"))
     );
-    let plan = current.unwrap_or_else(|| panic!("current plan"));
     plan.task
         .await
         .unwrap_or_else(|error| panic!("plan task: {error}"))

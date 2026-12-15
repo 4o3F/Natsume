@@ -15,6 +15,7 @@ use natsume_workstation_protocol::generated::{BoundTarget, ServerStateSnapshot};
 use photo::{CachedPhoto, PhotoTarget};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use snafu::ResultExt as _;
 use tokio::sync::watch;
 
 use crate::{
@@ -25,7 +26,9 @@ use crate::{
 mod photo;
 mod status;
 
-use super::{SnapshotError, binding::BindingInputProvider};
+use super::{
+    EncodeArtifactSnafu, PersistArtifactSnafu, SnapshotError, binding::BindingInputProvider,
+};
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const FORMAT_VERSION: u32 = 1;
@@ -151,6 +154,7 @@ pub(super) struct Presentation {
     record: PathBuf,
     images: PathBuf,
     provider: Arc<BindingInputProvider>,
+    writer: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     changed: watch::Sender<u64>,
     status_changed: watch::Sender<()>,
@@ -174,6 +178,7 @@ impl Presentation {
             record,
             images,
             provider,
+            writer: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 board: status::Board::default(),
                 cache: Cache {
@@ -197,13 +202,28 @@ impl Presentation {
         }
     }
 
+    // Cache records and image cleanup share one writer. Readers of the published
+    // state never need the writer lock, including while a directory is synced.
+    pub(super) fn write<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, SnapshotError> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<T, SnapshotError>> {
+        let display = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _writer = display.writer.blocking_lock();
+            work(&display)
+        })
+    }
+
+    fn state(&self) -> Result<std::sync::MutexGuard<'_, State>, SnapshotError> {
+        self.state
+            .lock()
+            .map_err(|_| SnapshotError::PresentationCache)
+    }
+
     /// Endpoint, pinned trust root and enrolled device ID are hashed by the control owner.
     pub(super) fn configure(&self, scope: String) -> Result<(), SnapshotError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SnapshotError::PresentationCache)?;
-        if state.cache.scope == scope {
+        if self.state()?.cache.scope == scope {
             return Ok(());
         }
         let cached = fs::metadata(&self.record)
@@ -216,7 +236,7 @@ impl Presentation {
                     && cache.scope == scope
                     && cache.team.as_ref().is_none_or(valid_team)
             });
-        state.cache = cached.unwrap_or(Cache {
+        let mut cache = cached.unwrap_or(Cache {
             format_version: FORMAT_VERSION,
             scope,
             team: None,
@@ -226,20 +246,23 @@ impl Presentation {
             photo: None,
         });
         // A corrupt/missing image is not a corrupt team profile. Never trust a cached path.
-        if !self.valid_image(&state.cache) {
-            state.cache.logo_digest = None;
-            state.cache.etag = None;
+        if !self.valid_image(&cache) {
+            cache.logo_digest = None;
+            cache.etag = None;
         }
-        if !self.valid_photo(&state.cache) {
-            state.cache.photo = None;
+        if !self.valid_photo(&cache) {
+            cache.photo = None;
         }
+        let mut state = self.state()?;
+        state.cache = cache.clone();
         state.photo_target = None;
         state.announcement = None;
         state.board = status::Board::default();
         self.status_changed.send_replace(());
         state.offline = true;
         self.advance(&mut state)?;
-        self.clean_images(&state.cache);
+        drop(state);
+        self.clean_images(&cache);
         Ok(())
     }
 
@@ -263,10 +286,6 @@ impl Presentation {
         waiting: Option<WireWaiting>,
         incidents: Option<natsume_workstation_protocol::generated::IncidentBoard>,
     ) -> Result<i64, SnapshotError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SnapshotError::PresentationCache)?;
         let waiting = waiting.unwrap_or_default();
         let enabled = waiting.photo_rotation_enabled && team.is_some();
         let target = team
@@ -282,12 +301,13 @@ impl Presentation {
             announcement_zh: waiting.announcement_zh,
             announcement_en: waiting.announcement_en,
         });
+        let state = self.state()?;
         let changed = state.cache.team != team
             || state.cache.rotation_enabled != enabled
             || state.photo_target != target
             || (target.is_none() && state.cache.photo.is_some());
         let refresh_images = changed || state.offline;
-        if refresh_images {
+        let next = if refresh_images {
             let same_binding_school =
                 state
                     .cache
@@ -309,9 +329,18 @@ impl Presentation {
                 next.logo_digest = None;
                 next.etag = None;
             }
+            Some(next)
+        } else {
+            None
+        };
+        drop(state);
+        if let Some(cache) = &next {
             // In particular, persist an explicit unbound record before publishing it.
-            self.persist(&next)?;
-            state.cache = next;
+            self.persist(cache)?;
+        }
+        let mut state = self.state()?;
+        if let Some(cache) = &next {
+            state.cache = cache.clone();
             state.photo_target = target;
         }
 
@@ -341,14 +370,18 @@ impl Presentation {
         state.offline = false;
         if refresh_images {
             self.advance(&mut state)?;
-            self.clean_images(&state.cache);
         } else if notice_changed {
             self.publish_display(&state, false)?;
         }
         if board_changed {
             self.status_changed.send_replace(());
         }
-        Ok(state.board.revision)
+        let revision = state.board.revision;
+        drop(state);
+        if let Some(cache) = &next {
+            self.clean_images(cache);
+        }
+        Ok(revision)
     }
 
     pub(super) fn disconnect(&self) -> Result<(), SnapshotError> {
@@ -422,9 +455,9 @@ impl Presentation {
     }
 
     fn persist(&self, cache: &Cache) -> Result<(), SnapshotError> {
-        let bytes = serde_json::to_vec(cache).map_err(|_| SnapshotError::PresentationCache)?;
+        let bytes = serde_json::to_vec(cache).context(EncodeArtifactSnafu)?;
         atomic_write(&self.record, &bytes, 0o600, WritePolicy::Replace)
-            .map_err(|_| SnapshotError::PresentationCache)
+            .context(PersistArtifactSnafu)
     }
 
     fn clean_images(&self, cache: &Cache) {
@@ -450,8 +483,22 @@ impl Presentation {
             generation: state.generation,
             scope: state.cache.scope.clone(),
             team: state.cache.team.clone()?,
-            etag: self.image_bytes(&state.cache).and(state.cache.etag.clone()),
+            etag: state.cache.etag.clone(),
         })
+    }
+
+    async fn verified_download(self: &Arc<Self>) -> Option<Download> {
+        let mut download = self.download()?;
+        if download.etag.is_some() {
+            let display = Arc::clone(self);
+            let cache = self.state.lock().ok()?.cache.clone();
+            let valid =
+                tokio::task::spawn_blocking(move || display.image_bytes(&cache).is_some()).await;
+            if !matches!(valid, Ok(true)) {
+                download.etag = None;
+            }
+        }
+        Some(download)
     }
 
     fn finish(
@@ -459,10 +506,7 @@ impl Presentation {
         download: &Download,
         image: Option<(Vec<u8>, Option<String>)>,
     ) -> Result<(), SnapshotError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SnapshotError::PresentationCache)?;
+        let state = self.state()?;
         // Cancellation is an optimization; this check fences even a late completed decoder.
         if state.offline
             || state.generation != download.generation
@@ -472,31 +516,54 @@ impl Presentation {
             return Ok(());
         }
         let mut next = state.cache.clone();
+        drop(state);
         let mut repaired = false;
         if let Some((bytes, etag)) = image {
             let digest = hex::encode(Sha256::digest(&bytes));
             repaired =
                 next.logo_digest.as_ref() == Some(&digest) && self.image_bytes(&next).is_none();
+            if !repaired && next.logo_digest.as_ref() == Some(&digest) && next.etag == etag {
+                return Ok(());
+            }
             if next.logo_digest.as_ref() != Some(&digest) || repaired {
                 let path = self.images.join(format!("{digest}.png"));
                 atomic_write(&path, &bytes, 0o644, WritePolicy::Replace)
-                    .map_err(|_| SnapshotError::PresentationCache)?;
+                    .context(PersistArtifactSnafu)?;
             }
             next.logo_digest = Some(digest);
             next.etag = etag;
         } else {
+            if next.logo_digest.is_none() && next.etag.is_none() {
+                return Ok(());
+            }
             next.logo_digest = None;
             next.etag = None;
         }
-        if !repaired && next.logo_digest == state.cache.logo_digest && next.etag == state.cache.etag
-        {
+        self.persist(&next)?;
+        let mut state = self.state()?;
+        if state.offline || state.generation != download.generation {
             return Ok(());
         }
-        self.persist(&next)?;
-        state.cache = next;
+        state.cache = next.clone();
         self.publish_display(&state, repaired)?;
-        self.clean_images(&state.cache);
+        drop(state);
+        self.clean_images(&next);
         Ok(())
+    }
+
+    async fn store_logo(
+        self: &Arc<Self>,
+        download: Download,
+        image: Option<(Vec<u8>, Option<String>)>,
+    ) {
+        match self
+            .write(move |display| display.finish(&download, image))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Waiting logo cache update failed"),
+            Err(error) => tracing::warn!(%error, "Waiting logo worker failed"),
+        }
     }
 
     /// One in-flight download; target changes interrupt HTTP work. Periodic `ETag` checks
@@ -525,7 +592,7 @@ impl Presentation {
                 () = tokio::time::sleep(delay) => {}
             }
             reason = DelayReason::Periodic;
-            if let Some(download) = self.download() {
+            if let Some(download) = self.verified_download().await {
                 tokio::select! {
                     biased;
                     result = changes.changed() => {
@@ -538,13 +605,13 @@ impl Presentation {
                             // Once decoding starts, join it before another download. A cancelled
                             // spawn_blocking task would otherwise keep running without a bound.
                             if let Ok(Ok(png)) = tokio::task::spawn_blocking(move || normalize_image(&bytes)).await {
-                                if let Err(error) = self.finish(&download, Some((png, etag))) { tracing::warn!(%error, "Waiting logo cache update failed"); }
+                                self.store_logo(download, Some((png, etag))).await;
                             } else {
                                 tracing::warn!("Waiting logo could not be decoded; keeping the previous image");
                             }
                         }
                         Ok(Fetched::Missing) => {
-                            if let Err(error) = self.finish(&download, None) { tracing::warn!(%error, "Waiting logo removal failed"); }
+                            self.store_logo(download, None).await;
                         }
                         Err(reason) => tracing::warn!(reason, "Waiting logo download will retry"),
                     }
@@ -1089,6 +1156,7 @@ mod tests {
                     .run_photos(
                         &reqwest::Client::new(),
                         &origin,
+                        &tokio_util::sync::CancellationToken::new(),
                         |binding, account, digest| {
                             assert_eq!(binding, team().binding_id);
                             assert_eq!(account, team().account_id);
@@ -1363,6 +1431,20 @@ mod tests {
     }
 
     #[test]
+    fn failed_unbind_keeps_the_published_team() -> Result<(), SnapshotError> {
+        let (_directory, presentation) = fixture();
+        presentation.accept(Some(team()))?;
+        checked(fs::remove_file(&presentation.record));
+        checked(fs::create_dir(&presentation.record));
+        assert!(matches!(
+            presentation.accept(None),
+            Err(SnapshotError::PersistArtifact { .. })
+        ));
+        assert_eq!(presentation.state()?.cache.team, Some(team()));
+        Ok(())
+    }
+
+    #[test]
     fn unbind_is_durable_and_old_download_cannot_resurrect_the_team() {
         let (directory, presentation) = fixture();
         checked(presentation.accept(Some(team())));
@@ -1571,8 +1653,8 @@ mod tests {
         assert!(!requests[0].contains("if-none-match"));
         assert!(requests[1].contains("if-none-match: \"logo-v1\""));
     }
-    #[test]
-    fn deleted_image_is_fetched_without_etag_and_repaired_at_the_same_digest() {
+    #[tokio::test]
+    async fn deleted_image_is_fetched_without_etag_and_repaired_at_the_same_digest() {
         use std::os::unix::fs::PermissionsExt as _;
         let (_directory, presentation) = fixture();
         checked(presentation.accept(Some(team())));
@@ -1594,7 +1676,8 @@ mod tests {
         checked(fs::remove_file(&path));
         assert!(
             presentation
-                .download()
+                .verified_download()
+                .await
                 .unwrap_or_else(|| panic!("request"))
                 .etag
                 .is_none()

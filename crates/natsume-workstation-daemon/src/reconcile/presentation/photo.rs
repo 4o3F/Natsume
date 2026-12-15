@@ -1,6 +1,7 @@
 //! Only the selected preview survives a restart. Each request is signed by the active control owner.
 use super::{
-    Cache, DelayReason, Presentation, SnapshotError, WireWaiting, normalize_image, random_delay,
+    Cache, DelayReason, PersistArtifactSnafu, Presentation, SnapshotError, WireWaiting,
+    normalize_image, random_delay,
 };
 use crate::atomic_write::{WritePolicy, atomic_write};
 use serde::{Deserialize, Serialize};
@@ -87,19 +88,19 @@ impl Presentation {
 
     pub(super) fn pending_photo(&self) -> Option<(u64, PhotoTarget)> {
         let state = self.state.lock().ok()?;
-        let target = state.photo_target.as_ref()?;
-        if state
-            .cache
+        let target = state.photo_target.clone()?;
+        let generation = state.generation;
+        let cache = state.cache.clone();
+        drop(state);
+        if cache
             .photo
             .as_ref()
             .is_some_and(|p| p.source == target.source)
-            && self
-                .photo_path(&state.cache)
-                .is_some_and(|path| path.is_file())
+            && self.photo_path(&cache).is_some_and(|path| path.is_file())
         {
             return None;
         }
-        Some((state.generation, target.clone()))
+        Some((generation, target))
     }
 
     pub(super) fn install_photo(
@@ -108,10 +109,7 @@ impl Presentation {
         target: &PhotoTarget,
         bytes: &[u8],
     ) -> Result<(), SnapshotError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| SnapshotError::PresentationCache)?;
+        let state = self.state()?;
         if state.offline
             || state.generation != generation
             || state.photo_target.as_ref() != Some(target)
@@ -119,6 +117,8 @@ impl Presentation {
             return Ok(());
         }
         let mut next = state.cache.clone();
+        drop(state);
+        let previous = self.photo_path(&next);
         next.photo = Some(CachedPhoto {
             source: target.source.clone(),
             digest: hex::encode(Sha256::digest(bytes)),
@@ -126,13 +126,17 @@ impl Presentation {
         let path = self
             .photo_path(&next)
             .ok_or(SnapshotError::PresentationCache)?;
-        let repaired = self.photo_path(&state.cache).as_ref() == Some(&path);
-        atomic_write(&path, bytes, 0o644, WritePolicy::Replace)
-            .map_err(|_| SnapshotError::PresentationCache)?;
+        let repaired = previous.as_ref() == Some(&path);
+        atomic_write(&path, bytes, 0o644, WritePolicy::Replace).context(PersistArtifactSnafu)?;
         self.persist(&next)?;
-        state.cache = next;
+        let mut state = self.state()?;
+        if state.offline || state.generation != generation {
+            return Ok(());
+        }
+        state.cache = next.clone();
         self.publish_display(&state, repaired)?;
-        self.clean_photos(&state.cache);
+        drop(state);
+        self.clean_photos(&next);
         Ok(())
     }
 
@@ -140,6 +144,7 @@ impl Presentation {
         self: &std::sync::Arc<Self>,
         client: &reqwest::Client,
         origin: &str,
+        stop: &tokio_util::sync::CancellationToken,
         authorize: impl Fn(
             &str,
             &str,
@@ -148,14 +153,23 @@ impl Presentation {
     ) {
         let mut changes = self.changed.subscribe();
         let mut retry = Duration::ZERO;
-        loop {
-            let pending = self.pending_photo();
+        while !stop.is_cancelled() {
+            let presentation = self.clone();
+            let pending =
+                match tokio::task::spawn_blocking(move || presentation.pending_photo()).await {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        tracing::warn!(%error, "Waiting photo inspection failed");
+                        None
+                    }
+                };
             let delay = if pending.is_some() {
                 retry + random_delay(DelayReason::Change)
             } else {
                 random_delay(DelayReason::Periodic)
             };
             tokio::select! {
+                () = stop.cancelled() => return,
                 result = changes.changed() => {
                     if result.is_err() { return; }
                     retry = Duration::ZERO;
@@ -175,6 +189,7 @@ impl Presentation {
                 }
             };
             let result = tokio::select! {
+                () = stop.cancelled() => return,
                 result = changes.changed() => {
                     if result.is_err() { return; }
                     retry = Duration::ZERO;
@@ -188,6 +203,7 @@ impl Presentation {
                     let presentation = self.clone();
                     if let Err(error) = tokio::task::spawn_blocking(move || {
                         if let Ok(png) = normalize_image(&bytes) {
+                            let _writer = presentation.writer.blocking_lock();
                             if let Err(error) =
                                 presentation.install_photo(generation, &target, &png)
                             {

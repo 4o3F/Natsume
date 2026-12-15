@@ -55,6 +55,30 @@ impl Fixture {
         })
     }
 
+    async fn expire_links(&self, kind: LinkKind) -> TestResult {
+        use crate::diesel_schema::{
+            operator_invitations as invites, operator_password_resets as resets,
+        };
+        use diesel::ExpressionMethods as _;
+
+        self.component
+            .database
+            .write(move |tx| {
+                let now = crate::db::current_time_unix_ms_expr();
+                match kind {
+                    LinkKind::Invitation => diesel::update(invites::table)
+                        .set(invites::expires_at_unix_ms.eq(now))
+                        .execute(tx.connection()),
+                    LinkKind::PasswordReset => diesel::update(resets::table)
+                        .set(resets::expires_at_unix_ms.eq(now))
+                        .execute(tx.connection()),
+                }
+                .map_err(PersistenceError::from)
+            })
+            .await?;
+        Ok(())
+    }
+
     async fn sql(&self, statement: &str) -> Result<(), OperatorError> {
         let statement = statement.to_owned();
         self.component
@@ -835,9 +859,17 @@ async fn final_registration_rechecks_expiry_issuer_and_replacement_after_hash_sn
         let mut pending = Box::pin(register(&f.component, &invite.token, "new"));
         pause_after_read(&f.component.database, pending.as_mut()).await?;
         match event {
-            "expiry" => f.sql("UPDATE operator_invitations SET expires_at_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)").await?,
-            "demotion" => f.component.change_role(issuer.operator_id(), OperatorRole::Viewer).await?,
-            "replacement" => { f.component.regenerate_invitation(f.admin.operator_id(), invite.invitation.invitation_id).await?; },
+            "expiry" => f.expire_links(LinkKind::Invitation).await?,
+            "demotion" => {
+                f.component
+                    .change_role(issuer.operator_id(), OperatorRole::Viewer)
+                    .await?;
+            }
+            "replacement" => {
+                f.component
+                    .regenerate_invitation(f.admin.operator_id(), invite.invitation.invitation_id)
+                    .await?;
+            }
             _ => f.component.delete_account(issuer.operator_id()).await?,
         }
         assert!(matches!(pending.await, Err(OperatorError::LinkUnavailable)));
@@ -877,9 +909,21 @@ async fn final_reset_rechecks_expiry_issuer_and_replacement_after_hash_snapshot(
         let mut pending = Box::pin(reset(&f.component, &recovery.token));
         pause_after_read(&f.component.database, pending.as_mut()).await?;
         match event {
-            "expiry" => f.sql("UPDATE operator_password_resets SET expires_at_unix_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)").await?,
-            "demotion" => f.component.change_role(issuer.operator_id(), OperatorRole::Viewer).await?,
-            "replacement" => { f.component.issue_password_reset(f.admin.operator_id(), target.operator_id(), JournalContext::default()).await?; },
+            "expiry" => f.expire_links(LinkKind::PasswordReset).await?,
+            "demotion" => {
+                f.component
+                    .change_role(issuer.operator_id(), OperatorRole::Viewer)
+                    .await?;
+            }
+            "replacement" => {
+                f.component
+                    .issue_password_reset(
+                        f.admin.operator_id(),
+                        target.operator_id(),
+                        JournalContext::default(),
+                    )
+                    .await?;
+            }
             "target_deletion" => f.component.delete_account(target.operator_id()).await?,
             _ => f.component.delete_account(issuer.operator_id()).await?,
         }

@@ -4,6 +4,7 @@ use natsume_workstation_ipc::{
     BindingSubmission, DEVICE1_PATH, DEVICE1_SERVICE, GraphicalSession, GraphicalSessionState,
     Privileged1Proxy, SessionAgentLease, SessionPresentation, SessionUiSnapshot,
 };
+use snafu::ResultExt as _;
 use uuid::Uuid;
 use zbus::{message::Header, object_server::SignalEmitter};
 
@@ -17,6 +18,16 @@ pub(in crate::reconcile) struct DeviceService {
 }
 
 impl DeviceService {
+    async fn with_input<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&BindingInputProvider) -> Result<T, SnapshotError> + Send + 'static,
+    ) -> Result<T, SnapshotError> {
+        let provider = Arc::clone(&self.provider);
+        tokio::task::spawn_blocking(move || work(&provider))
+            .await
+            .context(crate::reconcile::StorageWorkerSnafu)?
+    }
+
     pub(in crate::reconcile) async fn start(
         connection: &zbus::Connection,
         provider: Arc<BindingInputProvider>,
@@ -113,16 +124,22 @@ impl DeviceService {
             )));
         }
         let caller = self.authenticated(&header, &session).await?;
+        let requested = session.clone();
+        let mut snapshot = self
+            .with_input(move |provider| provider.ui_snapshot(requested))
+            .await
+            .map_err(|_| service_error("Session UI state is unavailable"))?;
         // A change after this snapshot must target the new registration.
         let mut registered = self
             .provider
             .registered
             .lock()
             .map_err(|_| service_error("Session Agent state is unavailable"))?;
-        let mut snapshot = self
-            .provider
-            .ui_snapshot(session.clone())
-            .map_err(|_| service_error("Session UI state is unavailable"))?;
+        if self.provider.ui_revision().ok() != Some(snapshot.ui_revision) {
+            return Err(service_error(
+                "Session UI state changed during registration",
+            ));
+        }
         let lease = SessionAgentLease {
             lease_id: Uuid::now_v7().hyphenated().to_string(),
             session,
@@ -167,6 +184,11 @@ impl DeviceService {
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<SessionUiSnapshot> {
         let caller = self.authenticated(&header, &session).await?;
+        let requested = session.clone();
+        let mut snapshot = self
+            .with_input(move |provider| provider.ui_snapshot(requested))
+            .await
+            .map_err(|_| service_error("Session UI state is unavailable"))?;
         let registered = self
             .provider
             .registered
@@ -178,13 +200,8 @@ impl DeviceService {
         {
             return Err(service_error("Session Agent lease is stale"));
         }
-        self.provider
-            .ui_snapshot(session)
-            .map(|mut snapshot| {
-                lease_id.clone_into(&mut snapshot.agent_lease_id);
-                snapshot
-            })
-            .map_err(|_| service_error("Session UI state is unavailable"))
+        lease_id.clone_into(&mut snapshot.agent_lease_id);
+        Ok(snapshot)
     }
 
     #[zbus(name = "ConfirmSessionPresentation")]
@@ -209,11 +226,11 @@ impl DeviceService {
             .as_mut()
             .filter(|r| r.matches(&caller, lease_id, &presentation.session))
             .ok_or_else(|| service_error("Session Agent lease is stale"))?;
-        let snapshot = self
+        let revision = self
             .provider
-            .ui_snapshot(presentation.session.clone())
+            .ui_revision()
             .map_err(|_| service_error("Session UI state is unavailable"))?;
-        let result = registration.confirm(presentation, snapshot.ui_revision);
+        let result = registration.confirm(presentation, revision);
         self.provider.changed.notify_one();
         result
     }
@@ -246,30 +263,26 @@ impl DeviceService {
                 "Binding requires the ready waiting foreground",
             ));
         }
-        let registered = self
-            .provider
-            .registered
-            .lock()
-            .map_err(|_| service_error("Session Agent state is unavailable"))?;
-        let snapshot = self
-            .provider
-            .ui_snapshot(submission.session.clone())
-            .map_err(|_| service_error("Session UI state is unavailable"))?;
-        if !registered.as_ref().is_some_and(|r| {
-            r.matches(&caller, lease_id, &submission.session)
-                && r.presentation
-                    .as_ref()
-                    .is_some_and(|p| p.ui_revision == snapshot.ui_revision)
-        }) {
-            return Err(service_error("Binding presentation is stale"));
-        }
-        let result = self.provider.submit(
-            &submission.negotiation_id,
-            submission.submission_epoch,
-            &submission.seat_code,
-        );
-        drop(registered);
-        result.map_err(|_| service_error("Binding submission was rejected"))
+        let lease_id = lease_id.to_owned();
+        self.with_input(move |provider| {
+            provider.submit_if_current(
+                &submission.negotiation_id,
+                submission.submission_epoch,
+                &submission.seat_code,
+                |revision| {
+                    provider.registered.lock().is_ok_and(|registered| {
+                        registered.as_ref().is_some_and(|r| {
+                            r.matches(&caller, &lease_id, &submission.session)
+                                && r.presentation
+                                    .as_ref()
+                                    .is_some_and(|p| p.ui_revision == revision)
+                        })
+                    })
+                },
+            )
+        })
+        .await
+        .map_err(|_| service_error("Binding submission was rejected"))
     }
 }
 
