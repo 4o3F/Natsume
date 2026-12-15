@@ -1663,7 +1663,7 @@ async调用依靠tracing instrumentation传播；进入`spawn_blocking`时共享
 
 事件载荷为普通struct，显式实现sealed `JournalEvent`；`DetailsWriter::field<T: JournalField>`是唯一details写入入口，顶层Event以穷举match分发。sealed白名单限typed ID、受限SeatCode／静态错误码与cause、IP、实际使用的整数／bool、封闭枚举及其Option／有界Vec；不允许任意String、`&str`、bytes或`serde_json::Value`作为事件字段。包装构造器按值来源命名，details带kind与版本v且编码后不超过2 KiB。trybuild覆盖String、Value字段及外部实现sealed trait不能编译；类型白名单不证明任意值都无秘密，仍须审查出处。解码坏行只返回Unreadable，精确目录及编码权威见§1。
 
-生产者通过显式注入的`Journal`同步`try_send`到8192容量队列；emit只捕获墙钟和typed事件，不做I/O、await、序列化或DB读取。队列满、关闭、degraded或paused造成的丢失按类别计数；每次状态转换至多尝试发出一次，不保证恰好一次持久化。单writer每批最多256条，序列化并写库；transient写失败在首次尝试后按50／100／200毫秒退避重试3次，耗尽后丢批，计write_failed和dropped。积压清空后writer直接尽力写JournalDropped，包含分类、数量和最早已知丢失事件的发生时间；失败批次按类别取最早发生时间，较早的失败可向前修正此前队列满的丢失起点。计数属于本次boot，进程重启不恢复内存计数；读侧仍可见保留的缺口标记。
+生产者通过显式注入的`Journal`同步`try_send`到8192容量队列；emit只捕获墙钟和typed事件，不做I/O、await、序列化或DB读取。队列满、关闭、degraded或paused造成的丢失按类别计数；每次状态转换至多尝试发出一次，不保证恰好一次持久化。单writer每批最多256条，序列化并写库；transient写失败在首次尝试后按50／100／200毫秒退避重试3次，耗尽后丢弃该批。事件序列化失败或最终写入失败时，每条失败事件都计入全局和所属类别的`write_failed`，同时计入该类别的`dropped`。writer直接写入的日志健康事件按同一规则计数，不计入`queued`。积压清空后writer直接尽力写JournalDropped，包含分类、数量和最早已知丢失事件的发生时间；失败批次按类别取最早发生时间，较早的失败可向前修正此前队列满的丢失起点。计数属于本次boot，进程重启不恢复内存计数；读侧仍可见保留的缺口标记。
 
 保留天数、行数、DB＋WAL＋SHM预算、可用空间下限、degraded重开及paused恢复均由writer独立负责（§12.8），不让日志失败改变业务响应。JournalComponent启动writer后投递ServerStarted；正常关闭先静默生产者、终止lease和后台任务，再ServerStopping→closed→排空→join，精确顺序见§11.1。flush默认最多10秒，超时将剩余queued计为丢失、记录tracing，并额外最多250毫秒尽力写`ServerStopping.lost_on_flush`；停写、锁库或异常退出时终止标记也可能缺失，不承诺保存所有关闭事件。
 

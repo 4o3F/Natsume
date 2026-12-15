@@ -92,6 +92,32 @@ fn loss_bound_tracks_the_minimum_across_out_of_order_losses() {
 }
 
 #[tokio::test]
+async fn failed_direct_write_counts_one_journal_failure_without_dequeuing() -> Result<(), TestError>
+{
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("journal.db");
+    let database = JournalDatabase::open(&path).await?;
+    super::super::db::tests::fast_busy_timeout(&database)?;
+    let mut writer = test_writer(path.clone(), database);
+    let _lock = crate::db::tests::test_lock_database(&path)?;
+
+    let written = tokio::time::timeout(
+        Duration::from_secs(3),
+        writer.direct(Event::JournalResumed(JournalResumed {}), 42),
+    )
+    .await?;
+    assert!(!written);
+    let stats = crate::journal::snapshot(&writer.stats);
+    assert_eq!(stats.last_error, Some(ErrorClass::Write));
+    assert_eq!(stats.write_failed, 1);
+    assert_eq!(stats.categories.journal.write_failed, 1);
+    assert_eq!(stats.categories.journal.dropped, 1);
+    assert_eq!(stats.categories.journal.first_unreported_drop_ms, Some(42));
+    assert_eq!(stats.categories.journal.queued, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn loss_bound_of_a_failed_batch_is_its_oldest_event_occurrence() -> Result<(), TestError> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("journal.db");
@@ -122,6 +148,10 @@ async fn loss_bound_of_a_failed_batch_is_its_oldest_event_occurrence() -> Result
         )
         .await;
     drop(lock);
+    let stats = crate::journal::snapshot(&writer.stats);
+    assert_eq!(stats.write_failed, 2);
+    assert_eq!(stats.categories.device.write_failed, 2);
+    assert_eq!(stats.categories.device.queued, 0);
     writer.report_drops().await;
     let rows = database.read_cursor(None, None, 100).await?;
     let row = rows

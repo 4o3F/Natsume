@@ -533,26 +533,34 @@ fn trace_context_is_only_captured_from_a_valid_otel_span() {
 }
 
 #[test]
-fn typed_atomic_states_round_trip_without_exposing_encodings() {
-    fn check_error(state: &AtomicErrorClass, error: Option<ErrorClass>) {
-        state.store(error);
-        assert_eq!(state.load(), error);
+fn snapshot_tracks_error_and_pause_state() {
+    let stats = JournalStats::default();
+    assert_eq!(snapshot(&stats).last_error, None);
+    for error in [
+        Some(ErrorClass::Open),
+        Some(ErrorClass::Write),
+        Some(ErrorClass::Serialization),
+        Some(ErrorClass::Filesystem),
+        Some(ErrorClass::FlushTimeout),
+        Some(ErrorClass::ProducerTimeout),
+        None,
+    ] {
+        stats.last_error.store(error);
+        assert_eq!(snapshot(&stats).last_error, error);
     }
-    let error = AtomicErrorClass::new(None);
-    assert_eq!(error.load(), None);
-    check_error(&error, Some(ErrorClass::Open));
-    check_error(&error, Some(ErrorClass::Write));
-    check_error(&error, Some(ErrorClass::Serialization));
-    check_error(&error, Some(ErrorClass::Filesystem));
-    check_error(&error, Some(ErrorClass::FlushTimeout));
-    check_error(&error, Some(ErrorClass::ProducerTimeout));
-    check_error(&error, None);
-    let reason = AtomicPauseReason::new(None);
-    assert_eq!(reason.load(), None);
-    reason.store(Some(&PauseReason::DiskBudget));
-    assert_eq!(reason.load(), Some(PauseReason::DiskBudget));
-    reason.store(None);
-    assert_eq!(reason.load(), None);
+    assert_eq!(snapshot(&stats).pause_reason, None);
+    stats.pause_reason.store(Some(PauseReason::DiskBudget));
+    let paused = snapshot(&stats);
+    assert!(paused.paused);
+    assert_eq!(paused.pause_reason, Some(PauseReason::DiskBudget));
+    stats.pause_reason.store(None);
+    let resumed = snapshot(&stats);
+    assert!(!resumed.paused);
+    assert_eq!(resumed.pause_reason, None);
+}
+
+#[test]
+fn first_drop_timestamp_preserves_zero_and_maximum() {
     let first_drop = FirstDropTimestamp::default();
     assert_eq!(first_drop.load(), None);
     first_drop.record_minimum(0);

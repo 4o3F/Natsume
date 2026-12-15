@@ -102,7 +102,7 @@ struct Writer {
     path: PathBuf,
     /// Immutable retention, byte-budget and timeout settings supplied at startup.
     config: JournalConfig,
-    /// Shared atomic boot counters/status, updated by producers, this writer and shutdown.
+    /// Shared boot counters and status, updated by producers, this writer and shutdown.
     stats: Arc<JournalStats>,
     /// Immutable process `UUIDv7` stamped onto every stored event.
     boot_id: Uuid,
@@ -237,12 +237,7 @@ impl Writer {
             .fetch_sub(count, Ordering::Relaxed);
         self.stats.drop_events(category, count, at);
         if matches!(loss, Loss::WriteFailed) {
-            self.stats.write_failed.fetch_add(count, Ordering::Relaxed);
-            self.stats
-                .categories
-                .get(category)
-                .write_failed
-                .fetch_add(count, Ordering::Relaxed);
+            self.stats.record_write_failure(category, count);
         }
     }
 
@@ -350,7 +345,7 @@ impl Writer {
             }
         }
         self.stats.drop_events(&category, 1, at);
-        self.stats.write_failed.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_write_failure(&category, 1);
         false
     }
 
@@ -512,9 +507,7 @@ impl Writer {
             }
             BudgetDecision::Paused => {
                 if !paused {
-                    self.stats
-                        .pause_reason
-                        .store(Some(&PauseReason::DiskBudget));
+                    self.stats.pause_reason.store(Some(PauseReason::DiskBudget));
                     self.pause_marker = Some(Envelope {
                         event: Event::JournalPaused(JournalPaused {
                             reason: PauseReason::DiskBudget,

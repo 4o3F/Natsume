@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -192,77 +192,22 @@ struct CategoryEntry<'a, T> {
     value: &'a T,
 }
 
-struct AtomicErrorClass {
-    /// Private error encoding, updated by writer/runtime stores; 0 means no error.
-    inner: AtomicU8,
-}
+#[derive(Default)]
+struct StatusValue<T>(std::sync::Mutex<T>);
 
-impl AtomicErrorClass {
-    const fn new(value: Option<ErrorClass>) -> Self {
-        Self {
-            inner: AtomicU8::new(Self::encode(value)),
-        }
+impl<T: Clone> StatusValue<T> {
+    fn load(&self) -> T {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    const fn encode(value: Option<ErrorClass>) -> u8 {
-        match value {
-            None => 0,
-            Some(ErrorClass::Open) => 1,
-            Some(ErrorClass::Write) => 2,
-            Some(ErrorClass::Serialization) => 3,
-            Some(ErrorClass::Filesystem) => 4,
-            Some(ErrorClass::FlushTimeout) => 5,
-            Some(ErrorClass::ProducerTimeout) => 6,
-        }
-    }
-
-    fn load(&self) -> Option<ErrorClass> {
-        match self.inner.load(Ordering::Relaxed) {
-            0 => None,
-            1 => Some(ErrorClass::Open),
-            2 => Some(ErrorClass::Write),
-            3 => Some(ErrorClass::Serialization),
-            4 => Some(ErrorClass::Filesystem),
-            5 => Some(ErrorClass::FlushTimeout),
-            6 => Some(ErrorClass::ProducerTimeout),
-            _ => unreachable!("invalid private journal error encoding"),
-        }
-    }
-
-    fn store(&self, value: Option<ErrorClass>) {
-        self.inner.store(Self::encode(value), Ordering::Relaxed);
-    }
-}
-
-struct AtomicPauseReason {
-    /// Private pause encoding, updated by writer stores; 0 is None, 1 is `DiskBudget`.
-    inner: AtomicU8,
-}
-
-impl AtomicPauseReason {
-    const fn new(value: Option<&PauseReason>) -> Self {
-        Self {
-            inner: AtomicU8::new(Self::encode(value)),
-        }
-    }
-
-    const fn encode(value: Option<&PauseReason>) -> u8 {
-        match value {
-            None => 0,
-            Some(PauseReason::DiskBudget) => 1,
-        }
-    }
-
-    fn load(&self) -> Option<PauseReason> {
-        match self.inner.load(Ordering::Relaxed) {
-            0 => None,
-            1 => Some(PauseReason::DiskBudget),
-            _ => unreachable!("invalid private journal pause encoding"),
-        }
-    }
-
-    fn store(&self, value: Option<&PauseReason>) {
-        self.inner.store(Self::encode(value), Ordering::Relaxed);
+    fn store(&self, value: T) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
     }
 }
 
@@ -326,11 +271,11 @@ struct JournalStats {
     /// Shutdown resets it to zero; concurrent `try_send` attempts may briefly contribute.
     queue_depth: AtomicUsize,
     /// Writer's typed pause cause; None initially and after recovery.
-    pause_reason: AtomicPauseReason,
+    pause_reason: StatusValue<Option<PauseReason>>,
     /// True initially because the journal is not yet open; writer clears after a successful open.
     degraded: AtomicBool,
     /// Last classified failure, updated by writer/runtime; None initially or after successful open.
-    last_error: AtomicErrorClass,
+    last_error: StatusValue<Option<ErrorClass>>,
     /// Producer-wait and flush timeouts in this boot; shutdown increments this count from zero.
     shutdown_timeouts: AtomicU64,
 }
@@ -341,9 +286,9 @@ impl Default for JournalStats {
             categories: PerCategory::default(),
             write_failed: AtomicU64::new(0),
             queue_depth: AtomicUsize::new(0),
-            pause_reason: AtomicPauseReason::new(None),
+            pause_reason: StatusValue::default(),
             degraded: AtomicBool::new(true),
-            last_error: AtomicErrorClass::new(None),
+            last_error: StatusValue::default(),
             shutdown_timeouts: AtomicU64::new(0),
         }
     }
@@ -357,6 +302,14 @@ impl JournalStats {
         let counters = self.categories.get(category);
         counters.first_unreported_drop_ms.record_minimum(since);
         counters.dropped.fetch_add(count, Ordering::Release);
+    }
+
+    fn record_write_failure(&self, category: &Category, count: u64) {
+        self.categories
+            .get(category)
+            .write_failed
+            .fetch_add(count, Ordering::Relaxed);
+        self.write_failed.fetch_add(count, Ordering::Relaxed);
     }
 
     fn producer_timeout(&self) {
