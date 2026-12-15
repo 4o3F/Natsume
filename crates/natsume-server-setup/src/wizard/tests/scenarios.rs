@@ -1682,6 +1682,7 @@ fn interrupt_during_bootstrap_rolls_back() -> TestResult {
 fn interrupt_during_health_rolls_back() -> TestResult {
     let mut fixture = Fixture::new()?;
     fixture.host.install_probes(ProbeExit::Passed);
+    fixture.host.health = Some(Err(HealthError::Interrupted));
     fixture.host.interrupt_after = Some(Call::Health(SocketAddr::new(
         Ipv4Addr::LOCALHOST.into(),
         8443,

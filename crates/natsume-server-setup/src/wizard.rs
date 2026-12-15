@@ -415,6 +415,9 @@ pub fn run<I: Interaction, H: Host>(
                     | WizardFailure::Interaction {
                         source: InteractionError::Interrupted
                     }
+                    | WizardFailure::Health {
+                        source: HealthError::Interrupted
+                    }
             ) {
                 Ok(WizardOutcome::Aborted)
             } else if matches!(source, WizardFailure::AlreadyDeployed) {
