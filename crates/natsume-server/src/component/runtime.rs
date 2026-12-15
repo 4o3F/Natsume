@@ -18,7 +18,7 @@ pub(crate) fn unix_ms() -> i64 {
 
 pub(crate) struct RuntimeConfigComponent {
     database: Database,
-    incidents: Arc<Mutex<IncidentBoard>>,
+    incidents: Arc<Mutex<incident::db::BoardCache>>,
 }
 
 pub(crate) struct WorkstationConfig {
@@ -120,6 +120,8 @@ pub(crate) fn is_canonical_https_origin(value: &str) -> bool {
 pub(crate) enum RuntimeConfigError {
     #[snafu(display("Runtime Config has not been configured"))]
     MissingConfiguration,
+    #[snafu(display("workstation incident cache is poisoned"))]
+    IncidentCachePoisoned,
     #[snafu(display("persisted Runtime Config facts are invalid"))]
     InvalidPersistedFacts { source: PersistenceError },
     #[snafu(display("Runtime Config persistence failed"))]

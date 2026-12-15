@@ -162,6 +162,9 @@ fn runtime_error(error: RuntimeConfigError) -> ApiError {
         RuntimeConfigError::MissingConfiguration => {
             ApiError::internal_error_from(error, "runtime_config_missing_configuration")
         }
+        RuntimeConfigError::IncidentCachePoisoned => {
+            ApiError::internal_error_from(error, "runtime_config_incident_cache_poisoned")
+        }
         RuntimeConfigError::InvalidPersistedFacts { .. } => {
             ApiError::internal_error_from(error, "runtime_config_invalid_persisted_facts")
         }

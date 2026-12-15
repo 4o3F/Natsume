@@ -1,10 +1,15 @@
-use std::collections::HashMap;
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 use natsume_workstation_protocol::{generated::IncidentBoard, incident};
 use uuid::Uuid;
 
 use super::{Incident, IncidentStatus, IncidentUpdate};
+use crate::component::runtime::{IncidentCachePoisonedSnafu, RuntimeConfigError};
 use crate::{
     db::{PersistenceError, Transaction},
     diesel_schema::{workstation_incident_updates as updates, workstation_incidents as incidents},
@@ -87,8 +92,9 @@ pub(super) fn append(
     Ok(())
 }
 
+type UpdateRow = (String, String, i64, String, String, i64);
+
 pub(super) fn history(tx: &mut Transaction<'_>) -> Result<Vec<Incident>, PersistenceError> {
-    type Row = (String, String, i64, String, String, i64);
     let rows = updates::table
         .inner_join(incidents::table)
         .select((
@@ -100,7 +106,11 @@ pub(super) fn history(tx: &mut Transaction<'_>) -> Result<Vec<Incident>, Persist
             updates::created_at_unix_ms,
         ))
         .order(updates::revision.desc())
-        .load::<Row>(tx.connection())?;
+        .load::<UpdateRow>(tx.connection())?;
+    decode_incidents(rows)
+}
+
+fn decode_incidents(rows: Vec<UpdateRow>) -> Result<Vec<Incident>, PersistenceError> {
     let mut positions = HashMap::new();
     let mut incidents = Vec::new();
     for (id, title, revision, state, message, created_at_unix_ms) in rows {
@@ -138,40 +148,106 @@ pub(super) fn history(tx: &mut Transaction<'_>) -> Result<Vec<Incident>, Persist
     Ok(incidents)
 }
 
-/// All workstations share the same bounded projection for a committed revision.
+fn read_board(tx: &mut Transaction<'_>, revision: i64) -> Result<IncidentBoard, PersistenceError> {
+    let sql_limit = |count| {
+        i64::try_from(count).map_err(|source| PersistenceError::Integer {
+            field: "incident board limit",
+            source,
+        })
+    };
+    // The timeline index locates the latest row without scanning an incident's history.
+    let latest = updates::table
+        .filter(updates::incident_id.eq(incidents::incident_id))
+        .order(updates::revision.desc());
+    let latest_status = latest.select(updates::status).single_value();
+    let mut ids = incidents::table
+        .filter(latest_status.ne("resolved"))
+        .select(incidents::incident_id)
+        .limit(sql_limit(incident::MAX_ACTIVE + 1)?)
+        .load::<String>(tx.connection())?;
+    if ids.len() > incident::MAX_ACTIVE {
+        return Err(PersistenceError::invalid("active incident limit"));
+    }
+    ids.extend(
+        incidents::table
+            .filter(latest_status.eq("resolved"))
+            .order(latest.select(updates::revision).single_value().desc())
+            .select(incidents::incident_id)
+            .limit(sql_limit(incident::MAX_RESOLVED)?)
+            .load::<String>(tx.connection())?,
+    );
+    let mut rows = Vec::new();
+    for id in ids {
+        let recent = updates::table
+            .inner_join(incidents::table)
+            .filter(updates::incident_id.eq(id))
+            .select((
+                incidents::incident_id,
+                incidents::title,
+                updates::revision,
+                updates::status,
+                updates::message,
+                updates::created_at_unix_ms,
+            ))
+            .order(updates::revision.desc())
+            .limit(sql_limit(incident::MAX_UPDATES)?)
+            .load::<UpdateRow>(tx.connection())?;
+        rows.extend(recent);
+    }
+    rows.sort_unstable_by_key(|(_, _, revision, ..)| Reverse(*revision));
+    Ok(IncidentBoard {
+        revision,
+        incidents: decode_incidents(rows)?
+            .into_iter()
+            .map(Incident::into_wire)
+            .collect(),
+        ..IncidentBoard::default()
+    })
+}
+
+#[derive(Default)]
+pub(in crate::component::runtime) struct BoardCache {
+    revision: i64,
+    board: Arc<OnceLock<Option<IncidentBoard>>>,
+}
+
+/// Readers of a revision share one rebuild. Older transactions cannot replace a newer slot.
 pub(in crate::component::runtime) fn board(
     tx: &mut Transaction<'_>,
-    cache: &std::sync::Mutex<IncidentBoard>,
-) -> Result<IncidentBoard, PersistenceError> {
+    cache: &Mutex<BoardCache>,
+) -> Result<IncidentBoard, RuntimeConfigError> {
     let revision = revision(tx)?;
-    let mut cached = cache
-        .lock()
-        .map_err(|_| PersistenceError::invalid("incident cache"))?;
-    if cached.revision == revision {
-        return Ok(cached.clone());
-    }
-    let mut resolved = 0;
-    let mut active = 0;
-    let mut board = IncidentBoard {
-        revision,
-        ..IncidentBoard::default()
-    };
-    for item in history(tx)? {
-        if item.active_revision().is_some() {
-            active += 1;
-            if active > incident::MAX_ACTIVE {
-                return Err(PersistenceError::invalid("active incident limit"));
+    loop {
+        let slot = {
+            let mut cached = cache
+                .lock()
+                .map_err(|_| IncidentCachePoisonedSnafu.build())?;
+            if cached.revision > revision {
+                drop(cached);
+                return read_board(tx, revision).map_err(RuntimeConfigError::from);
             }
-        } else {
-            resolved += 1;
-            if resolved > incident::MAX_RESOLVED {
-                continue;
+            if cached.revision < revision || matches!(cached.board.get(), Some(None)) {
+                *cached = BoardCache {
+                    revision,
+                    board: Arc::default(),
+                };
             }
+            Arc::clone(&cached.board)
+        };
+        // Only the builder owns the source error. Waiting readers retry a failed slot.
+        let mut failure = None;
+        let board = slot.get_or_init(|| match read_board(tx, revision) {
+            Ok(board) => Some(board),
+            Err(error) => {
+                failure = Some(error);
+                None
+            }
+        });
+        if let Some(board) = board {
+            return Ok(board.clone());
         }
-        board.incidents.push(item.into_wire());
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
     }
-    if revision > cached.revision {
-        cached.clone_from(&board);
-    }
-    Ok(board)
 }
