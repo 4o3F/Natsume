@@ -1513,7 +1513,7 @@ Session foreground、terminate、Home reset 的单台/批量写入口统一为 `
 
 HTTP 方法表达资源语义，不为动词机械创建伪资源，也不把实际状态转换伪装成普通字段覆盖。`/api/v2` 根层在认证和路由处理前统一拒绝 `HEAD`。Panel API 不设置路由正文大小覆盖，JSON 和 Bytes 提取器使用 Axum 默认的 2 MiB 上限。JSON 提取失败沿用 400 错误映射，包括正文超限、格式错误和不支持的媒体类型；名单上传的 Bytes 提取超限返回 413。解析组件继续执行自己的格式、解压和解码限制；Import 内部的 XLSX 原始文件上限为 8 MiB，但不覆盖 HTTP 提取器的 2 MiB 上限。
 
-当前 Operator API 尚未设置统一请求处理期限，也不对正文读取独立计时；慢速名单上传可长期占用Import名额，直到正文读取结束或传输失败；仅取消外层请求future不会释放仍在读取正文的进程任务所持名额。
+Operator API 尚未设置统一请求处理期限。创建名单预览和提交名单时，Server 在读取正文前取得唯一的导入名额。连续 30 秒未收到新的正文数据，或正文读取总时长达到 2 分钟时，Server 停止读取并返回 408 `INVALID_REQUEST`。读取期间开始停机时返回 503 `SERVICE_UNAVAILABLE`。超时、停机或传输失败都会释放导入名额。仅取消外层请求时，已获准的任务仍受上述读取期限约束。
 
 Operator Target提交成功后返回成功设备集合的`TargetChange`，HTTP任务通过`DeviceControl::publish`通知已有Actor。receipt重放也只触发从当前数据库重新读取，不恢复旧Target。HTTP请求取消不影响该提交与通知序列；周期刷新和重连仍为独立反熵路径。通知不在数据库事务内，也不等待终端执行。HTTP handler不直接访问组件表。
 
