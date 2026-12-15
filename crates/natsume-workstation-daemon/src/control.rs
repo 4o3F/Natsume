@@ -48,8 +48,13 @@ pub(crate) enum ControlIdentityError {
 /// Fatal local errors that prevent the control loop from safely retrying.
 #[derive(Debug, Snafu)]
 pub(crate) enum ControlLoopError {
-    #[snafu(display("waiting presentation cache could not be initialized"))]
-    PresentationCache,
+    #[snafu(display("waiting presentation scope is unavailable"))]
+    PresentationScope,
+
+    #[snafu(display("waiting presentation cache initialization failed"))]
+    PresentationStorage {
+        source: crate::reconcile::SnapshotError,
+    },
 
     #[snafu(display("the Device control endpoint configuration is invalid"))]
     EndpointConfiguration,
@@ -64,10 +69,15 @@ pub(crate) enum ControlLoopError {
     ReconnectEntropy,
 
     #[snafu(display("Device local access could not be deactivated"))]
-    LocalDeactivation,
+    LocalDeactivation {
+        source: crate::reconcile::SnapshotError,
+    },
 
     #[snafu(display("the Device control authority could not be installed: {source}"))]
     AuthorityPersistence { source: ControlIdentityError },
+
+    #[snafu(display("Device system bus connection closed"))]
+    SystemBusClosed,
 }
 
 /// Durable Device control identity used for Enrollment and Resume proofs.

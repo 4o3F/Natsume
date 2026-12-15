@@ -82,14 +82,14 @@ pub(super) enum GatewayMaterialState {
 }
 
 /// Certificate grant parsed at the complete Server snapshot boundary.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ValidatedGatewayCertificate {
     leaf_der: Vec<u8>,
     leaf_public_key: Vec<u8>,
 }
 
 /// Gateway target accepted at the complete Server snapshot boundary.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ValidatedGatewayTarget {
     pub(super) credential_id: Uuid,
     certificate: Option<ValidatedGatewayCertificate>,
@@ -125,11 +125,20 @@ impl GatewayReconciler {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn current_input(
         &self,
         target: &ValidatedGatewayTarget,
     ) -> Result<GatewayCredentialInput, SnapshotError> {
-        let mut intent = self.intent.lock().map_err(|_| SnapshotError::Artifact)?;
+        self.prepare_input(target, &CancellationToken::new())
+    }
+
+    pub(super) fn prepare_input(
+        &self,
+        target: &ValidatedGatewayTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<GatewayCredentialInput, SnapshotError> {
+        check_cancellation(cancellation)?;
         let credential_id = target.credential_id;
         self.clear_replaced_active(credential_id)?;
         let input = if target.certificate.is_some() {
@@ -141,8 +150,10 @@ impl GatewayReconciler {
         } else {
             self.load_or_create_input(credential_id)?
         };
+        check_cancellation(cancellation)?;
         self.remove_other_generations(credential_id)?;
-        *intent = Some(credential_id);
+        check_cancellation(cancellation)?;
+        *self.intent.lock().map_err(|_| SnapshotError::Artifact)? = Some(credential_id);
         Ok(input)
     }
 
@@ -256,7 +267,7 @@ impl GatewayReconciler {
 
     /// Reads the input owned by the most recently completed Gateway intent.
     pub(super) fn observed_input(&self) -> Result<Option<GatewayCredentialInput>, SnapshotError> {
-        let intent = self.intent.lock().map_err(|_| SnapshotError::Artifact)?;
+        let intent = *self.intent.lock().map_err(|_| SnapshotError::Artifact)?;
         Ok(intent.and_then(|credential_id| self.read_input(credential_id)))
     }
 

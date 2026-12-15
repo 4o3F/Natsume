@@ -1,5 +1,7 @@
 //! Coordinates Session and Home maintenance before selecting the foreground presentation.
 
+use std::sync::Arc;
+
 use natsume_workstation_protocol::generated::{
     ClientStateSnapshot, HomeActualState, HomeState, SessionControlActualState, SessionForeground,
     SessionState,
@@ -21,7 +23,9 @@ pub(super) struct MaintenanceOutcome {
 impl SnapshotReconciler {
     /// Finishes durable local maintenance and the fixed first-boot preparation
     /// while disconnected, without new epochs or business presentation.
-    pub(crate) async fn recover_local(&self) -> Result<ClientStateSnapshot, SnapshotError> {
+    pub(crate) async fn recover_local(
+        self: &Arc<Self>,
+    ) -> Result<ClientStateSnapshot, SnapshotError> {
         self.deactivate(None)
             .await
             .map_err(|_| SnapshotError::Caddy)?;
@@ -60,7 +64,7 @@ impl SnapshotReconciler {
 
     /// Finishes termination before Home reset, then presents the requested foreground.
     pub(super) async fn reconcile_maintenance(
-        &self,
+        self: &Arc<Self>,
         snapshot: &ValidatedSnapshot,
         before: LocalAccessObservation,
         cancellation: &CancellationToken,

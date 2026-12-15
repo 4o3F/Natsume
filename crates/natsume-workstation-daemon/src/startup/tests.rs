@@ -551,7 +551,9 @@ fn failed_safety_deactivation_does_not_publish_or_delay_the_required_exit() {
     let mut diagnostics = Diagnostics::disabled();
     let previous_sequence = diagnostics.report().sequence;
     let error = StartupError::Control {
-        source: ControlLoopError::LocalDeactivation,
+        source: ControlLoopError::LocalDeactivation {
+            source: crate::reconcile::SnapshotError::Caddy,
+        },
     };
     record_final_failure(&error, &mut diagnostics);
     assert_eq!(diagnostics.report().sequence, previous_sequence);

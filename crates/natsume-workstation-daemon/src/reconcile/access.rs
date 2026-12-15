@@ -1,5 +1,7 @@
 //! Guards local access and grants it only from freshly verified resource observations.
 
+use std::sync::Arc;
+
 use natsume_workstation_protocol::generated::{
     HomeActualState, HomeState, RuntimeConfigActualState, RuntimeConfigState,
     SessionControlActualState, SessionState,
@@ -32,7 +34,7 @@ pub(super) struct AccessOutcome {
 impl SnapshotReconciler {
     /// Revokes Binding input and confirms the loaded data plane is blocked.
     pub(crate) async fn deactivate(
-        &self,
+        self: &Arc<Self>,
         context: Option<&PlanContext>,
     ) -> Result<bool, SnapshotError> {
         let (_, presentation_changed) = self.deactivate_with_observation(context).await?;
@@ -40,11 +42,13 @@ impl SnapshotReconciler {
     }
 
     async fn deactivate_with_observation(
-        &self,
+        self: &Arc<Self>,
         context: Option<&PlanContext>,
     ) -> Result<(CaddyObservation, bool), SnapshotError> {
         let presentation_changed = self.binding_input.revoke_eligibility("access_blocked")?;
-        let material = self.gateway.active_material();
+        let material = self
+            .storage(|resources| Ok(resources.gateway.active_material()))
+            .await?;
         let caddy = self
             .caddy
             .ensure_blocked(material.as_ref(), &CancellationToken::new(), context)
@@ -54,17 +58,29 @@ impl SnapshotReconciler {
 
     /// Samples the initial resources and blocks stale access before configuration changes.
     pub(super) async fn inspect_and_guard(
-        &self,
+        self: &Arc<Self>,
         snapshot: &ValidatedSnapshot,
         cancellation: &CancellationToken,
         context: Option<&PlanContext>,
     ) -> Result<(LocalAccessObservation, ConfigurationObservation), SnapshotError> {
         check_cancellation(cancellation)?;
         let local = self.guard_local_access(Some(snapshot), context).await?;
-        let gateway_before = self.gateway.current_material(&snapshot.gateway_target);
-        let runtime = self.runtime.observe();
+        let gateway = snapshot.gateway_target.clone();
+        let binding = snapshot
+            .binding_target
+            .bound
+            .as_ref()
+            .map(|bound| bound.context.clone());
+        let (gateway_before, runtime, binding_is_applied) = self
+            .storage(move |resources| {
+                Ok((
+                    resources.gateway.current_material(&gateway),
+                    resources.runtime.observe(),
+                    resources.binding.is_applied(binding.as_ref()),
+                ))
+            })
+            .await?;
         let origin_applied = applied_runtime_origin(&snapshot.runtime_origin, &runtime).is_some();
-        let binding_is_applied = self.binding.is_applied(&snapshot.binding_target);
         let current_caddy = if local.allowed && origin_applied && binding_is_applied {
             self.current_caddy(snapshot, &gateway_before).await
         } else {
@@ -87,7 +103,7 @@ impl SnapshotReconciler {
 
     /// Reobserves maintenance results before applying Caddy and Binding eligibility.
     pub(super) async fn reconcile_access(
-        &self,
+        self: &Arc<Self>,
         snapshot: &ValidatedSnapshot,
         configuration: &AppliedConfiguration,
         maintenance: MaintenanceOutcome,
@@ -250,7 +266,7 @@ impl SnapshotReconciler {
     /// Samples current OS facts and closes access before returning unsafe facts or errors.
     /// This path never grants access, so observing an old target cannot reopen it.
     pub(super) async fn guard_local_access(
-        &self,
+        self: &Arc<Self>,
         target: Option<&ValidatedSnapshot>,
         context: Option<&PlanContext>,
     ) -> Result<LocalAccessObservation, SnapshotError> {

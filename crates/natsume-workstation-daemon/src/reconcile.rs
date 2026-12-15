@@ -5,7 +5,7 @@ use natsume_workstation_protocol::generated::{
     ActualState, ClientInputState, ClientStateSnapshot, PowerControlActualState,
     ServerStateSnapshot,
 };
-use snafu::Snafu;
+use snafu::{ResultExt as _, Snafu};
 use tokio_util::sync::CancellationToken;
 
 use crate::canonical_uuid_v7;
@@ -46,6 +46,17 @@ pub(crate) enum SnapshotError {
 
     #[snafu(display("waiting presentation cache could not be read or persisted"))]
     PresentationCache,
+
+    #[snafu(visibility(pub(crate)), display("local storage worker failed"))]
+    StorageWorker { source: tokio::task::JoinError },
+
+    #[snafu(display("local artifact could not be encoded"))]
+    EncodeArtifact { source: serde_json::Error },
+
+    #[snafu(display("local artifact could not be persisted"))]
+    PersistArtifact {
+        source: crate::atomic_write::AtomicWriteError,
+    },
 
     #[snafu(display("Client resource artifact is unavailable"))]
     Artifact,
@@ -206,6 +217,10 @@ impl SnapshotReconciler {
         })
     }
 
+    pub(crate) async fn system_bus_closed(&self) {
+        self.retry_wake.connection.closed().await;
+    }
+
     pub(crate) fn start_retry_wakes(&self) -> tokio::task::JoinHandle<()> {
         self.retry_wake.start()
     }
@@ -214,14 +229,22 @@ impl SnapshotReconciler {
         self.retry_wake.subscribe()
     }
 
-    pub(crate) fn configure_presentation(&self, scope: String) -> Result<(), SnapshotError> {
-        self.presentation.configure(scope)
+    pub(crate) fn configure_presentation(
+        &self,
+        scope: String,
+    ) -> tokio::task::JoinHandle<Result<i64, SnapshotError>> {
+        self.presentation.write(move |display| {
+            display.configure(scope)?;
+            // No incident board has been accepted on this connection yet.
+            Ok(0)
+        })
     }
 
     pub(crate) async fn download_photos(
         &self,
         client: &reqwest::Client,
         origin: &str,
+        stop: &CancellationToken,
         authorize: impl Fn(
             &str,
             &str,
@@ -229,7 +252,7 @@ impl SnapshotReconciler {
         ) -> Result<String, natsume_workstation_protocol::ControlProofError>,
     ) {
         self.presentation
-            .run_photos(client, origin, authorize)
+            .run_photos(client, origin, stop, authorize)
             .await;
     }
 
@@ -246,9 +269,9 @@ impl SnapshotReconciler {
         team: Option<natsume_workstation_ipc::WaitingTeam>,
         announcement: Option<natsume_workstation_protocol::generated::WaitingAnnouncement>,
         incidents: Option<natsume_workstation_protocol::generated::IncidentBoard>,
-    ) -> Result<i64, SnapshotError> {
+    ) -> tokio::task::JoinHandle<Result<i64, SnapshotError>> {
         self.presentation
-            .accept_snapshot(team, announcement, incidents)
+            .write(move |display| display.accept_snapshot(team, announcement, incidents))
     }
 
     pub(crate) fn presentation_offline(&self) {
@@ -286,7 +309,7 @@ impl SnapshotReconciler {
 
     /// Applies one complete validated Server projection and returns a freshly sampled snapshot.
     pub(crate) async fn reconcile(
-        &self,
+        self: &Arc<Self>,
         snapshot: &ValidatedSnapshot,
         cancellation: CancellationToken,
         context: &observability::PlanContext,
@@ -300,8 +323,9 @@ impl SnapshotReconciler {
                 .inspect_and_guard(snapshot, &cancellation, Some(context))
                 .await?;
             timings.advance(Stage::Configuration, Instant::now());
-            let configuration =
-                self.apply_configuration(snapshot, configuration_before, &cancellation)?;
+            let configuration = self
+                .apply_configuration(snapshot, configuration_before, &cancellation)
+                .await?;
             retry.gateway = Some(configuration.gateway_material.retry);
             retry.runtime = Some(configuration.runtime_actual.retry);
             timings.advance(Stage::Maintenance, Instant::now());
@@ -331,7 +355,11 @@ impl SnapshotReconciler {
             retry.power = Some(power_actual.retry);
             timings.advance(Stage::Snapshot, Instant::now());
             check_cancellation(&cancellation)?;
-            Ok(self.build_snapshot(snapshot, configuration, access, &power_actual))
+            let gateway = snapshot.gateway_target.clone();
+            self.storage(move |resources| {
+                Ok(resources.build_snapshot(&gateway, configuration, access, &power_actual))
+            })
+            .await
         }
         .await;
         let elapsed = timings.finish(Instant::now());
@@ -339,9 +367,19 @@ impl SnapshotReconciler {
         result
     }
 
+    async fn storage<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, SnapshotError> + Send + 'static,
+    ) -> Result<T, SnapshotError> {
+        let resources = Arc::clone(self);
+        tokio::task::spawn_blocking(move || work(&resources))
+            .await
+            .context(StorageWorkerSnafu)?
+    }
+
     fn build_snapshot(
         &self,
-        snapshot: &ValidatedSnapshot,
+        gateway: &ValidatedGatewayTarget,
         configuration: AppliedConfiguration,
         access: AccessOutcome,
         power_actual: &ReconcileOutcome<PowerControlActualState>,
@@ -358,9 +396,9 @@ impl SnapshotReconciler {
             caddy_failed,
         } = access;
         let gateway_actual = if caddy_failed {
-            gateway::recovery_required(&snapshot.gateway_target.credential_id.to_string())
+            gateway::recovery_required(&gateway.credential_id.to_string())
         } else {
-            gateway::actual(&snapshot.gateway_target, &gateway_material.actual, &caddy)
+            gateway::actual(gateway, &gateway_material.actual, &caddy)
         };
         let binding_actual = self.binding.observe(&caddy);
         let retry = gateway_material.retry
@@ -395,7 +433,7 @@ impl SnapshotReconciler {
 
     /// Samples local state and withdraws unsafe access without waiting for a Server target.
     pub(crate) async fn observe(
-        &self,
+        self: &Arc<Self>,
         target: Option<&ValidatedSnapshot>,
     ) -> Result<ClientStateSnapshot, SnapshotError> {
         self.session.maintain_waiting(None).await?;
@@ -411,22 +449,25 @@ impl SnapshotReconciler {
             // The old Binding frame cannot confirm that new presentation.
             session.waiting_ready = false;
         }
-        let input = self.observe_input()?;
         let caddy = self.caddy.observe().await;
 
-        Ok(ClientStateSnapshot {
-            incident_revision: 0,
-            environment: None,
-            input: Some(input),
-            actual: Some(ActualState {
-                gateway: Some(self.gateway.observe(&caddy)),
-                binding_access: Some(self.binding.observe(&caddy)),
-                runtime_config: Some(self.runtime.observe()),
-                session_control: Some(session),
-                home: Some(home),
-                power: Some(self.power.observe()),
-            }),
+        self.storage(move |resources| {
+            let input = resources.observe_input()?;
+            Ok(ClientStateSnapshot {
+                incident_revision: 0,
+                environment: None,
+                input: Some(input),
+                actual: Some(ActualState {
+                    gateway: Some(resources.gateway.observe(&caddy)),
+                    binding_access: Some(resources.binding.observe(&caddy)),
+                    runtime_config: Some(resources.runtime.observe()),
+                    session_control: Some(session),
+                    home: Some(home),
+                    power: Some(resources.power.observe()),
+                }),
+            })
         })
+        .await
     }
 
     fn observe_input(&self) -> Result<ClientInputState, SnapshotError> {

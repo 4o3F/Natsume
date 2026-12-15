@@ -1276,6 +1276,8 @@ Helper进程由systemd独占监督；`Type=dbus`以取得`org.natsume.Privileged
 
 Daemon保留对Helper的`Requires`/`After`启动依赖；运行期通过原system bus连接重新创建指向well-known name的代理，Helper更换bus owner不改变Session/Home的持久化epoch或pending确切会话。观测失败终止active lease时，仍先确认Caddy为BLOCKED再重连；不能确认BLOCKED则失败退出并触发现有Caddy硬终止。新lease从本地重新观测，旧Actual不跨lease复用。
 
+Daemon 在等待重连、握手和控制会话期间持续监测系统总线连接。连接断开时，Daemon 结束当前控制会话，撤销 Binding 提交权限，确认 Caddy 为 BLOCKED 后失败退出。systemd 重启 Daemon，重新建立总线连接、注册本地服务并恢复信号订阅。
+
 ### 14.4 Client 离线诊断证据
 
 Daemon 在配置、硬件身份和 credential 初始化之前建立 best-effort 诊断发布器，将固定 typed 白名单报告原子写入 `/run/natsume-diagnostics`。`latest.json` 保存最近报告，`last-failure.json` 仅在报告包含失败时更新；新的 Daemon 实例启动或恢复正常不得清除上一实例的最后故障。目录由 Client tmpfiles 创建，natsume 独占写入，非秘密报告允许本机读取；报告不跨 boot 保留。该目录独立于 identity/control/keys/state，不参与 identity-bound artifact 扫描，不授予身份、Binding、Gateway 或 Session/Home authority。

@@ -703,7 +703,7 @@ pub(crate) struct Fixture {
     caddy_task: tokio::task::JoinHandle<()>,
     gateway_task: Option<tokio::task::JoinHandle<()>>,
     agent_task: tokio::task::JoinHandle<()>,
-    _bus: tokio::process::Child,
+    pub(crate) bus: tokio::process::Child,
 }
 
 impl Drop for Fixture {
@@ -717,6 +717,13 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    pub(crate) async fn caddy_blocked(&self) -> bool {
+        matches!(
+            self.snapshots.caddy.observe().await.mode,
+            Some(caddy::CaddyModeArtifact::Blocked { .. })
+        )
+    }
+
     pub(crate) fn wake_retry(&self) {
         self.snapshots.retry_wake.notify();
     }
@@ -801,7 +808,7 @@ pub(crate) async fn fixture(state: HelperState) -> Result<Fixture, Box<dyn std::
         caddy_task,
         gateway_task: None,
         agent_task,
-        _bus: bus,
+        bus,
     })
 }
 
@@ -812,7 +819,7 @@ fn waiting_session() -> GraphicalSession {
     }
 }
 
-pub(super) async fn ready_fixture()
+pub(crate) async fn ready_fixture()
 -> Result<(Fixture, ValidatedSnapshot), Box<dyn std::error::Error>> {
     use natsume_workstation_protocol::generated::{GatewayCertificateGrant, GatewayState};
     use rustls_pki_types::pem::PemObject as _;
@@ -855,7 +862,8 @@ pub(super) async fn ready_fixture()
     target.binding_intent = None;
     let fence = CancellationToken::new();
     resources.begin_plan(&fence)?;
-    let actual = resources
+    let actual = fixture
+        .snapshots
         .reconcile(&target, fence, &plan_context())
         .await?
         .actual
@@ -2456,20 +2464,23 @@ async fn display_updates_keep_ready_caddy_and_credentials_while_waiting_for_a_ne
     );
     let context = &target.binding_target.bound.as_ref().ok_or("bound")?.context;
     for name in ["第一队名", "更新队名"] {
-        fixture.snapshots.accept_presentation(
-            Some(natsume_workstation_ipc::WaitingTeam {
-                binding_id: context.binding_id.clone(),
-                account_id: context.account_id.clone(),
-                seat_code: context.seat_code.clone(),
-                organization_id: "INST-001".into(),
-                team_name_zh: name.into(),
-                team_name_en: String::new(),
-                school_name_zh: "大学".into(),
-                school_name_en: String::new(),
-            }),
-            None,
-            None,
-        )?;
+        fixture
+            .snapshots
+            .accept_presentation(
+                Some(natsume_workstation_ipc::WaitingTeam {
+                    binding_id: context.binding_id.clone(),
+                    account_id: context.account_id.clone(),
+                    seat_code: context.seat_code.clone(),
+                    organization_id: "INST-001".into(),
+                    team_name_zh: name.into(),
+                    team_name_en: String::new(),
+                    school_name_zh: "大学".into(),
+                    school_name_en: String::new(),
+                }),
+                None,
+                None,
+            )
+            .await??;
         fixture.snapshots.observe(Some(&target)).await?;
         let display =
             binding::tests::fixture_snapshot(&fixture.snapshots.binding_input, waiting_session())?;

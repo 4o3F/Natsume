@@ -441,15 +441,18 @@ fn startup_diagnostic_code(error: &StartupError, diagnostics: &mut Diagnostics) 
             },
         },
         StartupError::Control { source } => match source {
-            ControlLoopError::PresentationCache => DiagnosticCode::PresentationCacheFailed,
+            ControlLoopError::PresentationScope | ControlLoopError::PresentationStorage { .. } => {
+                DiagnosticCode::PresentationCacheFailed
+            }
             ControlLoopError::EndpointConfiguration => DiagnosticCode::EndpointConfigurationInvalid,
             ControlLoopError::TrustRootConfiguration => DiagnosticCode::TrustRootInvalid,
             ControlLoopError::Tls => DiagnosticCode::TlsConfigurationFailed,
             ControlLoopError::ReconnectEntropy => DiagnosticCode::ReconnectEntropyUnavailable,
-            ControlLoopError::LocalDeactivation => DiagnosticCode::LocalDeactivationFailed,
+            ControlLoopError::LocalDeactivation { .. } => DiagnosticCode::LocalDeactivationFailed,
             ControlLoopError::AuthorityPersistence { .. } => {
                 DiagnosticCode::AuthorityPersistenceFailed
             }
+            ControlLoopError::SystemBusClosed => DiagnosticCode::SystemBusUnavailable,
         },
     }
 }
@@ -472,7 +475,7 @@ fn record_final_failure(error: &StartupError, diagnostics: &mut Diagnostics) {
     if matches!(
         error,
         StartupError::Control {
-            source: ControlLoopError::LocalDeactivation
+            source: ControlLoopError::LocalDeactivation { .. }
         }
     ) {
         // systemd's ExecStopPost hard-kill is now the safety barrier. Do not

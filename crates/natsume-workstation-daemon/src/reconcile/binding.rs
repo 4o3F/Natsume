@@ -175,12 +175,13 @@ pub(super) fn validate_target(target: BindingAccessTarget) -> Option<ValidatedBi
 /// and epoch are persisted before the corresponding [`BindingInput`] can be returned.
 pub(super) struct BindingInputProvider {
     input_path: PathBuf,
+    input_io: tokio::sync::Mutex<()>,
     state: Mutex<BindingInputState>,
     changed: Notify,
     registered: Mutex<Option<Registration>>,
 }
 
-/// In-memory Binding authority serialized with submission persistence.
+/// In-memory Binding authority remains revocable during submission persistence.
 struct BindingInputState {
     current_plan: Option<CancellationToken>,
     /// Context of the plan that currently owns `current_plan`.
@@ -196,6 +197,16 @@ struct BindingInputState {
 }
 
 impl BindingInputState {
+    fn eligible_intent(&self) -> Option<&ValidatedBindingIntent> {
+        self.current_intent.as_ref().filter(|_| {
+            self.eligible
+                && self
+                    .current_plan
+                    .as_ref()
+                    .is_some_and(|plan| !plan.is_cancelled())
+        })
+    }
+
     fn advance_ui_revision(&mut self) {
         let ui_revision = (*self.ui_revision.borrow()).saturating_add(1);
         self.ui_revision.send_replace(ui_revision);
@@ -207,6 +218,7 @@ impl BindingInputProvider {
     pub(super) fn production() -> Self {
         Self {
             input_path: PathBuf::from("/var/lib/natsume/state/binding-input.json"),
+            input_io: tokio::sync::Mutex::new(()),
             state: Mutex::new(BindingInputState {
                 current_plan: None,
                 plan_context: None,
@@ -305,30 +317,57 @@ impl BindingInputProvider {
         Ok(())
     }
 
-    /// Persists one exact Session Agent confirmation before making it publishable.
+    fn ui_revision(&self) -> Result<u64, SnapshotError> {
+        let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
+        Ok(*state.ui_revision.borrow())
+    }
+
+    fn lock_input(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        // A rename is visible before the parent directory has been synced.
+        match self.input_io.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => self.input_io.blocking_lock(),
+        }
+    }
+
+    fn read_input(&self) -> Result<Option<BindingInputArtifact>, SnapshotError> {
+        let _io = self.lock_input();
+        read_input_artifact(&self.input_path)
+    }
+
+    #[cfg(test)]
     pub(super) fn submit(
         &self,
         negotiation_id: &str,
         submission_epoch: u64,
         seat_code: &str,
     ) -> Result<(), SnapshotError> {
-        let mut state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
+        self.submit_if_current(negotiation_id, submission_epoch, seat_code, |_| true)
+    }
+
+    /// Only one submission can consume a given durable epoch.
+    fn submit_if_current(
+        &self,
+        negotiation_id: &str,
+        submission_epoch: u64,
+        seat_code: &str,
+        frame_is_current: impl FnOnce(u64) -> bool,
+    ) -> Result<(), SnapshotError> {
+        let _io = self.lock_input();
+        let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
         let current = state
-            .current_intent
-            .as_ref()
-            .filter(|_| {
-                state
-                    .current_plan
-                    .as_ref()
-                    .is_some_and(|plan| !plan.is_cancelled())
-                    && state.eligible
-            })
+            .eligible_intent()
+            .cloned()
             .ok_or(SnapshotError::StaleLocalInput)?;
+        let plan = state.current_plan.clone();
+        let revision = *state.ui_revision.borrow();
+        drop(state);
         let persisted = read_input_artifact(&self.input_path)?
             .filter(|input| input.negotiation_id == current.negotiation_id);
         if current.negotiation_id != negotiation_id
-            || next_submission_epoch(current, persisted.as_ref())? != submission_epoch
+            || next_submission_epoch(&current, persisted.as_ref())? != submission_epoch
             || !valid_text(seat_code, SEAT_CODE_LENGTH_LIMIT)
+            || !frame_is_current(revision)
         {
             return Err(SnapshotError::StaleLocalInput);
         }
@@ -338,9 +377,24 @@ impl BindingInputProvider {
             submission_epoch,
             seat_code: seat_code.to_owned(),
         };
-        let encoded = serde_json::to_vec(&artifact).map_err(|_| SnapshotError::Artifact)?;
+        let encoded = serde_json::to_vec(&artifact).context(super::EncodeArtifactSnafu)?;
+        let check = |state: &BindingInputState| {
+            state.current_plan == plan
+                && state.eligible_intent() == Some(&current)
+                && *state.ui_revision.borrow() == revision
+        };
+        {
+            let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
+            if !check(&state) {
+                return Err(SnapshotError::StaleLocalInput);
+            }
+        }
         atomic_write(&self.input_path, &encoded, 0o600, WritePolicy::Replace)
-            .map_err(|_| SnapshotError::Artifact)?;
+            .context(super::PersistArtifactSnafu)?;
+        let mut state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
+        if !check(&state) {
+            return Err(SnapshotError::StaleLocalInput);
+        }
         self.changed.notify_one();
         state.advance_ui_revision();
         Ok(())
@@ -405,7 +459,7 @@ impl BindingInputProvider {
 
     fn agent_owner(&self, session: &GraphicalSession, require_frame: bool) -> Option<String> {
         let registered = self.registered.lock().ok()?;
-        let snapshot = self.ui_snapshot(session.clone()).ok()?;
+        let revision = self.ui_revision().ok()?;
         registered
             .as_ref()
             .filter(|r| {
@@ -414,7 +468,7 @@ impl BindingInputProvider {
                     && (!require_frame
                         || r.presentation
                             .as_ref()
-                            .is_some_and(|p| p.ui_revision == snapshot.ui_revision))
+                            .is_some_and(|p| p.ui_revision == revision))
             })
             .map(|r| r.caller.sender.clone())
     }
@@ -456,6 +510,9 @@ impl BindingInputProvider {
         plan: &CancellationToken,
         intent: ValidatedBindingIntent,
     ) -> Result<Option<BindingInput>, SnapshotError> {
+        let persisted = self
+            .read_input()?
+            .filter(|input| input.negotiation_id == intent.negotiation_id);
         let mut state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
         require_current_plan(&state, plan)?;
         if state.current_intent.as_ref() != Some(&intent) {
@@ -464,21 +521,17 @@ impl BindingInputProvider {
                 state.advance_ui_revision();
             }
         }
-        let intent = state
-            .current_intent
-            .as_ref()
-            .ok_or(SnapshotError::Artifact)?;
-        Ok(read_input_artifact(&self.input_path)?
-            .filter(|input| input.negotiation_id == intent.negotiation_id)
-            .map(BindingInputArtifact::into_wire))
+        Ok(persisted.map(BindingInputArtifact::into_wire))
     }
 
     pub(super) fn observed_input(&self) -> Result<Option<BindingInput>, SnapshotError> {
         let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
-        let Some(intent) = state.current_intent.as_ref() else {
+        let Some(intent) = state.current_intent.clone() else {
             return Ok(None);
         };
-        Ok(read_input_artifact(&self.input_path)?
+        drop(state);
+        Ok(self
+            .read_input()?
             .filter(|input| input.negotiation_id == intent.negotiation_id)
             .map(BindingInputArtifact::into_wire))
     }
@@ -514,13 +567,7 @@ impl BindingInputProvider {
 
     fn ui_snapshot(&self, session: GraphicalSession) -> Result<SessionUiSnapshot, SnapshotError> {
         let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
-        let Some(intent) = state.current_intent.as_ref().filter(|_| {
-            state
-                .current_plan
-                .as_ref()
-                .is_some_and(|plan| !plan.is_cancelled())
-                && state.eligible
-        }) else {
+        let Some(intent) = state.eligible_intent().cloned() else {
             return Ok(SessionUiSnapshot {
                 agent_lease_id: String::new(),
                 session,
@@ -536,15 +583,22 @@ impl BindingInputProvider {
                 submission_epoch: None,
             });
         };
-        let persisted = read_input_artifact(&self.input_path)?
+        let revision = *state.ui_revision.borrow();
+        drop(state);
+        let persisted = self
+            .read_input()?
             .filter(|input| input.negotiation_id == intent.negotiation_id);
+        let state = self.state.lock().map_err(|_| SnapshotError::Artifact)?;
+        if *state.ui_revision.borrow() != revision || state.eligible_intent() != Some(&intent) {
+            return Err(SnapshotError::StaleLocalInput);
+        }
         let rejected = intent.evaluation.as_ref().is_some_and(|evaluation| {
             persisted
                 .as_ref()
                 .is_some_and(|input| input.submission_epoch == evaluation.submission_epoch)
         });
         let pending = persisted.is_some() && !rejected;
-        let next_epoch = next_submission_epoch(intent, persisted.as_ref())?;
+        let next_epoch = next_submission_epoch(&intent, persisted.as_ref())?;
         Ok(SessionUiSnapshot {
             agent_lease_id: String::new(),
             session,
@@ -609,36 +663,33 @@ impl BindingReconciler {
         }
     }
 
-    pub(super) fn is_applied(&self, target: &ValidatedBindingTarget) -> bool {
-        match (
-            target.bound.as_ref(),
-            read_assignment(&self.assignment_path),
-        ) {
+    pub(super) fn is_applied(&self, target: Option<&ValidatedBindingContext>) -> bool {
+        match (target, read_assignment(&self.assignment_path)) {
             (None, AssignmentRead::Absent) => true,
-            (Some(bound), AssignmentRead::Applied(context)) => context == bound.context,
+            (Some(bound), AssignmentRead::Applied(context)) => &context == bound,
             _ => false,
         }
     }
 
     pub(super) fn reconcile(
         &self,
-        target: &ValidatedBindingTarget,
+        target: Option<&ValidatedBindingContext>,
         cancellation: &CancellationToken,
     ) -> Result<(), SnapshotError> {
         check_cancellation(cancellation)?;
-        let Some(bound) = target.bound.as_ref() else {
+        let Some(bound) = target else {
             durable_remove(&self.assignment_path).map_err(|_| SnapshotError::Artifact)?;
             return Ok(());
         };
         if matches!(
             read_assignment(&self.assignment_path),
-            AssignmentRead::Applied(context) if context == bound.context
+            AssignmentRead::Applied(context) if &context == bound
         ) {
             return Ok(());
         }
-        let encoded = serde_json::to_vec(&bound.context).map_err(|_| SnapshotError::Artifact)?;
+        let encoded = serde_json::to_vec(bound).context(super::EncodeArtifactSnafu)?;
         atomic_write(&self.assignment_path, &encoded, 0o600, WritePolicy::Replace)
-            .map_err(|_| SnapshotError::Artifact)
+            .context(super::PersistArtifactSnafu)
     }
 
     pub(super) fn observe(&self, caddy: &CaddyObservation) -> BindingAccessActualState {
@@ -829,6 +880,7 @@ pub(super) mod tests {
     pub(in crate::reconcile) fn input_provider(directory: &TempDir) -> BindingInputProvider {
         BindingInputProvider {
             input_path: directory.path().join("binding-input.json"),
+            input_io: tokio::sync::Mutex::new(()),
             state: Mutex::new(BindingInputState {
                 current_plan: None,
                 plan_context: None,
@@ -1177,14 +1229,20 @@ pub(super) mod tests {
             }),
         };
         reconciler
-            .reconcile(&target, &CancellationToken::new())
+            .reconcile(
+                target.bound.as_ref().map(|bound| &bound.context),
+                &CancellationToken::new(),
+            )
             .unwrap_or_else(|error| panic!("target must reconcile: {error}"));
         let inode = fs::metadata(&reconciler.assignment_path)
             .unwrap_or_else(|error| panic!("assignment metadata must load: {error}"))
             .ino();
 
         reconciler
-            .reconcile(&target, &CancellationToken::new())
+            .reconcile(
+                target.bound.as_ref().map(|bound| &bound.context),
+                &CancellationToken::new(),
+            )
             .unwrap_or_else(|error| panic!("target replay must reconcile: {error}"));
 
         assert_eq!(
@@ -1249,6 +1307,60 @@ pub(super) mod tests {
 
         assert_eq!(ineligible.screen, SessionScreenKind::Waiting);
         assert_eq!(eligible.screen, SessionScreenKind::BindingPrompt);
+    }
+
+    #[test]
+    fn a_stalled_submission_read_does_not_block_plan_replacement() -> Result<(), SnapshotError> {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+        use std::time::{Duration, Instant};
+
+        let directory = tempdir();
+        let provider = Arc::new(input_provider(&directory));
+        let negotiation = Uuid::now_v7().to_string();
+        let plan = begin_plan(&provider);
+        provider.current_input(&plan, validated_intent(negotiation.clone()))?;
+        provider.set_eligible(&plan, true)?;
+        assert!(mkfifoat(CWD, &provider.input_path, Mode::RUSR | Mode::WUSR).is_ok());
+        let (finished, result) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&provider);
+        let task = std::thread::spawn(move || {
+            let _ = finished.send(reader.submit(&negotiation, 1, "A-01"));
+        });
+        let limit = Duration::from_secs(3);
+        let deadline = Instant::now() + limit;
+        let writer = loop {
+            match open(
+                &provider.input_path,
+                OFlags::WRONLY | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(writer) => break writer,
+                Err(rustix::io::Errno::NXIO) if Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("submission did not open its input: {error}"),
+            }
+        };
+        assert!(
+            provider.state.try_lock().is_ok(),
+            "submission holds plan authority during disk read"
+        );
+        provider.begin_plan(&CancellationToken::new())?;
+        let old = BindingInputArtifact {
+            format_version: INPUT_FORMAT_VERSION,
+            negotiation_id: Uuid::now_v7().to_string(),
+            submission_epoch: 1,
+            seat_code: "A-02".to_owned(),
+        };
+        serde_json::to_writer(fs::File::from(writer), &old)
+            .context(super::super::EncodeArtifactSnafu)?;
+        assert!(matches!(
+            result.recv_timeout(limit),
+            Ok(Err(SnapshotError::StaleLocalInput))
+        ));
+        assert!(task.join().is_ok());
+        assert!(!provider.input_path.is_file());
+        Ok(())
     }
 
     #[test]
