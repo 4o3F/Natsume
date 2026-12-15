@@ -7,9 +7,10 @@ use std::{
 use diesel::{
     Connection, QueryDsl, RunQueryDsl,
     connection::{CacheSize, Instrumentation, InstrumentationEvent, SimpleConnection},
+    expression::SqlLiteral,
     migration::MigrationSource,
     r2d2::{ConnectionManager, CustomizeConnection, NopErrorHandler, Pool},
-    sql_types::{Bool, Integer, Text},
+    sql_types::{BigInt, Bool, Integer, Text},
     sqlite::{Sqlite, SqliteConnection},
 };
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
@@ -76,9 +77,22 @@ pub(crate) enum SchemaState {
     Current,
 }
 
+/// SQLite's subsecond clock, also used in the session query plan diagnostic.
+pub(crate) const CURRENT_TIME_UNIX_MS_SQL: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+
+pub(crate) fn current_time_unix_ms_expr() -> SqlLiteral<BigInt> {
+    diesel::dsl::sql(CURRENT_TIME_UNIX_MS_SQL)
+}
+
 impl Transaction<'_> {
     pub(crate) fn connection(&mut self) -> &mut SqliteConnection {
         self.connection
+    }
+
+    pub(crate) fn current_time_unix_ms(&mut self) -> Result<i64, PersistenceError> {
+        diesel::select(current_time_unix_ms_expr())
+            .get_result(self.connection())
+            .map_err(PersistenceError::from)
     }
 
     pub(crate) fn schema_state(&mut self) -> Result<SchemaState, PersistenceError> {

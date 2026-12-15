@@ -15,13 +15,7 @@ pub(in crate::component::operator) async fn test_now(
     database: &Database,
 ) -> Result<i64, OperatorError> {
     database
-        .read(|transaction| {
-            use diesel::RunQueryDsl as _;
-            diesel::sql_query("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS value")
-                .get_result::<IntegerValue>(transaction.connection())
-                .map(|row| row.value)
-                .map_err(PersistenceError::from)
-        })
+        .read(super::links::now)
         .await
         .map_err(TransactionError::into_error)
         .map_err(OperatorError::from)

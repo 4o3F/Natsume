@@ -1,4 +1,4 @@
-use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl, sql_types::BigInt};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 use snafu::{OptionExt as _, ensure};
 
 use super::super::{
@@ -9,11 +9,7 @@ use crate::{db::Transaction, diesel_schema::print_printers as printers};
 type PrinterRow = (String, String, Option<String>, i32, Option<i64>);
 
 pub(in crate::component::print) fn now(tx: &mut Transaction<'_>) -> Result<i64, PrintError> {
-    // SQLite owns time for expiry; runtime values are never interpolated into SQL.
-    Ok(diesel::select(diesel::dsl::sql::<BigInt>(
-        "CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-    ))
-    .get_result(tx.connection())?)
+    tx.current_time_unix_ms().map_err(PrintError::from)
 }
 
 fn printer(row: PrinterRow) -> PrintPrinter {

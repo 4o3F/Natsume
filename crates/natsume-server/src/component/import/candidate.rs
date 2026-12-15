@@ -197,7 +197,7 @@ pub(super) async fn create_import_candidate(
             let candidate_hash = candidate_fingerprint(&roster)?;
             let changed = changed_passwords(&baseline, &parsed, &vault)?;
             let diff = compute_diff(&baseline, &roster, changed);
-            let now = super::db::pending_import_candidate::current_time_unix_ms(transaction)?;
+            let now = transaction.current_time_unix_ms()?;
             let expires_at_unix_ms = now.checked_add(IMPORT_CANDIDATE_TTL_MS).ok_or(
                 ImportError::PersistenceFailure {
                     source: crate::db::PersistenceError::invalid("persisted facts"),

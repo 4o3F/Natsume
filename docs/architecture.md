@@ -1888,7 +1888,7 @@ crates/natsume-server/src/
 
 `http.rs`集中组装Public、Operator、Print Source、Print Client四个principal group；handler只贡献各组路由，认证在受保护组构造时统一施加。`http/middleware/completion.rs`保护所有API mutation运行至完成；内层`audit.rs`仅为Operator API及公开认证流程保存typed请求上下文并在完成时发出一次`OperatorRequest`，`audit/route.rs`维护封闭路由分类和typed路径target解析。TLS入口在`tls.rs`，Origin CA加载与签发在`component/gateway/issuer.rs`。
 
-`db.rs`只提供连接和transaction；目标 `crates/natsume-server/diesel/business/schema.rs` 是由业务 migration 生成、通过 `crate::diesel_schema`引用的独立类型入口；`diesel/journal/schema.rs` 由日志库 migration 生成，通过 `crate::journal_schema`引用。`sqlite-integer-to-bigint.patch`只表达 SQLite STRICT `INTEGER`到Diesel `BigInt`的类型映射差异。业务SQL进入owning component的私有`db.rs`。组件父文件先容纳types/rules/implementation；只有实际 变大后才拆`types.rs`或`resolve.rs`。
+`db.rs`提供连接和事务，并统一从 SQLite 读取当前时间。组件在查询中使用 `current_time_unix_ms_expr()`，单独读取 Unix 毫秒时间戳时调用 `Transaction::current_time_unix_ms()`。`crates/natsume-server/diesel/business/schema.rs` 是由业务 migration 生成、通过 `crate::diesel_schema`引用的独立类型入口；`diesel/journal/schema.rs` 由日志库 migration 生成，通过 `crate::journal_schema`引用。`sqlite-integer-to-bigint.patch`只表达 SQLite STRICT `INTEGER`到Diesel `BigInt`的类型映射差异。业务SQL进入owning component的私有`db.rs`。组件父文件先容纳types/rules/implementation；只有实际 变大后才拆`types.rs`或`resolve.rs`。
 
 Contest的三个只读查询只占`contest.rs`与`contest/db.rs`，不按每个查询拆子模块； Facts用具名字段交给HTTP转换。Gateway/Binding的原始持久化row字段只在owning component内 可见，领域转换继续验证；不为直接字段读写增加无校验constructor/getter。 普通HTTP JSON响应使用Axum `Json`，不维护重复的手工序列化response wrapper。
 
