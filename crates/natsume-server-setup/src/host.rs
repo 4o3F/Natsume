@@ -153,6 +153,11 @@ pub trait Host {
     /// # Errors
     /// Returns process launch or termination failures.
     fn bootstrap(&mut self) -> Result<BootstrapExit, ProcessError>;
+    /// Checks whether the packaged Server unit is enabled.
+    ///
+    /// # Errors
+    /// Returns a failed, timed out or inconclusive enablement query.
+    fn service_enabled(&mut self) -> Result<bool, ServiceError>;
     /// Applies one fixed systemd operation.
     ///
     /// # Errors
@@ -286,6 +291,9 @@ impl Host for SystemHost {
                 .as_ref()
                 .context(process::NotPreflightedSnafu)?,
         )
+    }
+    fn service_enabled(&mut self) -> Result<bool, ServiceError> {
+        self.runtime.block_on(service::is_enabled())
     }
     fn systemctl(&mut self, action: ServiceAction) -> Result<(), ServiceError> {
         service::systemctl(action)

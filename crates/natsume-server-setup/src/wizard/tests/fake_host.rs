@@ -24,6 +24,7 @@ pub(super) enum Call {
     Read(PathBuf),
     Probe(ProbeCommand),
     Bootstrap,
+    ServiceEnabled,
     Systemctl(ServiceAction),
     Health(SocketAddr),
 }
@@ -43,6 +44,7 @@ pub(super) struct FakeHost {
     inputs: BTreeMap<PathBuf, Zeroizing<Vec<u8>>>,
     pub probes: VecDeque<(ProbeCommand, Result<ProbeExit, ProcessError>)>,
     pub bootstraps: VecDeque<Result<BootstrapExit, ProcessError>>,
+    pub enablement: VecDeque<Result<bool, ServiceError>>,
     pub services: VecDeque<(ServiceAction, Result<(), ServiceError>)>,
     pub health: Option<Result<(), HealthError>>,
     pub bootstrap_root: Option<PathBuf>,
@@ -65,6 +67,7 @@ impl FakeHost {
             inputs: BTreeMap::new(),
             probes: VecDeque::new(),
             bootstraps: VecDeque::new(),
+            enablement: VecDeque::new(),
             services: VecDeque::new(),
             health: None,
             bootstrap_root: None,
@@ -96,6 +99,7 @@ impl FakeHost {
     pub fn assert_finished(&self) {
         assert!(self.probes.is_empty(), "unconsumed probe results");
         assert!(self.bootstraps.is_empty(), "unconsumed bootstrap results");
+        assert!(self.enablement.is_empty(), "unconsumed enablement results");
         assert!(self.services.is_empty(), "unconsumed systemctl results");
         assert!(self.health.is_none(), "unconsumed health result");
     }
@@ -179,6 +183,10 @@ impl Host for FakeHost {
             panic!("unexpected bootstrap invocation")
         };
         result
+    }
+    fn service_enabled(&mut self) -> Result<bool, ServiceError> {
+        self.record_call(Call::ServiceEnabled);
+        self.enablement.pop_front().unwrap_or(Ok(false))
     }
     fn systemctl(&mut self, action: ServiceAction) -> Result<(), ServiceError> {
         self.record_call(Call::Systemctl(action));
