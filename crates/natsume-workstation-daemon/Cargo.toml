@@ -26,7 +26,7 @@ image.workspace = true
 natsume-workstation-protocol = { path = "../natsume-workstation-protocol" }
 natsume-workstation-ipc = { path = "../natsume-workstation-ipc" }
 prost.workspace = true
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["zeroize"] }
 reqwest.workspace = true
 rustix.workspace = true
 rustls.workspace = true

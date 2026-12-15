@@ -190,6 +190,7 @@ impl GatewayReconciler {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+                    .map(Zeroizing::new)
                     .map_err(|_| SnapshotError::Artifact)?;
                 let pem = pem_private_key(key.serialized_der());
                 atomic_write(&key_path, pem.as_bytes(), 0o640, WritePolicy::CreateOnly)
@@ -199,7 +200,7 @@ impl GatewayReconciler {
             Err(_) => return Err(SnapshotError::Artifact),
         };
         let csr_der = CertificateParams::default()
-            .serialize_request(&key)
+            .serialize_request(&*key)
             .map_err(|_| SnapshotError::Artifact)?
             .der()
             .to_vec();
@@ -475,7 +476,7 @@ fn read_input_and_key(
     input_path: &Path,
     key_path: &Path,
     credential_id: Uuid,
-) -> Option<(Vec<u8>, KeyPair)> {
+) -> Option<(Vec<u8>, Zeroizing<KeyPair>)> {
     let encoded = fs::read(input_path).ok()?;
     let artifact = serde_json::from_slice::<GatewayInputArtifact>(&encoded).ok()?;
     if artifact.format_version != INPUT_FORMAT_VERSION
@@ -538,9 +539,9 @@ fn pem_private_key(der: &[u8]) -> Zeroizing<String> {
     pem
 }
 
-fn parse_key(encoded: &[u8]) -> Option<KeyPair> {
-    let key = PrivatePkcs8KeyDer::from_pem_slice(encoded).ok()?;
-    KeyPair::try_from(&key).ok()
+fn parse_key(encoded: &[u8]) -> Option<Zeroizing<KeyPair>> {
+    let der = Zeroizing::new(PrivatePkcs8KeyDer::from_pem_slice(encoded).ok()?);
+    KeyPair::try_from(&*der).map(Zeroizing::new).ok()
 }
 
 pub(super) fn recovery_required(credential_id: &str) -> GatewayActualState {
@@ -698,7 +699,7 @@ pub(super) mod tests {
         );
         let key = parse_key(&encoded_key).unwrap_or_else(|| panic!("key must parse"));
         let leaf_der = CertificateParams::default()
-            .self_signed(&key)
+            .self_signed(&*key)
             .unwrap_or_else(|error| panic!("certificate must be generated: {error}"))
             .der()
             .to_vec();
@@ -828,7 +829,7 @@ pub(super) mod tests {
         );
         let key = parse_key(&encoded_key).unwrap_or_else(|| panic!("key must parse"));
         let leaf_der = CertificateParams::default()
-            .self_signed(&key)
+            .self_signed(&*key)
             .unwrap_or_else(|error| panic!("certificate must be generated: {error}"))
             .der()
             .to_vec();
