@@ -5,8 +5,8 @@ use std::{
     path::Path,
 };
 
-use snafu::Snafu;
-use tempfile::Builder;
+use snafu::{ResultExt as _, Snafu};
+use tempfile::{Builder, NamedTempFile};
 
 pub(crate) const ATOMIC_TEMP_PREFIX: &str = ".natsume-tmp";
 
@@ -21,8 +21,8 @@ pub(super) enum AtomicWriteError {
     #[snafu(display("atomic file target already exists"))]
     Conflict,
 
-    #[snafu(display("atomic file persistence failed"))]
-    Failed,
+    #[snafu(display("atomic file persistence failed: {}", source.kind()))]
+    Failed { source: io::Error },
 }
 
 /// Writes one complete file through a same-directory temporary file, fsync, rename, and directory
@@ -33,22 +33,31 @@ pub(super) fn atomic_write(
     mode: u32,
     policy: WritePolicy,
 ) -> Result<(), AtomicWriteError> {
-    let parent = target.parent().ok_or(AtomicWriteError::Failed)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+        .context(FailedSnafu)?;
     let mut temporary = Builder::new()
         .prefix(ATOMIC_TEMP_PREFIX)
         .tempfile_in(parent)
-        .map_err(|_| AtomicWriteError::Failed)?;
+        .context(FailedSnafu)?;
     temporary
         .as_file()
         .set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|_| AtomicWriteError::Failed)?;
-    temporary
-        .write_all(content)
-        .map_err(|_| AtomicWriteError::Failed)?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|_| AtomicWriteError::Failed)?;
+        .context(FailedSnafu)?;
+    temporary.write_all(content).context(FailedSnafu)?;
+    temporary.as_file().sync_all().context(FailedSnafu)?;
+    publish(&mut temporary, target, policy)?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .context(FailedSnafu)
+}
+
+fn publish(
+    temporary: &mut NamedTempFile,
+    target: &Path,
+    policy: WritePolicy,
+) -> Result<(), AtomicWriteError> {
     match policy {
         WritePolicy::CreateOnly => match rustix::fs::renameat_with(
             rustix::fs::CWD,
@@ -57,17 +66,16 @@ pub(super) fn atomic_write(
             target,
             rustix::fs::RenameFlags::NOREPLACE,
         ) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::EXIST) => return Err(AtomicWriteError::Conflict),
-            Err(_) => return Err(AtomicWriteError::Failed),
+            Err(rustix::io::Errno::EXIST) => return ConflictSnafu.fail(),
+            result => result.map_err(io::Error::from).context(FailedSnafu)?,
         },
         WritePolicy::Replace => {
-            fs::rename(temporary.path(), target).map_err(|_| AtomicWriteError::Failed)?;
+            fs::rename(temporary.path(), target).context(FailedSnafu)?;
         }
     }
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| AtomicWriteError::Failed)
+    // After publication the temporary name may already belong to another file.
+    temporary.disable_cleanup(true);
+    Ok(())
 }
 
 /// Removes a file if present and makes the removed directory entry durable before returning.
@@ -151,13 +159,36 @@ mod tests {
     }
 
     #[test]
+    fn publication_preserves_a_reused_temporary_name() -> Result<(), AtomicWriteError> {
+        let directory = tempdir();
+        let target = directory.path().join("record.json");
+        for policy in [WritePolicy::CreateOnly, WritePolicy::Replace] {
+            let mut temporary = NamedTempFile::new_in(directory.path()).context(FailedSnafu)?;
+            let old_name = temporary.path().to_owned();
+            publish(&mut temporary, &target, policy)?;
+            fs::write(&old_name, b"replacement").context(FailedSnafu)?;
+            drop(temporary);
+            assert!(
+                old_name.exists(),
+                "the guard deleted a reused temporary name"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn non_conflict_failures_are_not_reported_as_conflicts() {
         let directory = tempdir();
         let target = directory.path().join("missing").join("record.json");
 
         let result = atomic_write(&target, b"content", 0o600, WritePolicy::CreateOnly);
 
-        assert!(matches!(result, Err(AtomicWriteError::Failed)));
+        let Err(error) = result else {
+            panic!("missing parent must prevent publication");
+        };
+        let cause =
+            std::error::Error::source(&error).and_then(|source| source.downcast_ref::<io::Error>());
+        assert_eq!(cause.map(io::Error::kind), Some(io::ErrorKind::NotFound));
     }
 
     #[test]

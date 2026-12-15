@@ -111,7 +111,7 @@ pub(super) fn create_or_validate(
                 stored.validate(machine_hardware_id, control_public_key)?;
                 Ok(stored)
             }),
-        Err(AtomicWriteError::Failed) => Err(ControlIdentityError::ManifestPersistence),
+        Err(AtomicWriteError::Failed { .. }) => Err(ControlIdentityError::ManifestPersistence),
     }
 }
 
