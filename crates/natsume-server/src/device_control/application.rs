@@ -109,13 +109,15 @@ impl DeviceControl {
     }
 
     pub(crate) async fn refresh_waiting_photos(&self) {
-        if self
-            .waiting()
-            .await
-            .is_ok_and(|status| status.settings.photo_rotation_enabled)
-        {
-            self.publish(crate::component::TargetChange::all_connected())
-                .await;
+        match self.waiting().await {
+            Ok(status) if status.settings.photo_rotation_enabled => {
+                self.publish(crate::component::TargetChange::all_connected())
+                    .await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "Waiting photo refresh settings read failed");
+            }
         }
     }
 
