@@ -35,6 +35,8 @@ impl RecoveryAction {
     }
 }
 
+pub(crate) type ResetTaskSlot = tokio::sync::Mutex<Option<ResetTask>>;
+
 pub(crate) struct ResetTask {
     epoch: u64,
     handle: JoinHandle<Result<(), ResetError>>,
@@ -81,10 +83,8 @@ impl ResetError {
     }
 }
 
-async fn task_running(
-    task: &mut Option<ResetTask>,
-    epoch: u64,
-) -> Result<bool, ResourceControlError> {
+async fn task_running(task: &ResetTaskSlot, epoch: u64) -> Result<bool, ResourceControlError> {
+    let mut task = task.lock().await;
     let Some(current) = task.as_ref() else {
         return Ok(false);
     };
@@ -95,20 +95,8 @@ async fn task_running(
         return Ok(true);
     }
     if let Some(finished) = task.take() {
-        finished
-            .handle
-            .await
-            .context(JoinSnafu)
-            .inspect_err(|error| {
-                tracing::warn!(
-                    reset_epoch = finished.epoch,
-                    phase = "join",
-                    error_category = error.category(),
-                    "home reset background task unavailable"
-                );
-            })
-            .and_then(|result| result)
-            .map_err(ResetError::into_control)?;
+        drop(task);
+        join_task(finished.epoch, finished.handle).await?;
     }
     Ok(false)
 }
@@ -444,7 +432,7 @@ pub(crate) async fn recover(
     root: &Path,
     connection: &Connection,
     epoch: u64,
-    task: &mut Option<ResetTask>,
+    task: &ResetTaskSlot,
 ) -> Result<(), ResourceControlError> {
     super::require_epoch(epoch)?;
     if task_running(task, epoch).await? {
@@ -467,7 +455,7 @@ async fn recover_owned(
     connection: &Connection,
     epoch: u64,
     mutation: admission::MutationGuard,
-    task: &mut Option<ResetTask>,
+    task: &ResetTaskSlot,
     remove: impl FnOnce(&Path, u64) -> Result<(), ResourceControlError> + Send + 'static,
 ) -> Result<(), ResourceControlError> {
     let owned = require_epoch(root, epoch)?;
@@ -511,7 +499,8 @@ async fn recover_owned(
     if !super::mounted_generation(root, epoch)? {
         return Err(unavailable("Home mount recovery did not verify"));
     }
-    *task = Some(start_task(root, epoch, mutation, guard, remove)?);
+    let mut slot = task.lock().await;
+    *slot = Some(start_task(root, epoch, mutation, guard, remove)?);
     Ok(())
 }
 
@@ -520,7 +509,7 @@ pub(crate) async fn verify(
     connection: &Connection,
     epoch: u64,
     worked: &mut bool,
-    task: &mut Option<ResetTask>,
+    task: &ResetTaskSlot,
 ) -> Result<HomeResetProgress, ResourceControlError> {
     verify_with_removal(
         root,
@@ -538,7 +527,7 @@ async fn verify_with_removal(
     connection: &Connection,
     epoch: u64,
     worked: &mut bool,
-    task: &mut Option<ResetTask>,
+    task: &ResetTaskSlot,
     remove: impl FnOnce(&Path, u64) -> Result<(), ResourceControlError> + Send + 'static,
 ) -> Result<HomeResetProgress, ResourceControlError> {
     // GDM preparation holds the mutation lock while it waits for the desktop.
@@ -588,7 +577,8 @@ async fn verify_with_removal(
     {
         let guard =
             guard.ok_or_else(|| rejected("Home maintenance window has not been prepared"))?;
-        *task = Some(start_task(root, epoch, mutation, guard, remove)?);
+        let mut slot = task.lock().await;
+        *slot = Some(start_task(root, epoch, mutation, guard, remove)?);
         return Ok(HomeResetProgress {
             reset_epoch: epoch,
             phase: HomeResetPhase::InProgress,
@@ -628,7 +618,7 @@ pub(crate) async fn restore_home(
     root: &Path,
     connection: &Connection,
     observation: &mut RecoveryObservation,
-    task: &mut Option<ResetTask>,
+    task: &ResetTaskSlot,
 ) -> Result<(), ResourceControlError> {
     restore_with_removal(
         root,
@@ -644,12 +634,16 @@ async fn restore_with_removal(
     root: &Path,
     connection: &Connection,
     observation: &mut RecoveryObservation,
-    task: &mut Option<ResetTask>,
+    task: &ResetTaskSlot,
     remove: impl FnOnce(&Path, u64) -> Result<(), ResourceControlError> + Send + 'static,
 ) -> Result<(), ResourceControlError> {
-    if task.as_ref().and_then(ResetTask::progress).is_some()
-        && let Some(progress) = query(root)?
-    {
+    let running = task
+        .lock()
+        .await
+        .as_ref()
+        .and_then(ResetTask::progress)
+        .is_some();
+    if running && let Some(progress) = query(root)? {
         observation.action = Some(RecoveryAction::Resume);
         observation.reset_epoch = Some(progress.reset_epoch);
         if task_running(task, progress.reset_epoch).await? {
@@ -762,6 +756,7 @@ mod tests {
     #[tokio::test]
     async fn a_verified_marker_without_a_mount_is_not_ready_while_mutation_is_busy()
     -> Result<(), TestError> {
+        let task = ResetTaskSlot::default();
         let root = fixture()?;
         fs::create_dir_all(root.path().join("proc/self"))?;
         fs::write(root.path().join("proc/self/mountinfo"), "")?;
@@ -781,7 +776,7 @@ mod tests {
                 .build(),
         )?;
         assert!(matches!(
-            verify(root.path(), &connection, 7, &mut false, &mut None).await,
+            verify(root.path(), &connection, 7, &mut false, &task).await,
             Err(ResourceControlError::Unavailable(_))
         ));
         assert_eq!(
@@ -838,12 +833,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep the legacy completion checks across all entry points together"
-    )]
     async fn legacy_verified_cannot_bypass_any_entry_point_or_existing_permit()
     -> Result<(), TestError> {
+        let task = ResetTaskSlot::default();
         let root = verified_fixture()?;
         let (connection, _peer) = peer().await?;
         let waiting = GraphicalSession {
@@ -872,21 +864,17 @@ mod tests {
                 .is_err()
         );
         assert!(
-            verify(root.path(), &connection, 7, &mut false, &mut None)
+            verify(root.path(), &connection, 7, &mut false, &task)
                 .await
                 .is_err()
         );
-        assert!(
-            recover(root.path(), &connection, 7, &mut None)
-                .await
-                .is_err()
-        );
+        assert!(recover(root.path(), &connection, 7, &task).await.is_err());
         assert!(
             restore_home(
                 root.path(),
                 &connection,
                 &mut RecoveryObservation::default(),
-                &mut None
+                &task
             )
             .await
             .is_err()
@@ -916,21 +904,17 @@ mod tests {
                 .is_err()
         );
         assert!(
-            verify(root.path(), &connection, 7, &mut false, &mut None)
+            verify(root.path(), &connection, 7, &mut false, &task)
                 .await
                 .is_err()
         );
-        assert!(
-            recover(root.path(), &connection, 7, &mut None)
-                .await
-                .is_err()
-        );
+        assert!(recover(root.path(), &connection, 7, &task).await.is_err());
         assert!(
             restore_home(
                 root.path(),
                 &connection,
                 &mut RecoveryObservation::default(),
-                &mut None
+                &task
             )
             .await
             .is_err()
@@ -993,6 +977,7 @@ mod tests {
     #[tokio::test]
     async fn full_scope_replays_and_healthy_restart_never_drain_or_reclean_current_writes()
     -> Result<(), TestError> {
+        let task = ResetTaskSlot::default();
         let root = verified_fixture()?;
         let (connection, _peer) = peer().await?; // Deliberately no logind/cleanup services.
         super::super::write_state(root.path(), "cleanup-complete", "2\n7\n")?;
@@ -1007,17 +992,17 @@ mod tests {
             prepare(root.path(), &connection, 7, &waiting).await?;
             apply(root.path(), &connection, 7, &mut false).await?;
             assert_eq!(
-                verify(root.path(), &connection, 7, &mut false, &mut None)
+                verify(root.path(), &connection, 7, &mut false, &task)
                     .await?
                     .phase,
                 HomeResetPhase::Verified
             );
-            recover(root.path(), &connection, 7, &mut None).await?;
+            recover(root.path(), &connection, 7, &task).await?;
             restore_home(
                 root.path(),
                 &connection,
                 &mut RecoveryObservation::default(),
-                &mut None,
+                &task,
             )
             .await?;
             assert_eq!(
@@ -1039,7 +1024,7 @@ mod tests {
             maintaining: true,
         }
         .persist(root.path())?;
-        recover(root.path(), &connection, 7, &mut None).await?;
+        recover(root.path(), &connection, 7, &task).await?;
         assert!(Window::read(root.path())?.is_none());
         admission::require_open(root.path())?;
         assert_eq!(
@@ -1050,7 +1035,7 @@ mod tests {
         fs::write(root.path().join("etc/natsume/contest-reset-policy"), "2\n")?;
         assert!(admission::require_open(root.path()).is_err());
         assert!(
-            verify(root.path(), &connection, 7, &mut false, &mut None)
+            verify(root.path(), &connection, 7, &mut false, &task)
                 .await
                 .is_err()
         );
@@ -1066,10 +1051,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("proof: {e}"));
         admission::open(root.path()).unwrap_or_else(|e| panic!("permit: {e}"));
         let (connection, _peer) = peer().await.unwrap_or_else(|e| panic!("peer: {e}"));
-        let mut service = crate::PrivilegedService {
-            filesystem_root: root.path().to_owned(),
-            home_reset_task: None,
-        };
+        let service = crate::PrivilegedService::new(root.path());
         let capture = Capture::default();
         async {
             service
@@ -1175,10 +1157,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("progress: {e}"));
             }
             let capture = Capture::default();
-            let mut service = crate::PrivilegedService {
-                filesystem_root: root.path().to_owned(),
-                home_reset_task: None,
-            };
+            let service = crate::PrivilegedService::new(root.path());
             async {
                 let result = service.recover_local_home(&connection).await;
                 assert_eq!(result.is_ok(), action != "corrupt");
@@ -1320,9 +1299,14 @@ mod tests {
         Ok(root)
     }
 
-    async fn wait_for_task(task: Option<&ResetTask>) {
+    async fn wait_for_task(task: &ResetTaskSlot) {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while task.is_some_and(|task| !task.handle.is_finished()) {
+            while task
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|task| !task.handle.is_finished())
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -1386,13 +1370,13 @@ mod tests {
         let counter = Arc::clone(&calls);
         let (started, entered) = tokio::sync::oneshot::channel();
         let (release, blocked) = mpsc::channel();
-        let mut task = None;
+        let service = crate::PrivilegedService::new(root.path());
         let progress = verify_with_removal(
             root.path(),
             &helper,
             7,
             &mut false,
-            &mut task,
+            &service.state.home_reset_task,
             move |root, epoch| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let _sent = started.send(());
@@ -1405,11 +1389,10 @@ mod tests {
         entered
             .await
             .unwrap_or_else(|error| panic!("deletion did not start: {error}"));
-        let service = crate::PrivilegedService {
-            filesystem_root: root.path().to_owned(),
-            home_reset_task: task,
-        };
-        helper.object_server().at(PRIVILEGED1_PATH, service).await?;
+        helper
+            .object_server()
+            .at(PRIVILEGED1_PATH, service.clone())
+            .await?;
         let proxy = Privileged1Proxy::new(&client).await?;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let (left, right, query, ready) = tokio::join!(
@@ -1436,14 +1419,7 @@ mod tests {
         release
             .send(())
             .unwrap_or_else(|error| panic!("release deletion: {error}"));
-        let interface = helper
-            .object_server()
-            .interface::<_, crate::PrivilegedService>(PRIVILEGED1_PATH)
-            .await?;
-        {
-            let service = interface.get().await;
-            wait_for_task(service.home_reset_task.as_ref()).await;
-        }
+        wait_for_task(&service.state.home_reset_task).await;
         assert_eq!(
             proxy.verify_home_reset(7).await?.phase,
             HomeResetPhase::Verified
@@ -1464,12 +1440,12 @@ mod tests {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let mut observation = RecoveryObservation::default();
-        let mut task = None;
+        let task = ResetTaskSlot::default();
         restore_with_removal(
             root.path(),
             &connection,
             &mut observation,
-            &mut task,
+            &task,
             move |root, epoch| {
                 let _sent = entered.send(());
                 let _released = blocked.recv();
@@ -1487,7 +1463,7 @@ mod tests {
             query(root.path())?.map(|p| p.phase),
             Some(HomeResetPhase::InProgress)
         );
-        restore_home(root.path(), &connection, &mut observation, &mut task).await?;
+        restore_home(root.path(), &connection, &mut observation, &task).await?;
         let window = fs::read(super::super::state_directory(root.path()).join(WINDOW))?;
         Window {
             epoch: 8,
@@ -1498,7 +1474,7 @@ mod tests {
         .persist(root.path())?;
         super::super::write_progress(root.path(), 8, HomeResetPhase::InProgress)?;
         assert!(matches!(
-            restore_home(root.path(), &connection, &mut observation, &mut task).await,
+            restore_home(root.path(), &connection, &mut observation, &task).await,
             Err(ResourceControlError::Rejected(_))
         ));
         fs::write(
@@ -1509,9 +1485,9 @@ mod tests {
         release
             .send(())
             .unwrap_or_else(|error| panic!("release deletion: {error}"));
-        wait_for_task(task.as_ref()).await;
+        wait_for_task(&task).await;
         assert_eq!(
-            verify(root.path(), &connection, 7, &mut false, &mut task)
+            verify(root.path(), &connection, 7, &mut false, &task)
                 .await?
                 .phase,
             HomeResetPhase::Verified
@@ -1536,7 +1512,7 @@ mod tests {
                 root.path(),
                 &connection,
                 &mut RecoveryObservation::default(),
-                &mut None
+                &ResetTaskSlot::default()
             )
             .await
             .is_err()
@@ -1555,14 +1531,14 @@ mod tests {
     -> Result<(), TestError> {
         let root = pending_fixture(HomeResetPhase::Applied)?;
         let (connection, _peer) = maintenance_peer().await?;
-        let mut task = None;
+        let task = ResetTaskSlot::default();
         assert_eq!(
             verify_with_removal(
                 root.path(),
                 &connection,
                 7,
                 &mut false,
-                &mut task,
+                &task,
                 |root, _epoch| {
                     fs::remove_file(super::super::generation_directory(root, 6).join("upper/old"))
                         .map_err(|_| unavailable("fixture partial deletion failed"))?;
@@ -1573,7 +1549,7 @@ mod tests {
             .phase,
             HomeResetPhase::InProgress
         );
-        wait_for_task(task.as_ref()).await;
+        wait_for_task(&task).await;
         assert_eq!(
             query(root.path())?.map(|p| (p.reset_epoch, p.phase)),
             Some((7, HomeResetPhase::InProgress))
@@ -1587,14 +1563,14 @@ mod tests {
                 .exists()
         );
         assert!(matches!(
-            verify(root.path(), &connection, 7, &mut false, &mut task).await,
+            verify(root.path(), &connection, 7, &mut false, &task).await,
             Err(ResourceControlError::Unavailable(_))
         ));
-        assert!(task.is_none());
-        recover(root.path(), &connection, 7, &mut task).await?;
-        wait_for_task(task.as_ref()).await;
+        assert!(task.lock().await.is_none());
+        recover(root.path(), &connection, 7, &task).await?;
+        wait_for_task(&task).await;
         assert_eq!(
-            verify(root.path(), &connection, 7, &mut false, &mut task)
+            verify(root.path(), &connection, 7, &mut false, &task)
                 .await?
                 .phase,
             HomeResetPhase::Verified
@@ -1612,13 +1588,13 @@ mod tests {
     async fn lost_mount_after_removal_prevents_completion_publication() -> Result<(), TestError> {
         let root = pending_fixture(HomeResetPhase::Applied)?;
         let (connection, _peer) = maintenance_peer().await?;
-        let mut task = None;
+        let task = ResetTaskSlot::default();
         verify_with_removal(
             root.path(),
             &connection,
             7,
             &mut false,
-            &mut task,
+            &task,
             |root, epoch| {
                 super::super::remove_other_generations(root, epoch)?;
                 fs::write(root.join("proc/self/mountinfo"), "")
@@ -1626,7 +1602,7 @@ mod tests {
             },
         )
         .await?;
-        wait_for_task(task.as_ref()).await;
+        wait_for_task(&task).await;
         assert_eq!(
             query(root.path())?.map(|p| p.phase),
             Some(HomeResetPhase::InProgress)
@@ -1639,7 +1615,7 @@ mod tests {
                 .exists()
         );
         assert!(matches!(
-            verify(root.path(), &connection, 7, &mut false, &mut task).await,
+            verify(root.path(), &connection, 7, &mut false, &task).await,
             Err(ResourceControlError::Unavailable(_))
         ));
         Ok(())
@@ -1660,13 +1636,10 @@ mod tests {
                     )?;
                 }
                 let captured = fs::read(super::super::state_directory(root.path()).join(WINDOW))?;
-                let mut service = crate::PrivilegedService {
-                    filesystem_root: root.path().to_owned(),
-                    home_reset_task: None,
-                };
+                let service = crate::PrivilegedService::new(root.path());
                 service.recover_local_home(&connection).await?;
-                assert!(service.home_reset_task.is_some());
-                wait_for_task(service.home_reset_task.as_ref()).await;
+                assert!(service.state.home_reset_task.lock().await.is_some());
+                wait_for_task(&service.state.home_reset_task).await;
                 assert_eq!(
                     query(root.path())?.map(|p| (p.reset_epoch, p.phase)),
                     Some((7, HomeResetPhase::Verified))
@@ -1691,6 +1664,57 @@ mod tests {
         async fn list_sessions(&self) -> ListedSessions {
             std::future::pending().await
         }
+    }
+
+    #[tokio::test]
+    async fn home_queries_remain_responsive_during_recovery() -> Result<(), TestError> {
+        use natsume_workstation_ipc::{PRIVILEGED1_PATH, Privileged1Proxy};
+        use tokio::time::{Duration, timeout};
+
+        let root = pending_fixture(HomeResetPhase::Applied)?;
+        let permit = root.path().join("run/natsume-privileged/contest-permit");
+        fs::write(&permit, BOOT)?;
+        let (helper, client) = peer().await?;
+        client
+            .object_server()
+            .at("/org/freedesktop/login1", SilentLogind)
+            .await?;
+        let service = crate::PrivilegedService::new(root.path());
+        helper
+            .object_server()
+            .at(PRIVILEGED1_PATH, service.clone())
+            .await?;
+        let proxy = Privileged1Proxy::new(&client).await?;
+        let queries = async {
+            while permit.try_exists()? {
+                tokio::task::yield_now().await;
+            }
+            assert!(admission::mutation(root.path()).is_err());
+            assert!(proxy.has_home_reset_state().await?);
+            assert!(!proxy.is_home_ready().await?);
+            assert_eq!(
+                proxy
+                    .query_home_reset()
+                    .await?
+                    .map(|p| (p.reset_epoch, p.phase)),
+                Some((7, HomeResetPhase::Applied))
+            );
+            // Startup and D-Bus calls share the same mutation lock.
+            let mutation = service.configure_local_gateway("bad hostname");
+            assert!(
+                timeout(Duration::from_millis(50), mutation).await.is_err(),
+                "a second mutation ran during recovery"
+            );
+            Ok::<_, TestError>(())
+        };
+        tokio::select! {
+            result = proxy.recover_local_home() => panic!("recovery ended before queries: {result:?}"),
+            result = timeout(Duration::from_secs(2), queries) => {
+                let Ok(result) = result else { panic!("Home queries blocked behind recovery"); };
+                result?;
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1731,10 +1755,7 @@ mod tests {
         .p2p();
         let (_server, connection) =
             tokio::try_join!(server.build(), client.build()).unwrap_or_else(|e| panic!("bus: {e}"));
-        let mut service = crate::PrivilegedService {
-            filesystem_root: root.path().to_owned(),
-            home_reset_task: None,
-        };
+        let service = crate::PrivilegedService::new(root.path());
         let capture = Capture::default();
         async {
             assert!(matches!(service.recover_local_home(&connection).await, Err(ResourceControlError::Unavailable(_))));
