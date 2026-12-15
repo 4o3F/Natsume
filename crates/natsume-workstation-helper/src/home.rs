@@ -1,7 +1,7 @@
 use std::{
     ffi::{CString, OsStr},
-    fs::{self, File, OpenOptions},
-    io::{Read as _, Write as _},
+    fs::{self, File},
+    io::Read as _,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
@@ -14,6 +14,8 @@ use rustix::{
     fs::{Gid, Uid, chown},
     mount::{MountFlags, UnmountFlags, mount, unmount},
 };
+
+use crate::atomic_write::{self, Record};
 
 const TEMPLATE_RELATIVE_PATH: &str = "usr/lib/natsume/home-templates/current/lower";
 const STATE_RELATIVE_PATH: &str = "var/lib/natsume-privileged/home-reset";
@@ -274,25 +276,7 @@ fn write_progress(
 
 fn write_state(root: &Path, name: &str, encoded: &str) -> Result<(), ResourceControlError> {
     let directory = state_directory(root);
-    if directory_metadata(&directory).is_none() {
-        return Err(unavailable("Home reset progress cannot be persisted"));
-    }
-    let temporary = directory.join(format!("{name}.tmp"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    file.write_all(encoded.as_bytes())
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    file.sync_all()
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    fs::rename(temporary, directory.join(name))
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))?;
-    File::open(directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| unavailable("Home reset progress cannot be persisted"))
+    atomic_write::write(&directory.join(name), encoded.as_bytes(), Record::Home)
 }
 
 fn require_target_progress(
@@ -596,6 +580,21 @@ pub(super) mod tests {
             .unwrap_or_else(|error| panic!("Home reset state fixture failed: {error}"));
         fixture
     }
+    #[test]
+    fn state_publication_never_truncates_a_linked_temporary()
+    -> Result<(), super::cleanup::tests::TestError> {
+        let root = tempfile::tempdir()?;
+        let directory = state_directory(root.path());
+        fs::create_dir_all(&directory)?;
+        let outside = root.path().join("keep");
+        fs::write(&outside, "keep")?;
+        fs::hard_link(&outside, directory.join("progress.tmp"))?;
+        let result = super::write_state(root.path(), "progress", "7\nprepared\n");
+        assert_eq!(fs::read_to_string(outside)?, "keep");
+        assert!(result.is_err());
+        Ok(())
+    }
+
 
     #[test]
     fn prepared_upper_inherits_the_contestant_home_metadata() {

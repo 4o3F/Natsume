@@ -5,7 +5,11 @@ use natsume_workstation_ipc::{
 };
 use zbus::Connection;
 
-use crate::{admission, login, session};
+use crate::{
+    admission,
+    atomic_write::{self, Record},
+    login, session,
+};
 
 /// The Daemon supplies its current waiting presentation identity. Helper owns
 /// the per-boot ordering fence, so a healthy service restart cannot steal focus.
@@ -61,9 +65,6 @@ pub(crate) async fn prepare(
         return Ok(false);
     }
     session::activate(connection, root, SessionRole::Waiting, waiting).await?;
-    let temporary = marker.with_extension("pending");
-    fs::write(&temporary, boot)
-        .and_then(|()| fs::rename(temporary, marker))
-        .map_err(|_| session::unavailable("boot preparation cannot be recorded"))?;
+    atomic_write::write(&marker, boot.as_bytes(), Record::Marker)?;
     Ok(true)
 }

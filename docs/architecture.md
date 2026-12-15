@@ -658,7 +658,7 @@ Home reset 使用单调 `reset_epoch`：
 - Helper状态固定在root-owned的`/var/lib/natsume-privileged/home-reset`，Daemon不能重命名或替换其目录树；
 - reset 是切到 waiting、关闭 contest 登录入口、结束旧 contest、清 Home、由 GDM 重建 contest 的完整流程；正常 reset 保持 waiting 的 session/GNOME compositor/Agent 及 GDM 实例不变，允许 greeter、闪屏及短暂前台变化；
 - Helper 持有覆盖 Prepare/Apply/Verify/Recover 的 root-only 维护窗口。确认 waiting 可展示并激活后，先持久化 reset epoch、阶段和捕获的 contest boot/session，再撤销每次开机重建的 `/run/natsume-privileged/contest-permit` 许可；Prepare 负责结束捕获的比赛会话，不要求管理员另发 terminate；
-- 采用发行版 pam_exec 调用固定 Helper 门禁子命令，覆盖允许的 contest 图形登录栈的 auth/account/open_session。门禁在共享短锁内确认许可并原子登记 GDM worker 的 boot/PID/start-time；登记保留到精确 worker 退出，不因 pam_exec 返回或 close_session 提前删除；
+- 采用发行版 pam_exec 调用固定 Helper 门禁子命令，覆盖允许的 contest 图形登录栈的 auth/account/open_session。门禁在共享短锁内确认许可并原子登记 GDM worker 的 boot/PID/start-time。Helper 先同步临时文件，重命名后再同步登记目录。扫描登记时，只有持有排他锁的 Helper 才能清理写入中断留下的私有 `<pid>.pending` 文件。正式登记保留到对应 worker 退出，不因 pam_exec 返回或 close_session 提前删除。
 - Helper 关闭比赛登录许可、取消并排空登录事务，在同一文件排他锁内确认登记 worker、contest 会话、UID 进程、用户 manager 和 Home 占用均已消失。仅以 logind `GetUser` 返回的精确错误 `org.freedesktop.login1.NoSuchUser` 确认用户已最终退出并完成 `RemoveIPC`，其他 D-Bus 错误均保持比赛登录关闭；此后才允许普通卸载、清理或更换 Home。镜像设置 `UserStopDelaySec=0`，以满足现有 8 秒操作预算。取得 flock 后仍须核验上述条件；记录未知、损坏或操作超时时保持比赛登录关闭，禁止 force/lazy umount；
 - 移除旧的全局 home-ready/GDM 启动互锁，不停止 display-manager。waiting/greeter 不受 contest 门禁阻塞；双方禁用其他登录入口及 linger。只操作固定角色，不开放任意 unit 控制；
 - 当前 epoch 的宿主挂载和模板通过 Verify、完成进度 durable 后才允许 contest 登录；登录失败只重试桌面准备，不再次清空同一 generation。Home 完成与桌面/前台收敛独立上报，最终按最新 foreground_target 留在 waiting 或返回 contest；

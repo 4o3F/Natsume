@@ -1,7 +1,6 @@
 use std::{
     env,
     fs::{self, File},
-    io::Write as _,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
@@ -11,6 +10,7 @@ use procfs::process::Process;
 use rustix::fs::{Mode, OFlags};
 
 use crate::{
+    atomic_write::{self, Record},
     home,
     processes::{Identity, start_time},
     session::{account_name, read_boot_id, rejected, unavailable, valid_boot_id},
@@ -98,21 +98,11 @@ pub(crate) fn open(root: &Path) -> Result<(), ResourceControlError> {
     lock.try_lock()
         .map_err(|_| unavailable("contest admission is busy"))?;
     home::window::require_closed(root)?;
-    // This exclusive lock has no surviving publisher. Discard only its private
-    // unfinished temporary file, so a crash before rename can be recovered.
-    let pending = runtime(root).join(PERMIT).with_extension("pending");
-    match fs::symlink_metadata(&pending) {
-        Ok(metadata)
-            if metadata.is_file() && metadata.uid() == rustix::process::geteuid().as_raw() =>
-        {
-            fs::remove_file(pending)
-                .map_err(|_| unavailable("unfinished permission cannot be removed"))?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(_) => return Err(rejected("unfinished permission is unsafe")),
-        Err(_) => return Err(unavailable("unfinished permission cannot be inspected")),
-    }
-    write_atomic(&runtime(root).join(PERMIT), &read_boot_id(root)?)
+    atomic_write::write(
+        &runtime(root).join(PERMIT),
+        read_boot_id(root)?.as_bytes(),
+        Record::Marker,
+    )
 }
 
 pub(crate) fn require_open(root: &Path) -> Result<(), ResourceControlError> {
@@ -124,22 +114,6 @@ pub(crate) fn require_open(root: &Path) -> Result<(), ResourceControlError> {
         return Err(rejected("contest login permission is stale"));
     }
     Ok(())
-}
-
-fn write_atomic(path: &Path, value: &str) -> Result<(), ResourceControlError> {
-    let temporary = path.with_extension("pending");
-    let fd = rustix::fs::open(
-        &temporary,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(|_| unavailable("login admission record cannot be prepared"))?;
-    let mut file = File::from(fd);
-    file.write_all(value.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|_| unavailable("login admission record cannot be written"))?;
-    fs::rename(temporary, path)
-        .map_err(|_| unavailable("login admission record cannot be published"))
 }
 
 impl Worker {
@@ -169,6 +143,15 @@ fn live_workers(root: &Path) -> Result<Vec<Identity>, ResourceControlError> {
         .map_err(|_| unavailable("PAM worker registrations are unavailable"))?
     {
         let entry = entry.map_err(|_| unavailable("PAM worker registration is unavailable"))?;
+        let name = entry.file_name();
+        if let Some(pid) = name.to_str().and_then(|name| name.strip_suffix(".pending"))
+            && pid
+                .parse::<i32>()
+                .is_ok_and(|number| number > 1 && number.to_string() == pid)
+        {
+            atomic_write::discard_worker(&entry.path())?;
+            continue;
+        }
         let metadata = entry
             .file_type()
             .map_err(|_| unavailable("PAM worker registration is unavailable"))?;
@@ -178,7 +161,7 @@ fn live_workers(root: &Path) -> Result<Vec<Identity>, ResourceControlError> {
         let worker = fs::read_to_string(entry.path())
             .ok()
             .and_then(|value| Worker::parse(&value))
-            .filter(|worker| entry.file_name() == worker.pid.to_string().as_str())
+            .filter(|worker| name == worker.pid.to_string().as_str())
             .ok_or_else(|| rejected("PAM worker registration is invalid"))?;
         if worker.boot == boot && start_time(root, worker.pid)? == Some(worker.start) {
             live.push(Identity {
@@ -298,21 +281,22 @@ pub fn pam_gate() -> Result<(), ResourceControlError> {
     if rustix::process::getppid() != Some(parent) {
         return Err(rejected("PAM worker changed during admission"));
     }
-    write_atomic(
+    atomic_write::write(
         &runtime(root).join(WORKERS).join(worker.pid.to_string()),
-        &worker.encode(),
-    )?;
-    Ok(())
+        worker.encode().as_bytes(),
+        Record::Worker,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::cleanup::tests::TestError;
     use std::os::unix::fs::PermissionsExt as _;
 
     const BOOT: &str = "550e8400-e29b-41d4-a716-446655440000";
 
-    fn fixture() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+    fn fixture() -> Result<tempfile::TempDir, TestError> {
         let root = tempfile::tempdir()?;
         home::cleanup::tests::policy_fixture(root.path())?;
         for path in [runtime(root.path()), runtime(root.path()).join(WORKERS)] {
@@ -370,6 +354,69 @@ mod tests {
         fs::write(&record, "corrupt")?;
         assert!(maintenance(root.path()).is_err());
         assert!(record.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_worker_publication_is_recovered_only_under_exclusive_lock()
+    -> Result<(), TestError> {
+        let root = fixture()?;
+        let target = runtime(root.path()).join(WORKERS).join("123");
+        let pending = target.with_extension("pending");
+        let publisher = lock_file(root.path(), "contest-admission.lock")?;
+        publisher.try_lock_shared().map_err(std::io::Error::from)?;
+        fs::write(&pending, "partial")?;
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o600))?;
+        assert!(atomic_write::write(&target, b"other", Record::Worker).is_err());
+        assert_eq!(fs::read(&pending)?, b"partial");
+        assert!(maintenance(root.path()).is_err());
+        assert!(pending.exists());
+        drop(publisher);
+
+        let result = maintenance(root.path()).map(drop);
+        assert!(
+            result.is_ok(),
+            "abandoned worker record blocked maintenance: {result:?}"
+        );
+        assert!(!pending.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_preserves_invalid_or_linked_worker_temporaries() -> Result<(), TestError> {
+        let root = fixture()?;
+        let workers = runtime(root.path()).join(WORKERS);
+        for name in [
+            "1.pending",
+            "012.pending",
+            "bad.pending",
+            "12.pending.extra",
+            "12",
+        ] {
+            let path = workers.join(name);
+            fs::write(&path, "partial")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            assert!(maintenance(root.path()).is_err(), "accepted {name}");
+            assert_eq!(fs::read(&path)?, b"partial");
+            fs::remove_file(path)?;
+        }
+        let outside = root.path().join("keep");
+        fs::write(&outside, b"keep")?;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600))?;
+        let pending = workers.join("12.pending");
+        fs::write(&pending, b"not private")?;
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o644))?;
+        assert!(maintenance(root.path()).is_err());
+        assert_eq!(fs::read(&pending)?, b"not private");
+        fs::remove_file(&pending)?;
+        fs::hard_link(&outside, &pending)?;
+        assert!(maintenance(root.path()).is_err());
+        assert!(pending.exists());
+        fs::remove_file(&pending)?;
+        std::os::unix::fs::symlink(&outside, &pending)?;
+        assert!(maintenance(root.path()).is_err());
+        assert!(pending.is_symlink());
+        assert_eq!(fs::read(outside)?, b"keep");
         Ok(())
     }
 

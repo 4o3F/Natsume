@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 mod admission;
+mod atomic_write;
 mod boot;
 mod display;
 mod gateway;

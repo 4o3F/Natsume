@@ -1,13 +1,15 @@
 use std::{
     fmt::Write as _,
     fs::{self, File, Metadata},
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::Path,
 };
 
 use natsume_workstation_ipc::{ResourceControlError, is_canonical_gateway_hostname};
 use serde_json::{Map, Value, json};
+
+use crate::atomic_write::{self, Record};
 
 const HOSTS: &str = "etc/hosts";
 const POLICY: &str = "etc/firefox/policies/policies.json";
@@ -290,32 +292,11 @@ fn replace(
     metadata: Option<&Metadata>,
 ) -> Result<(), ResourceControlError> {
     parents(root, relative, true)?;
-    let path = root.join(relative);
-    let parent = path
-        .parent()
-        .ok_or_else(|| rejected(relative, "missing parent"))?;
-    let write = || -> io::Result<()> {
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".natsume-gateway-")
-            .tempfile_in(parent)?;
-        if let Some(meta) = metadata {
-            rustix::fs::fchown(
-                temporary.as_file(),
-                Some(rustix::process::Uid::from_raw(meta.uid())),
-                Some(rustix::process::Gid::from_raw(meta.gid())),
-            )?;
-        }
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(
-                metadata.map_or(0o644, Metadata::mode),
-            ))?;
-        temporary.write_all(content.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&path).map_err(|e| e.error)?;
-        File::open(parent)?.sync_all()
-    };
-    write().map_err(|e| unavailable(relative, &e))
+    atomic_write::write(
+        &root.join(relative),
+        content.as_bytes(),
+        Record::Gateway(metadata),
+    )
 }
 
 #[cfg(test)]

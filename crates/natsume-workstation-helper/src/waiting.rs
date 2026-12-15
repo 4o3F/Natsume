@@ -6,7 +6,11 @@ use natsume_workstation_ipc::{
 };
 use zbus::Connection;
 
-use crate::{admission, login, session};
+use crate::{
+    admission,
+    atomic_write::{self, Record},
+    login, session,
+};
 use session::{rejected, unavailable};
 
 const RECORD: &str = "run/natsume-privileged/waiting-recovery";
@@ -90,25 +94,19 @@ impl Recovery {
 
     fn persist(&self, root: &Path) -> Result<(), ResourceControlError> {
         let record = root.join(RECORD);
-        let temporary = record.with_extension("pending");
         let phase = match self.phase {
             Phase::Draining => "draining",
             Phase::Preparing => "preparing",
             Phase::Finished => "finished",
         };
         // Every writer holds the checked root-only runtime's mutation lock.
-        fs::write(
-            &temporary,
-            format!(
-                "1\n{}\n{}\n{phase}\n{}\n",
-                self.boot,
-                self.captured_id.as_deref().unwrap_or("-"),
-                self.started
-            ),
-        )
-        .and_then(|()| fs::File::open(&temporary)?.sync_all())
-        .and_then(|()| fs::rename(&temporary, &record))
-        .map_err(|_| unavailable("waiting recovery record cannot be persisted"))
+        let content = format!(
+            "1\n{}\n{}\n{phase}\n{}\n",
+            self.boot,
+            self.captured_id.as_deref().unwrap_or("-"),
+            self.started
+        );
+        atomic_write::write(&record, content.as_bytes(), Record::Marker)
     }
 }
 
@@ -216,11 +214,12 @@ async fn resume_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::cleanup::tests::TestError;
     use std::{error::Error, os::unix::fs::PermissionsExt as _};
 
     const BOOT: &str = "550e8400-e29b-41d4-a716-446655440000";
 
-    fn fixture() -> Result<tempfile::TempDir, Box<dyn Error>> {
+    fn fixture() -> Result<tempfile::TempDir, TestError> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("run/natsume-privileged"))?;
         fs::set_permissions(
@@ -231,6 +230,25 @@ mod tests {
         fs::write(root.path().join("proc/sys/kernel/random/boot_id"), BOOT)?;
         fs::write(root.path().join("proc/uptime"), "100.00 0.00\n")?;
         Ok(root)
+    }
+
+    #[test]
+    fn recovery_publication_never_writes_through_a_temporary_link() -> Result<(), TestError> {
+        let root = fixture()?;
+        let _mutation = admission::mutation(root.path())?;
+        let outside = root.path().join("keep");
+        fs::write(&outside, b"keep")?;
+        std::os::unix::fs::symlink(&outside, root.path().join(RECORD).with_extension("pending"))?;
+        let record = Recovery {
+            boot: BOOT.to_owned(),
+            captured_id: None,
+            phase: Phase::Draining,
+            started: 60,
+        };
+        let result = record.persist(root.path());
+        assert_eq!(fs::read_to_string(outside)?, "keep");
+        assert!(result.is_err());
+        Ok(())
     }
 
     #[test]
