@@ -632,9 +632,9 @@ UI 选择推进 revision 后，旧帧不再证明 readiness，但替换帧尚未
 
 Helper 仅接受固定角色和捕获的精确身份。登录通过固定的 gdm 身份单次入口，调用 GDM/libgdm 的 greeter API：创建或复用 greeter，选择镜像的 Wayland session entry，以固定 `gdm-contest`/`gdm-waiting` PAM 服务开始验证并请求启动桌面。调用者退出不影响由 GDM 管理的桌面；不接受任意账户、session entry、PAM 名或 unit，不直接启动 Xorg/GNOME，不修改 GDM/GNOME 程序或资源。
 
-开始认证前，固定 gdm 入口必须等待同一 seat0 Wayland greeter 的 GNOME 启动及 GDM 实际接收注册。Helper 的独立 system-bus observer 关联 RegisterSession 调用与成功回执，缓存仅对当前 boot、bus、GDM owner 和 greeter PID/start 有效；它不持有图形变更锁。固定 gdm UID 子进程核对 greeter 私有总线、SessionManager、原生 Wayland 输出/input 及精确前台，认证与启动前重复核对捕获身份。
+开始认证前，固定 gdm 入口必须等待同一 seat0 Wayland greeter 的 GNOME 启动及 GDM 实际接收注册。Helper 的独立 system-bus observer 关联 RegisterSession 调用与成功回执，缓存仅对当前 boot、bus、GDM owner 和 greeter PID/start 有效；它不持有图形变更锁。观察任务在 2 秒内依次建立查询连接和监控连接并完成 `BecomeMonitor` 调用，超时后重试。固定 gdm UID 子进程核对 greeter 私有总线、SessionManager、原生 Wayland 输出/input 及精确前台，认证与启动前重复核对捕获身份。
 
-整个准备由固定 root unit 在既有 40 秒内执行并记录阶段，退出或未知结果后重读真实会话。GDM 继续拥有 worker、display 和桌面；缺失注册回执不授权终止不明 greeter，也不能凭 SessionManager Running 提前开始登录。失败保留明确阶段和错误，有条件时返回 waiting；调用者退出不代表已开始的 GDM 登录被取消。
+固定 root unit 的准备时限为 40 秒。它先连接系统总线，再取得图形变更锁并重新核验对应角色的登录条件。建连、取锁和准备桌面共用前 35 秒，最后 5 秒用于在比赛登录失败时恢复 waiting。准备过程中记录各阶段，进程退出或结果未知时重读真实会话。GDM 继续拥有 worker、display 和桌面；缺失注册回执不授权终止不明 greeter，也不能凭 SessionManager Running 提前开始登录。失败保留明确阶段和错误，有条件时返回 waiting；调用者退出不代表已开始的 GDM 登录被取消。
 
 Registration 的既有失败事件与 prepare 结果事件附带 `registration_stage`、`registration_kind`、`registration_elapsed_us` 和 `registration_stage_elapsed_us`。阶段与分类使用固定值，区分 probe 不可用或错误、proof 缺失、缓存不匹配、GDM owner 缺失、重复 proof、身份不匹配和 greeter 替换。计时从进入 Registration 开始，在成功离开、失败或超时时冻结，两条事件复用冻结值；未进入 Registration 的路径省略计时字段。新增字段只包含固定分类和数值，轮询不增加事件。
 

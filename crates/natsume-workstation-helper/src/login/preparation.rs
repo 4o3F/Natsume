@@ -12,11 +12,12 @@ use natsume_workstation_ipc::{
     GraphicalSession, GraphicalSessionState, ResourceControlError, SessionRole,
 };
 use serde::{Deserialize, Serialize};
+use snafu::{ResultExt as _, Snafu};
 use std::{path::Path, process::Stdio};
 use tokio::{
     io::AsyncWriteExt as _,
     process::Command,
-    time::{Duration, Instant, sleep, timeout},
+    time::{Duration, Instant, sleep, timeout, timeout_at},
 };
 use zbus::Connection;
 
@@ -409,10 +410,10 @@ async fn prepare(
 }
 
 async fn prepare_attempt(
-    budget: Duration,
-    work: impl std::future::Future<Output = Result<(), ResourceControlError>>,
+    deadline: Instant,
+    work: impl Future<Output = Result<(), ResourceControlError>>,
 ) -> (Result<(), ResourceControlError>, bool) {
-    match timeout(budget, work).await {
+    match timeout_at(deadline, work).await {
         Ok(result) => (result, false),
         Err(_) => (
             Err(unavailable(
@@ -421,6 +422,39 @@ async fn prepare_attempt(
             true,
         ),
     }
+}
+
+#[derive(Debug, Snafu)]
+enum SetupError {
+    #[snafu(display("preparation_timeout: system bus or graphical mutation lock was not ready"))]
+    Deadline { source: tokio::time::error::Elapsed },
+    #[snafu(display("system bus is unavailable"))]
+    Bus { source: zbus::Error },
+    #[snafu(transparent)]
+    Admission { source: ResourceControlError },
+}
+
+async fn begin_preparation(
+    root: &Path,
+    role: SessionRole,
+    deadline: Instant,
+    connect: impl Future<Output = zbus::Result<Connection>>,
+) -> Result<(Connection, admission::MutationGuard), SetupError> {
+    timeout_at(deadline, async {
+        let connection = connect.await.context(BusSnafu)?;
+        let mutation = mutation_when_available(root).await?;
+        // Admission can change during either wait. Check it under the mutation lock.
+        match role {
+            SessionRole::Waiting => crate::waiting::require_login_allowed(root)?,
+            SessionRole::Contest => {
+                admission::require_open(root)?;
+                crate::home::require_template(root)?;
+            }
+        }
+        Ok((connection, mutation))
+    })
+    .await
+    .context(DeadlineSnafu)?
 }
 
 pub(super) async fn run(role: SessionRole) -> Result<(), ResourceControlError> {
@@ -432,18 +466,19 @@ pub(super) async fn run(role: SessionRole) -> Result<(), ResourceControlError> {
         if !rustix::process::geteuid().is_root() {
             return Err(rejected("session preparation requires root"));
         }
-        let begun = Instant::now();
-        let _mutation = mutation_when_available(Path::new("/")).await?;
-        if role == SessionRole::Waiting {
-            crate::waiting::require_login_allowed(Path::new("/"))?;
-        }
-        if role == SessionRole::Contest {
-            admission::require_open(Path::new("/"))?;
-            crate::home::require_template(Path::new("/"))?;
-        }
-        let connection = Connection::system()
-            .await
-            .map_err(|_| unavailable("system bus is unavailable"))?;
+        // Reserve the final five seconds for restoring waiting after a failed login.
+        let deadline = started + PREPARE_TIMEOUT;
+        let work_deadline = deadline - Duration::from_secs(5);
+        let (connection, _mutation) =
+            begin_preparation(Path::new("/"), role, work_deadline, Connection::system())
+                .await
+                .map_err(|error| {
+                    timed_out = matches!(error, SetupError::Deadline { .. });
+                    match error {
+                        SetupError::Admission { source } => source,
+                        _ => ResourceControlError::Unavailable(error.to_string()),
+                    }
+                })?;
         let boot = session::read_boot_id(Path::new("/"))?;
         let pid = i32::try_from(std::process::id())
             .map_err(|_| unavailable("preparation PID is invalid"))?;
@@ -461,17 +496,17 @@ pub(super) async fn run(role: SessionRole) -> Result<(), ResourceControlError> {
         state.record(Phase::Greeter)?;
         // Keep the owner alive during bounded cleanup; dropping the work future
         // alone does not prove that GDM cancelled an already-opened session.
-        let work = PREPARE_TIMEOUT
-            .saturating_sub(Duration::from_secs(5))
-            .saturating_sub(begun.elapsed());
         let prepare_started = Instant::now();
-        let (result, hit) =
-            prepare_attempt(work, prepare(&connection, &mut state, &mut registration)).await;
+        let (result, hit) = prepare_attempt(
+            work_deadline,
+            prepare(&connection, &mut state, &mut registration),
+        )
+        .await;
         registration.finish(Instant::now());
         prepare_us = Some(prepare_started.elapsed());
         timed_out = hit;
         if let Err(error) = &result {
-            registration.trace_incomplete(role, state.phase, error, begun.elapsed());
+            registration.trace_incomplete(role, state.phase, error, started.elapsed());
             state.record(Phase::Failed)?;
             if role == SessionRole::Contest {
                 let cleanup = async {
@@ -490,10 +525,7 @@ pub(super) async fn run(role: SessionRole) -> Result<(), ResourceControlError> {
                     }
                     Ok::<_, ResourceControlError>(())
                 };
-                if !matches!(
-                    timeout(PREPARE_TIMEOUT.saturating_sub(begun.elapsed()), cleanup).await,
-                    Ok(Ok(()))
-                ) {
+                if !matches!(timeout_at(deadline, cleanup).await, Ok(Ok(()))) {
                     tracing::warn!(
                         code = "waiting_restore_unconfirmed",
                         "Could not confirm waiting after preparation failure"
@@ -512,6 +544,7 @@ pub(super) async fn run(role: SessionRole) -> Result<(), ResourceControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::cleanup::tests::TestError;
     use crate::tests::{Record, Value};
     use std::{
         collections::BTreeMap,
@@ -522,6 +555,111 @@ mod tests {
         Layer,
         layer::{Context, SubscriberExt as _},
     };
+
+    fn preparation_root() -> Result<tempfile::TempDir, TestError> {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let root = tempfile::tempdir()?;
+        let runtime = root.path().join("run/natsume-privileged");
+        fs::create_dir_all(&runtime)?;
+        fs::set_permissions(runtime, fs::Permissions::from_mode(0o700))?;
+        Ok(root)
+    }
+
+    #[tokio::test]
+    async fn preparation_connects_without_holding_mutation() -> Result<(), TestError> {
+        let root = preparation_root()?;
+        let connect = async {
+            assert!(
+                admission::mutation(root.path()).is_ok(),
+                "bus handshake held the mutation guard"
+            );
+            Err(zbus::Error::Unsupported)
+        };
+        let result = begin_preparation(
+            root.path(),
+            SessionRole::Waiting,
+            Instant::now() + Duration::from_secs(2),
+            connect,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SetupError::Bus {
+                source: zbus::Error::Unsupported
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preparation_bounds_bus_handshake() -> Result<(), TestError> {
+        let root = preparation_root()?;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let setup = begin_preparation(
+            root.path(),
+            SessionRole::Waiting,
+            deadline,
+            std::future::pending(),
+        );
+        let result = timeout(Duration::from_secs(1), setup).await;
+        assert!(
+            matches!(result, Ok(Err(SetupError::Deadline { .. }))),
+            "bus handshake outlived the preparation budget"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preparation_lock_wait_respects_the_setup_deadline() -> Result<(), TestError> {
+        let root = preparation_root()?;
+        let _busy = admission::mutation(root.path())?;
+        let (socket, _peer) = zbus::connection::socket::Channel::pair();
+        let connect =
+            zbus::connection::Builder::authenticated_socket(socket, zbus::Guid::generate())
+                .p2p()
+                .build();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let setup = begin_preparation(root.path(), SessionRole::Waiting, deadline, connect);
+        assert!(matches!(
+            timeout(Duration::from_secs(1), setup).await,
+            Ok(Err(SetupError::Deadline { .. }))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preparation_rechecks_admission_after_connecting() -> Result<(), TestError> {
+        let root = preparation_root()?;
+        let (socket, _peer) = zbus::connection::socket::Channel::pair();
+        let connect = async {
+            std::fs::write(
+                root.path().join("run/natsume-privileged/waiting-recovery"),
+                "invalid",
+            )?;
+            zbus::connection::Builder::authenticated_socket(socket, zbus::Guid::generate())
+                .p2p()
+                .build()
+                .await
+        };
+        let result = begin_preparation(
+            root.path(),
+            SessionRole::Waiting,
+            Instant::now() + Duration::from_secs(2),
+            connect,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(SetupError::Admission {
+                    source: ResourceControlError::Rejected(_)
+                })
+            ),
+            "changed waiting admission was ignored"
+        );
+        let _released = admission::mutation(root.path())?;
+        Ok(())
+    }
 
     #[derive(Clone, Default)]
     struct RegistrationEvents(Arc<Mutex<Vec<Record>>>);
@@ -698,15 +836,15 @@ mod tests {
 
     #[tokio::test]
     async fn preparation_attempt_keeps_result_and_identifies_only_its_own_timeout() {
-        let (result, hit) = prepare_attempt(Duration::from_secs(40), async { Ok(()) }).await;
+        let deadline = Instant::now() + PREPARE_TIMEOUT;
+        let (result, hit) = prepare_attempt(deadline, async { Ok(()) }).await;
         assert!(result.is_ok());
         assert!(!hit);
-        let (result, hit) =
-            prepare_attempt(Duration::from_secs(40), async { Err(rejected("fixture")) }).await;
+        let (result, hit) = prepare_attempt(deadline, async { Err(rejected("fixture")) }).await;
         assert!(matches!(result, Err(ResourceControlError::Rejected(_))));
         assert!(!hit);
         let mut observation = RegistrationObservation::default();
-        let (result, hit) = prepare_attempt(Duration::from_millis(1), async {
+        let (result, hit) = prepare_attempt(Instant::now() + Duration::from_millis(1), async {
             let started = Instant::now();
             observation.enter(started);
             observation.start_stage("proof", started);

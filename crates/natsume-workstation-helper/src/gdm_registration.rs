@@ -9,8 +9,12 @@ use std::{
 use futures_util::StreamExt as _;
 use natsume_workstation_ipc::ResourceControlError;
 use serde::{Deserialize, Serialize};
+use snafu::{ResultExt as _, Snafu};
 use tokio::time::{Duration, Instant, sleep, timeout};
-use zbus::{Connection, MatchRule, Message, MessageStream, OwnedObjectPath, message::Type};
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, OwnedObjectPath, connection::Builder,
+    message::Type,
+};
 
 use crate::{
     processes, runtime,
@@ -279,29 +283,44 @@ fn accept_reply(pending: &Pending, message: &Message, context: &Context) -> bool
         && header.reply_serial().map(std::num::NonZeroU32::get) == Some(pending.serial)
 }
 
-async fn subscribe(
-    root: &Path,
-) -> Result<(Connection, MessageStream, Cache), ResourceControlError> {
-    let lookup = zbus::connection::Builder::system()
-        .method_timeout(CALL_TIMEOUT)
-        .build()
-        .await?;
-    let monitor = zbus::connection::Builder::system()
-        .max_queued(MONITOR_QUEUE_CAPACITY)
-        .build()
-        .await?;
+#[derive(Debug, Snafu)]
+enum ObserverError {
+    #[snafu(display("GDM registration subscription timed out"))]
+    SubscriptionTimeout { source: tokio::time::error::Elapsed },
+    #[snafu(context(false), display("GDM registration bus is unavailable"))]
+    Bus { source: zbus::Error },
+    #[snafu(transparent)]
+    Control { source: ResourceControlError },
+}
+
+async fn connect_monitor(
+    lookup: Builder<'_>,
+    monitor: Builder<'_>,
+) -> Result<(Connection, MessageStream), ObserverError> {
     let rules: Vec<MatchRule<'_>> = [
         "type='method_call',interface='org.gnome.DisplayManager.Manager',member='RegisterSession',path='/org/gnome/DisplayManager/Manager'",
         "type='method_return',sender='org.gnome.DisplayManager'",
         "type='error',sender='org.gnome.DisplayManager'",
         "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.gnome.DisplayManager'",
     ].into_iter().map(MatchRule::try_from).collect::<zbus::Result<_>>()?;
-    let stream = MessageStream::from(&monitor);
-    zbus::fdo::MonitoringProxy::new(&monitor)
-        .await?
-        .become_monitor(&rules, 0)
-        .await
-        .map_err(zbus::Error::from)?;
+    // The connection's method timeout starts after the bus handshake.
+    timeout(CALL_TIMEOUT, async {
+        let lookup = lookup.method_timeout(CALL_TIMEOUT).build().await?;
+        let monitor = monitor.max_queued(MONITOR_QUEUE_CAPACITY).build().await?;
+        let stream = MessageStream::from(&monitor);
+        zbus::fdo::MonitoringProxy::new(&monitor)
+            .await?
+            .become_monitor(&rules, 0)
+            .await
+            .map_err(zbus::Error::from)?;
+        Ok((lookup, stream))
+    })
+    .await
+    .context(SubscriptionTimeoutSnafu)?
+}
+
+async fn subscribe(root: &Path) -> Result<(Connection, MessageStream, Cache), ObserverError> {
+    let (lookup, stream) = connect_monitor(Builder::system(), Builder::system()).await?;
     let now = current_context(root, &lookup).await?;
     let pid = std::process::id()
         .try_into()
@@ -334,7 +353,7 @@ async fn subscribe(
     Ok((lookup, stream, cache))
 }
 
-async fn observe_once(root: &Path, outage: &mut bool) -> Result<(), ResourceControlError> {
+async fn observe_once(root: &Path, outage: &mut bool) -> Result<(), ObserverError> {
     let (lookup, mut stream, mut cache) = subscribe(root).await?;
     *outage = false;
     let mut pending: Vec<Pending> = Vec::new();
@@ -403,7 +422,7 @@ async fn observe_once(root: &Path, outage: &mut bool) -> Result<(), ResourceCont
             }
         }
     }
-    Err(unavailable("GDM registration monitor disconnected"))
+    Err(unavailable("GDM registration monitor disconnected").into())
 }
 
 pub(crate) async fn observe(root: PathBuf) {
@@ -428,7 +447,7 @@ pub(crate) async fn observe(root: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snafu::Snafu;
+    use zbus::connection::socket::Channel;
 
     #[derive(Debug, Snafu)]
     enum TestError {
@@ -437,9 +456,70 @@ mod tests {
         #[snafu(context(false))]
         Control { source: ResourceControlError },
         #[snafu(context(false))]
+        Bus { source: zbus::Error },
+        #[snafu(context(false))]
         Pid { source: std::num::TryFromIntError },
         #[snafu(display("test process birth time is missing"))]
         MissingProcess,
+    }
+
+    fn connected_pair() -> (Builder<'static>, Builder<'static>) {
+        let (left, right) = Channel::pair();
+        let guid = zbus::Guid::generate();
+        (
+            Builder::authenticated_socket(left, guid.clone()).p2p(),
+            Builder::authenticated_socket(right, guid).p2p(),
+        )
+    }
+
+    #[tokio::test]
+    async fn subscription_bounds_lookup_handshake() -> Result<(), TestError> {
+        let (lookup, _silent) = std::os::unix::net::UnixStream::pair()?;
+        let (monitor, _peer) = connected_pair();
+        let setup = connect_monitor(Builder::unix_stream(lookup), monitor);
+        let result = timeout(CALL_TIMEOUT + Duration::from_secs(1), setup).await;
+        assert!(
+            matches!(result, Ok(Err(ObserverError::SubscriptionTimeout { .. }))),
+            "lookup handshake outlived the setup deadline"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscription_bounds_monitor_handshake() -> Result<(), TestError> {
+        let (lookup, _peer) = connected_pair();
+        let (monitor, _silent) = std::os::unix::net::UnixStream::pair()?;
+        let setup = connect_monitor(lookup, Builder::unix_stream(monitor));
+        let result = timeout(CALL_TIMEOUT + Duration::from_secs(1), setup).await;
+        assert!(
+            matches!(result, Ok(Err(ObserverError::SubscriptionTimeout { .. }))),
+            "monitor handshake outlived the setup deadline"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscription_bounds_become_monitor() -> Result<(), TestError> {
+        let (lookup, _peer) = connected_pair();
+        let (monitor, bus) = connected_pair();
+        let mut calls = bus.build_message_stream().await?;
+        let setup = connect_monitor(lookup, monitor);
+        let (call, result) = tokio::join!(
+            timeout(CALL_TIMEOUT, calls.next()),
+            timeout(CALL_TIMEOUT + Duration::from_secs(1), setup),
+        );
+        let Ok(Some(call)) = call else {
+            panic!("no monitor registration request");
+        };
+        assert_eq!(
+            call?.header().member().map(zbus::names::MemberName::as_str),
+            Some("BecomeMonitor")
+        );
+        assert!(
+            matches!(result, Ok(Err(ObserverError::SubscriptionTimeout { .. }))),
+            "BecomeMonitor outlived the setup deadline"
+        );
+        Ok(())
     }
 
     fn context() -> Context {
