@@ -7,7 +7,7 @@ settings:
 overrides:
   brace-expansion@>=1.0.0 <2.0.0: 5.1.5
   brace-expansion@>=2.0.0 <3.0.0: 5.1.6
-  brace-expansion@>=5.0.0 <6.0.0: 5.1.5
+  brace-expansion@>=5.0.0 <6.0.0: 5.1.6
   js-yaml@>=4.0.0 <5.0.0: 5.6.0
   nanoid@>=3.0.0 <4.0.0: 6.0.2
   undici@>=7.0.0 <8.0.0: 8.14.1
@@ -1328,8 +1328,8 @@ packages:
     engines: {node: '>=6.0.0'}
     hasBin: true
 
-  brace-expansion@5.1.5:
-    resolution: {integrity: sha512-+yXzsV+RwvCAGqV8W0WILg2cuoFtwpbbgup8JMlffopXf4sr/IJIewUK3tzaoO7oapMGKT4OEBFOh6bvxIy3rA==}
+  brace-expansion@5.1.6:
+    resolution: {integrity: sha512-5lEFQ+l0ycwynRkc7f9Cny32Pe2tmBvE2G7qtlXR+bFo270j9N0v5pUDuJQDzbzFPwVjEEijs70FMeAnv4bsSw==}
     engines: {node: 20 || >=22}
 
   browserslist@4.29.6:
@@ -3085,7 +3085,7 @@ snapshots:
 
   baseline-browser-mapping@2.11.45: {}
 
-  brace-expansion@5.1.5:
+  brace-expansion@5.1.6:
     dependencies:
       balanced-match: 4.0.4
 
@@ -3404,7 +3404,7 @@ snapshots:
   minimatch@11.0.17:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.8
-      brace-expansion: 5.1.5
+      brace-expansion: 5.1.6
 
   ms@2.1.3: {}
 
