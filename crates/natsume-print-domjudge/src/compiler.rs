@@ -163,7 +163,13 @@ mod tests {
         }))
     }
 
+    /// Serializes the fake-compiler tests. A concurrent test's fork can inherit
+    /// another test's still-open write descriptor for its fresh script, making
+    /// that script's exec fail with ETXTBSY.
+    static CHILD_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn child_cleanup(cancel: bool, whole_deadline: bool) -> TestResult {
+        let _serial = CHILD_TESTS.lock().await;
         let root = tempfile::tempdir()?;
         let marker = root.path().join("child");
         let compiler = root.path().join("compiler");
@@ -201,11 +207,15 @@ mod tests {
             .await
         });
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !marker.exists() {
+            while !marker.exists() && !handle.is_finished() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
         .await?;
+        if !marker.exists() {
+            let early = handle.await?.err();
+            return Err(format!("compile ended before the child started: {early:?}").into());
+        }
         let child = std::fs::read_to_string(&marker)?;
         let mut lines = child.lines();
         let pid = lines.next().ok_or("pid missing")?;
