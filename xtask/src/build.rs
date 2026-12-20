@@ -231,7 +231,10 @@ fn test_rust(cargo: impl Fn() -> Command, mut packages: Vec<&str>) -> Result<(),
     Ok(())
 }
 
-fn temporary_directory(workspace: &Workspace, prefix: &str) -> Result<TempDir, ReadinessError> {
+pub(crate) fn temporary_directory(
+    workspace: &Workspace,
+    prefix: &str,
+) -> Result<TempDir, ReadinessError> {
     let work = workspace.work();
     fs::create_dir_all(&work).context(WriteSnafu { path: &work })?;
     Builder::new()

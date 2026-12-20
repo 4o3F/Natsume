@@ -314,6 +314,29 @@ fn shared_crates_follow_package_crates_without_nextest() -> Result<(), TestError
 
 #[cfg(target_os = "linux")]
 #[test]
+fn package_tests_retain_doctests_and_preparation_requires_the_native_host() -> Result<(), TestError>
+{
+    let (_directory, workspace) = fixture(&[Target::Rust])?;
+    run(&workspace, "test", &["print-domjudge"], 0)?;
+    assert_eq!(
+        calls(&workspace)?,
+        "cargo test -p natsume-print-domjudge --all-features --frozen\n"
+    );
+    fs::remove_file(workspace.root.join("calls.log"))?;
+    let log = common::run(
+        &mut common::command(&workspace, "prepare", &["print-client"]),
+        1,
+    )?;
+    assert!(
+        log.contains("print-client requires windows; host is linux"),
+        "{log}"
+    );
+    assert!(!workspace.root.join("calls.log").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn package_builds_select_binaries_and_only_server_implies_web() -> Result<(), TestError> {
     let (_directory, workspace) = fixture(&[Target::Rust])?;
     run(&workspace, "build", &["print-domjudge"], 0)?;

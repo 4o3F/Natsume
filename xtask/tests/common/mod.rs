@@ -18,6 +18,10 @@ pub enum TestError {
     #[snafu(context(false))]
     Json { source: serde_json::Error },
     #[snafu(context(false))]
+    Yaml {
+        source: serde_saphyr::DeserializeError,
+    },
+    #[snafu(context(false))]
     Readiness { source: ReadinessError },
     #[snafu(context(false))]
     NotReady { source: NotPrepared },
@@ -99,7 +103,10 @@ pub fn command(workspace: &Workspace, task: &str, args: &[&str]) -> Command {
             format!("{}/bin:/usr/bin:/bin", workspace.root.display()),
         )
         .env_remove("ARCH")
-        .env_remove("RUST_RELEASE_DIR");
+        .env_remove("RUST_RELEASE_DIR")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("NATSUME_PACKAGE_OUTPUT")
+        .env_remove("VERSION");
     command
 }
 

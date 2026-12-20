@@ -1,5 +1,6 @@
 use std::{error::Error as _, fs, io, process::Command};
 
+use serde::Deserialize;
 use snafu::{OptionExt as _, Snafu};
 use tempfile::{TempDir, tempdir};
 
@@ -8,8 +9,8 @@ use crate::{
     process::{RunError, Stdout, run},
     readiness::{Manifest, NotPrepared, ReadinessError, sha256},
     targets::{
-        AssetName, Platform, SelectionError, Target, changed_rust_arguments, packages_for,
-        rust_arguments, selection, shared_rust_crates,
+        AssetName, PACKAGE_TARGETS, Platform, SelectionError, Target, changed_rust_arguments,
+        packages_for, rust_arguments, selection, shared_rust_crates,
     },
 };
 
@@ -19,6 +20,8 @@ enum TestError {
     Fixture { source: io::Error },
     #[snafu(context(false))]
     Json { source: serde_json::Error },
+    #[snafu(context(false))]
+    Toml { source: toml::de::Error },
     #[snafu(context(false))]
     Selection { source: SelectionError },
     #[snafu(context(false))]
@@ -111,6 +114,50 @@ fn shared_crates_are_checked_outside_their_delivery_host() {
         ]
     );
     assert_eq!(shared_rust_crates(Platform::Windows), Vec::<&str>::new());
+    for name in ["natsume-workstation-protocol", "natsume-workstation-ipc"] {
+        assert!(
+            Target::Client
+                .package()
+                .is_some_and(|client| client.crates.contains(&name)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn each_workspace_crate_except_xtask_has_exactly_one_package_owner() -> Result<(), TestError> {
+    #[derive(Deserialize)]
+    struct Root {
+        workspace: Members,
+    }
+    #[derive(Deserialize)]
+    struct Members {
+        members: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        package: Crate,
+    }
+    #[derive(Deserialize)]
+    struct Crate {
+        name: String,
+    }
+
+    let root = Workspace::discover().root;
+    let manifest: Root = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
+    for member in manifest.workspace.members {
+        if member == "xtask" {
+            continue;
+        }
+        let manifest: Manifest =
+            toml::from_str(&fs::read_to_string(root.join(member).join("Cargo.toml"))?)?;
+        let name = manifest.package.name;
+        let owners = PACKAGE_TARGETS
+            .iter()
+            .filter(|target| target.crates.contains(&name.as_str()));
+        assert_eq!(owners.count(), 1, "{name}");
+    }
+    Ok(())
 }
 
 #[test]

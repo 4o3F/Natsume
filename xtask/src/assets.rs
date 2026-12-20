@@ -131,13 +131,13 @@ fn download(workspace: &Workspace, asset: &Asset) -> Result<PathBuf, AssetError>
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<(), ReadinessError> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<(), ReadinessError> {
     use std::os::unix::fs::PermissionsExt as _;
 
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).context(WriteSnafu { path })
 }
 
-fn copy(from: &Path, to: &Path) -> Result<(), AssetError> {
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), AssetError> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).context(WriteSnafu { path: parent })?;
     }

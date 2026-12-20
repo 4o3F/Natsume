@@ -4,9 +4,12 @@ use std::{borrow::Cow, env, ffi::OsStr, path::PathBuf};
 
 pub mod assets;
 pub mod build;
+pub mod native_deps;
+pub mod package;
 pub mod prepare;
 pub mod process;
 pub mod readiness;
+pub mod release;
 pub mod targets;
 
 /// Repository paths shared by build tasks.

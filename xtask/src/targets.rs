@@ -310,11 +310,15 @@ pub fn selection(args: &[&str], platform: Platform) -> Result<Vec<Target>, Selec
 /// Cargo arguments for workspace checks, including all entry points on Windows.
 #[must_use]
 pub fn rust_arguments(platform: Platform) -> Vec<&'static str> {
+    rust_arguments_for(platform, PACKAGE_TARGETS)
+}
+
+fn rust_arguments_for(platform: Platform, packages: &[PackageDefinition]) -> Vec<&'static str> {
     let mut args = vec!["--workspace"];
     if platform == Platform::Windows {
         return args;
     }
-    for package in PACKAGE_TARGETS {
+    for package in packages {
         if !package.rust_platforms.contains(&platform) {
             args.extend(package.crates.iter().flat_map(|&name| ["--exclude", name]));
         }
@@ -343,4 +347,27 @@ pub fn changed_rust_arguments<'a>(files: &[&'a str], platform: Platform) -> Vec<
         }
     }
     crates.into_iter().flat_map(|name| ["-p", name]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PACKAGE_TARGETS, PackageDefinition, Platform, rust_arguments, rust_arguments_for};
+
+    #[test]
+    fn windows_only_crates_are_excluded_only_from_linux_workspace_checks() {
+        let mut packages = PACKAGE_TARGETS.to_vec();
+        packages.push(PackageDefinition {
+            platform: Platform::Windows,
+            rust_platforms: &[Platform::Windows],
+            crates: &["future-windows-client"],
+            ..packages[0]
+        });
+        let mut linux = rust_arguments(Platform::Linux);
+        linux.extend(["--exclude", "future-windows-client"]);
+        assert_eq!(rust_arguments_for(Platform::Linux, &packages), linux);
+        assert_eq!(
+            rust_arguments_for(Platform::Windows, &packages),
+            ["--workspace"]
+        );
+    }
 }
