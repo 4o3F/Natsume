@@ -35,9 +35,9 @@ pub type Manifest = BTreeMap<AssetName, Asset>;
 /// A preparation input or its recorded fingerprint could not be used.
 #[derive(Debug, Snafu)]
 pub enum ReadinessError {
-    #[snafu(display("Could not read {}", display_value(path.as_os_str())))]
+    #[snafu(visibility(pub(crate)), display("Could not read {}", display_value(path.as_os_str())))]
     Read { path: PathBuf, source: io::Error },
-    #[snafu(display("Could not write {}", display_value(path.as_os_str())))]
+    #[snafu(visibility(pub(crate)), display("Could not write {}", display_value(path.as_os_str())))]
     Write { path: PathBuf, source: io::Error },
     #[snafu(display("Could not parse {}", display_value(path.as_os_str())))]
     ParseManifest {
@@ -63,6 +63,13 @@ pub enum ReadinessError {
 pub struct NotPrepared {
     target: Target,
     source: ReadinessError,
+}
+
+pub(crate) fn manifest_asset(
+    manifest: &Manifest,
+    name: AssetName,
+) -> Result<&Asset, ReadinessError> {
+    manifest.get(&name).context(MissingAssetSnafu { name })
 }
 
 /// Computes the lowercase SHA-256 digest without buffering the entire file.
@@ -153,7 +160,7 @@ impl Workspace {
         if !assets.is_empty() {
             let manifest = self.manifest()?;
             for &name in assets {
-                let asset = manifest.get(&name).context(MissingAssetSnafu { name })?;
+                let asset = manifest_asset(&manifest, name)?;
                 hash.update(format!("{name}\0"));
                 hash.update(serde_json::to_vec(asset).context(SerializeSnafu { target })?);
                 hash.update([0]);
