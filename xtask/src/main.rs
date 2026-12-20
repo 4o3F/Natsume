@@ -5,6 +5,7 @@ use clap::{
     error::{ContextKind, ErrorKind},
 };
 use snafu::{ChainCompat, IntoError as _, Snafu};
+use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use xtask::{
     Workspace,
     build::{self, Action, BuildError},
@@ -13,6 +14,8 @@ use xtask::{
     prepare::{PrepareError, prepare},
     release::{self, ReleaseError},
 };
+
+mod bench;
 
 #[derive(Parser)]
 #[command(
@@ -23,6 +26,9 @@ use xtask::{
 enum Task {
     /// Show the available workspace tasks.
     Help,
+    /// Analyze benchmark journals and check anonymized datasets.
+    #[command(subcommand)]
+    Bench(bench::Command),
     /// Fetch locked dependencies and prepare package assets.
     Prepare {
         /// Targets to prepare (default: all targets for this host).
@@ -87,6 +93,8 @@ enum Release {
 
 #[derive(Debug, Snafu)]
 enum TaskError {
+    #[snafu(transparent)]
+    Bench { source: bench::Error },
     #[snafu(display("{message}"))]
     Arguments {
         message: String,
@@ -106,7 +114,11 @@ enum TaskError {
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_writer(io::stderr)
+        .with_writer(
+            io::stdout
+                .with_filter(|metadata| metadata.target() == "bench_result")
+                .or_else(io::stderr),
+        )
         .with_ansi(false)
         .without_time()
         .with_target(false)
@@ -150,16 +162,25 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(TaskError::Bench { source }) => {
+            // Journal parse errors can contain private input, including in their sources.
+            source.report();
+            ExitCode::FAILURE
+        }
         Err(error) => failed(name, &error),
     }
 }
 
 fn arguments(task: &str) -> Vec<OsString> {
     let mut raw = env::args_os().peekable();
-    let command_len = if task == "release" { 3 } else { 2 };
+    let command_len = if matches!(task, "release" | "bench") {
+        3
+    } else {
+        2
+    };
     let mut args: Vec<_> = raw.by_ref().take(command_len).collect();
-    if matches!(task, "native-deps" | "release") {
-        // Both commands take only positional arguments, including a literal `--`.
+    if matches!(task, "native-deps" | "release" | "bench") {
+        // Preserve positional arguments and benchmark flags, including a literal `--`.
         args.push("--".into());
     } else if task == "package" {
         // Only literal booleans after --ci are values. Other words are targets.
@@ -189,6 +210,7 @@ fn execute(task: Task) -> Result<(), TaskError> {
     let workspace = Workspace::discover();
     match task {
         Task::Help => tracing::info!("{}", Task::command().render_help()),
+        Task::Bench(command) => bench::run(command)?,
         Task::Prepare { targets } => prepare(&workspace, &args(&targets))?,
         Task::Check {
             changed: Some(files),
