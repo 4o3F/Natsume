@@ -165,7 +165,7 @@ cargo test -p natsume-photo-client --lib capture_session::integration_tests --lo
 
 现有 Windows 自动化覆盖名单验证、工作区重开及事务回滚、资源校验、组锁定、重复/旧回调、原生文件通知、分段写入、归档失败重试、监控目录恢复和重启残留，也覆盖成品文件发布失败、确认事务回滚、补拍保护、取消等待、重复确认及共享引用校验。测试使用临时目录和虚构名单，不需要真实相机，不修改正式摄影资料。真实相机、实际展示确认、物理断电和批量性能尚未验收。
 
-仓库统一预提交入口为 `prek run --all-files`。它覆盖整个 Natsume，本包测试通过不能代替全仓检查。当前 Windows `photo-client` 构建/打包目标和 CI 已接入，具体包定义见 [`tools/process.ts`](../../tools/process.ts)。
+在仓库根目录运行 `prek run --all-files` 检查所有默认钩子，运行 `prek run --all-files --hook-stage manual` 执行工作区 Clippy、Rust 测试和 Web 测试。Windows 的 `photo-client` 构建和打包目标定义见 [`xtask/src/targets.rs`](../../xtask/src/targets.rs)。
 
 ## 代码组织与文档维护
 

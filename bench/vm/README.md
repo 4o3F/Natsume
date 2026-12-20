@@ -4,7 +4,7 @@
 
 ## 前提与目录
 
-工作站需要 Python 3.12、POSIX sh、OpenSSH、ShellCheck，以及构建 Natsume 所需的 Deno/Rust/Web 工具链。A 需要独立的实验 Server、有效的 TLS/CA、合成名单与校徽；首次 bootstrap 需要 expect 和 OpenSSL。B 需要 Ubuntu noble 对应的 QEMU/KVM、qemu-utils、OVMF、numactl、Python 3.12、root 权限和足够的磁盘空间。CPUSET、NUMA 节点和 OVMF 路径须按 B 的实际硬件填写。
+工作站需要 Python 3.12、POSIX sh、OpenSSH、ShellCheck，以及构建 Natsume 和运行 `cargo xtask bench` 所需的 Rust 和 Web 工具链。A 需要独立的实验 Server、有效的 TLS/CA、合成名单与校徽；首次 bootstrap 需要 expect 和 OpenSSL。B 需要 Ubuntu noble 对应的 QEMU/KVM、qemu-utils、OVMF、numactl、Python 3.12、root 权限和足够的磁盘空间。CPUSET、NUMA 节点和 OVMF 路径须按 B 的实际硬件填写。
 
 所有 SSH 使用 `BatchMode=yes`、`StrictHostKeyChecking=yes`、`UpdateHostKeys=no`、`ForwardAgent=no`。操作前通过自己的管理流程建立并核对主机信任；脚本不接受未知主机密钥，不转发 SSH agent。A、B 与 guest 均启用时间同步；冷启动可能发生 UTC 校准，单 boot 内优先使用 monotonic 时间。
 

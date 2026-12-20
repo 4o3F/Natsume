@@ -14,7 +14,8 @@ members = [
   "crates/natsume-workstation-ipc",
   "crates/natsume-print-protocol",
   "crates/natsume-print-domjudge",
-  "crates/natsume-print-client"
+  "crates/natsume-print-client",
+  "xtask"
 ]
 default-members = [
   "crates/natsume-photo-client/backend",

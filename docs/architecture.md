@@ -22,7 +22,7 @@
 | Device Control `error_code` 字段与开放token语法 | `crates/natsume-workstation-protocol/proto/*.proto` 与 `crates/natsume-workstation-protocol` |
 | HTTP公开错误码与status映射 | Server HTTP adapter 与实际 HTTP 测试 |
 | 本地IPC typed失败 | `crates/natsume-workstation-ipc` 与各IPC adapter |
-| 构建、依赖和发布版本 | Cargo、pnpm、Deno 配置、工具版本清单、打包配置与 lockfile |
+| 构建、依赖和发布版本 | `xtask/`、Cargo 和 pnpm 配置、工具版本清单、打包配置与锁文件 |
 
 当前 workspace 索引见 [crates/README.md](../crates/README.md)。XLSX 解析、输入类型和模板归 Server Import 内部，学校 Logo 文件与图像处理归 Server Contest 内部。
 
@@ -35,7 +35,7 @@
 5. 既有 V2 预发布 flag day 的字段删除、编号压紧规则只适用于该基线，不构成后续平台扩展修改已部署协议或丢弃数据的授权。
 6. 历史 flag day 的中间提交不得进入部署包或形成双协议、双 authority、双 schema fallback；后续平台工作包须独立可审阅、可验证，保留现有运行契约。
 
-HTTP DTO 使用 `#[derive(specta::Type)]` 自动收集并导出 TypeScript，不集中维护类型注册表，也不维护平行的 OpenAPI 文档。导出入口为 `export-typescript`，`deno task api` 生成并格式化 Web 类型，CI 检查重新生成的差异。HTTP 方法、路径、认证、状态码和业务校验由实际 adapter 与 HTTP 测试约束；Web 使用明确的具名 HTTP 调用函数，生成类型不承担路由生成或运行时校验。Specta 自动收集需要宏生成的 `unsafe` 初始化函数，Server 仅允许这项生成代码例外，Server 手写 `unsafe` 仍禁止；Windows 打印端仅在 `natsume-print-client/src/backend/` 内允许经隔离、标明安全条件的必要原生接口调用，其他模块继续遵守 workspace 的禁止规则。
+HTTP DTO 使用 `#[derive(specta::Type)]` 自动收集并导出 TypeScript，不集中维护类型注册表，也不维护平行的 OpenAPI 文档。导出入口为 `export-typescript`，`cargo xtask api` 生成并格式化 Web 类型，CI 检查重新生成的差异。HTTP 方法、路径、认证、状态码和业务校验由实际 adapter 与 HTTP 测试约束；Web 使用明确的具名 HTTP 调用函数，生成类型不承担路由生成或运行时校验。Specta 自动收集需要宏生成的 `unsafe` 初始化函数，Server 仅允许这项生成代码例外，Server 手写 `unsafe` 仍禁止；Windows 打印端仅在 `natsume-print-client/src/backend/` 内允许经隔离、标明安全条件的必要原生接口调用，其他模块继续遵守 workspace 的禁止规则。
 
 ## 2. 系统目标与非目标
 
@@ -2028,24 +2028,32 @@ Runtime/Session/Home：
 
 ### 19.5 常用验收命令
 
-构建编排使用 TypeScript／Deno。`.deno-version` 固定 CI 的验证版本并定义本地最低版本；本地允许同一主版本的更新稳定版，不要求降级，新主版本须另行验证。各脚本入口检查运行版本；失败提示包含当前版本、要求和实际执行文件路径，不自动安装或降级工具链。先运行 `deno task prepare` 下载依赖、工具与资产，再运行 check、test、build 或 package；也可选择 rust／shared／web／server／client／print-domjudge／print-client 子集，包目标须在其交付平台原生构建和打包。后续任务使用已准备输入，不隐式联网补齐；CI 的编译和打包步骤使用同一入口。准备阶段输出当前步骤，失败时保留子命令输出并报告完整命令、工作目录及退出码，返回非零状态并明确提示准备尚未完成、不可继续离线检查；未成功准备的目标不建立就绪标记。Rust 依赖解析失败提示核对工作区、镜像和网络，不自动修改锁文件或依赖版本。包安装／登录脚本仍使用 POSIX sh，目标应用不新增 Deno 运行依赖。Node/pnpm 的配置、锁文件与 `node_modules` 只属于 `web/`，仓库根目录不再作为 Node 包或 pnpm 工作区。
+仓库根目录的 `cargo xtask` 是本地和持续集成共用的构建入口。先运行 `cargo xtask prepare` 下载依赖、工具与资产，再运行 `check`、`test`、`build` 或 `package`。可选目标为 `rust`、`shared`、`web`、`server`、`client`、`print-domjudge`、`photo-client` 和 `print-client`。各安装包在交付平台上原生构建和打包。Web 依赖由 pnpm 安装在 `web/node_modules`，配置和锁文件位于 `web/`。包安装和登录脚本使用 POSIX sh。
+
+准备阶段按目标记录输入指纹。失败时返回非零状态，保留子命令输出并报告命令、工作目录和退出码，清除本次目标的就绪标记。Rust 依赖解析失败时，按提示核对工作区、镜像和网络，保留锁定的版本。解决问题后重新运行同一条准备命令。检查、测试、构建和打包使用准备好的输入，调用 Cargo 时启用离线模式。
 
 ```bash
-deno task prepare rust web
+cargo xtask prepare rust web
 cargo fmt --all --check
-deno task check rust
-deno task test rust
-deno task schema:check
-deno task api --check
+cargo xtask check rust
+cargo xtask test rust
+cargo xtask schema
+cargo xtask api --check
 ```
 
-包目标表分别声明交付平台、Rust 检查平台、crate、binary 和打包格式。Linux 默认保留脚本、Rust、Web 和 Linux 包；Windows 默认只选择 Windows 包，不准备 Linux 工位资产或 Web。显式运行 `deno task check rust` 和 `deno task test rust` 时，Windows 检查整个工作区，包括 Linux 专用程序的非 Linux 失败入口；这些程序在库、可执行文件、示例和测试入口隔离 Linux 实现。协议、IPC 和 Windows 打印客户端继续在 Windows 编译并运行测试。Linux Rust 检查保留已声明支持 Linux 的共享逻辑测试，排除仅支持 Windows 的应用。
+[`xtask/src/targets.rs`](../xtask/src/targets.rs) 分别声明交付平台、Rust 检查平台、crate、可执行文件和打包格式。Linux 默认选择 Rust、Web 和三个 Linux 包。Windows 默认只选择两个 Windows 包。显式运行 `cargo xtask check rust` 和 `cargo xtask test rust` 时，Windows 检查整个工作区，包括 Linux 专用程序在其他系统上的失败入口。Linux 检查所有声明支持 Linux 的 crate，覆盖 Windows 客户端的共享逻辑。
 
-CI 在工作流 YAML 中直接声明 Ubuntu／Windows 公共检查矩阵，两边分别运行 Rust 工作区检查和测试；Linux 运行构建脚本检查、编排测试和依赖策略审计，Windows 运行便携包目录测试。Web 静态检查、单元和浏览器测试由独立任务执行。公共检查矩阵和 Web 任务全部成功后，才启动原生 `strategy.matrix.include` 交付矩阵：Server、工位 Client、DOMjudge 接入包在 Ubuntu 构建和打包，Print Client 在 Windows 构建和打包，不重复运行公共 Rust 检查和测试。Server 交付项另行核对生成的 TypeScript 类型和数据库结构。前置失败或取消时不开始模块构建及打包，矩阵项失败则取消同一矩阵内其他尚未完成的任务。工作区覆盖、原生运行平台、任务依赖和检查不重复执行由回归测试核对。
+默认预提交钩子按变更路径选择检查。Rust 文件触发格式检查，`cargo xtask check --changed` 根据文件路径选择受影响的 crate。修改 `xtask/` 时检查 `xtask`，修改根目录的 Cargo 清单、锁文件、工具链或 `.cargo/` 配置时检查整个工作区。运行 `prek run --all-files --hook-stage manual` 可执行工作区 Clippy、Rust 测试和 Web 测试。
+
+CI 在 Ubuntu 和 Windows 上分别运行 Rust 工作区格式检查、Clippy 和测试。xtask 测试覆盖构建编排、交付矩阵、Windows 便携包目录、基准实验和日志分析。Linux 另行运行依赖策略审计。独立的 Web 任务负责静态检查、单元测试和浏览器测试。
+
+公共检查和 Web 任务全部成功后，CI 才启动 `strategy.matrix.include` 声明的原生交付矩阵。Server、工位 Client 和 DOMjudge 接入包在 Ubuntu 构建和打包，摄影客户端与打印客户端在 Windows 构建和打包。Server 任务还要核对生成的 TypeScript 类型和数据库结构，并构建 Web 生产资源。矩阵项失败时，CI 取消同一矩阵内尚未完成的任务。
 
 ZIP 只包含声明的程序、公开说明、项目许可、版本元数据和校验和，打包后解压并逐文件核对；不带配置、凭据或业务记录，不安装驱动、证书或运行库。标签发布沿用全部 CI 门禁，核对预期 Debian 和 Windows 产物后生成统一校验和；Debian 预发布版本转换与 Windows SemVer 标签分开处理。
 
-CI 的工具准备与缓存由一个组合 Action 管理。工作流直接声明模块、运行平台、任务依赖和版本条件步骤，并调用现有准备、检查、测试、构建与打包入口；仅系统依赖安装和发布校验等过程逻辑放在职责明确的 Deno 脚本中，不增加通用 CI 命令路由或脚本调度层。Web 静态检查与单元、浏览器测试由独立 Web 项负责，Server 项只拥有 Web 生产构建，不重复运行 Web 检查。CI 只保留 Rust 工具链 Action 管理的编译缓存，按系统、模块、运行环境、工具链与原生输入区分，编译目录使用 `target/cargo`，不混入准备标记。Deno、pnpm 和固定资产不设置跨任务持久化缓存，每个任务正常执行准备和输入校验，后续检查、构建及打包仍只消费已准备输入。不缓存配置、凭据、业务记录、生成后的运行目录或最终交付包；Rust 缓存命中、缺失或逐出均不得改变验证、构建和发布门禁。
+组合 Action 先安装 Rust 工具链，再按需运行 `cargo xtask native-deps` 安装 Ubuntu 系统依赖。Server 和 Web 任务还会安装 Node.js 与 pnpm。每个选定的目标都执行 `cargo xtask prepare`。标签校验和发布任务直接运行 `cargo xtask release version` 和 `cargo xtask release publish packages`。
+
+只有公共 Rust 检查和模块构建启用 Rust 依赖编译缓存。缓存按系统、模块、运行环境、工具链和原生输入区分，编译目录为 `target/cargo`，就绪标记保存在 `target/build/`。仅成功的 `v2` 分支推送任务写入缓存。缓存命中时仍执行准备和输入校验。CI 不持久化 pnpm 或固定资产缓存，也不缓存配置、凭据、业务记录、运行目录或最终交付包。
 
 上述命令按平台支持矩阵选择验收范围。实现批次还必须运行 secret scan 和对应目标环境的 package／desktop／Caddy 等适用检查。
 
@@ -2093,7 +2101,7 @@ Operational event journal是该基线后的增量交付：独立存储／事件�
 验收：
 
 - fresh database migration成功；
-- `deno task schema:check` clean；
+- `cargo xtask schema` clean；
 - 旧表/列symbol为零；
 - 每HWID一个non-revoked Device、每Device一个current key/credential/negotiation约束可由并发测试证明。
 
@@ -2445,7 +2453,7 @@ Server 持久化尝试、次数、领取幂等关系、归属、Job ID、有效�
 
 Print 组件拥有按尝试期限触发的到期检查循环，Server 组合层显式启动该任务，由 `BackgroundTasks` 管理其取消、等待和异常释放，`serve` 命令不直接调用 Print 循环。循环收到正常关闭信号后停止发起新检查，已经开始的事务完成后再退出。相关业务事务也检查到期，检查失败通过 tracing 记录并在后续检查重试；任务异常退出在关闭等待时以保留源错误的 Snafu 错误报告，日志不包含 panic 内容。任务状态、次数、回执、结束结果及重试等待在同一 `Database::write` 事务内改变；数据库唯一约束同时防止同一任务、客户端或打印机存在多个活动尝试。启动完成文档核对后，仅为已登记 Job ID 且尚未结束的尝试设置从恢复时刻起的 60 秒观察宽限，不伪造新的联系或观察时间；未登记尝试保持原期限，终态和重试等待不重置。解除打印机绑定的事务先判定到期，再拒绝仍有活动尝试的打印机，不能以网络离线代替尝试结束。
 
-执行状态查询返回 `ready_sequence`、`state`、本轮 `attempts_used`、从零开始的手动入队次数 `requeue_count`、可空的 `retry_at_unix_ms` 和可空的 `last_outcome`；`last_outcome` 保留最近一次历史尝试的结果。Web 显示当前轮次和本轮已用次数，仅向管理员在 `exhausted` 文件详情中提供单条重新入队按钮，不提供批量入口。确认框要求管理员检查实际出纸和 Windows 队列，并明确接受可能重复打印的风险。确认期间执行状态或轮次改变会禁用提交；请求失败后刷新执行状态，不自动重复提交，用户需要重新检查后确认。任务状态为 `queued`、`active`、`waiting`、`completed`、`exhausted`；等待期结束后查询呈现为 `queued`。它不返回客户端秘密、凭据摘要或文件路径。`/print/queue` 保持原有入队元数据契约，Web 将其与执行状态关联。Server 验证入口为 `cargo test --frozen -p natsume-server --lib print`、`cargo test --frozen -p natsume-server --test schema_contract`、`cargo test --frozen -p natsume-print-domjudge`、`deno task schema:check`、`deno task api --check` 和 `prek run --all-files`；上述检查通过。Server 与 DOMjudge wrapper 常规测试集各保留一个需要真实 Typst 环境的 ignored 测试。
+执行状态查询返回 `ready_sequence`、`state`、本轮 `attempts_used`、从零开始的手动入队次数 `requeue_count`、可空的 `retry_at_unix_ms` 和可空的 `last_outcome`；`last_outcome` 保留最近一次历史尝试的结果。Web 显示当前轮次和本轮已用次数，仅向管理员在 `exhausted` 文件详情中提供单条重新入队按钮，不提供批量入口。确认框要求管理员检查实际出纸和 Windows 队列，并明确接受可能重复打印的风险。确认期间执行状态或轮次改变会禁用提交；请求失败后刷新执行状态，不自动重复提交，用户需要重新检查后确认。任务状态为 `queued`、`active`、`waiting`、`completed`、`exhausted`；等待期结束后查询呈现为 `queued`。它不返回客户端秘密、凭据摘要或文件路径。`/print/queue` 保持原有入队元数据契约，Web 将其与执行状态关联。Server 验证入口为 `cargo test --frozen -p natsume-server --lib print`、`cargo test --frozen -p natsume-server --test schema_contract`、`cargo test --frozen -p natsume-print-domjudge`、`cargo xtask schema`、`cargo xtask api --check` 和 `prek run --all-files`；上述检查通过。Server 与 DOMjudge wrapper 常规测试集各保留一个需要真实 Typst 环境的 ignored 测试。
 
 #### 23.3.3 Windows 客户端执行与本地恢复
 

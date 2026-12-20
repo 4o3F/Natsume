@@ -53,10 +53,10 @@ natsume-print-client.exe --config C:\Natsume\print-client.toml
 
 ## 构建与测试
 
-使用仓库 `rust-toolchain.toml` 指定的 Rust，以及不低于 `.deno-version` 的同一主版本稳定版 Deno；当前 Deno 基线为 2.9.8，同一主版本的更新稳定版不要求降级。在安装了对应 MSVC 构建工具和 Windows SDK 的 Windows x64 原生 PowerShell 中，从仓库根目录运行，不使用 WSL 的 Linux 工具链：
+在 Windows x64 上安装仓库 `rust-toolchain.toml` 指定的 Rust、MSVC 构建工具和 Windows SDK。打开原生 PowerShell，进入仓库根目录后运行以下命令。
 
 ```powershell
-deno task prepare rust
+cargo xtask prepare rust
 if ($LASTEXITCODE -ne 0) { throw 'Dependency preparation failed; do not continue.' }
 
 cargo clippy --frozen -p natsume-print-client --all-targets -- -D warnings
@@ -65,7 +65,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Clippy failed; do not continue.' }
 cargo test --frozen -p natsume-print-client
 ```
 
-PowerShell 示例显式检查外部程序退出码；准备失败时须先处理报告的问题，再运行离线命令。版本错误显示当前版本、最低版本和 Deno 路径；Rust 下载失败保留 Cargo 输出，须核对镜像、离线设置和网络，保留锁文件及依赖版本。准备阶段下载 Rust 依赖，后续命令通过 `--frozen` 使用已有输入；Windows 准备不下载 Linux Skia 库。持续集成在工作流中直接声明 GitHub Actions 原生模块矩阵，Server、工位 Client 和 DOMjudge 接入包分别在 Ubuntu 运行，打印客户端在 Windows 项中依次运行统一的准备、检查、测试、release 构建和便携 ZIP 打包入口，不构建依赖 D-Bus／Wayland 的 Linux 包，不下载 nFPM 或 Linux 工位资产。ZIP 经解压和逐文件摘要核对后上传为 CI 产物；标签 Release 在全部检查通过后将其与 Debian 包一同发布。
+准备阶段下载 Rust 依赖。命令失败时，检查 Cargo 输出、镜像、离线设置和网络，保留锁文件及依赖版本，修复后重新准备。后续命令通过 `--frozen` 使用已有输入。Windows 构建无需 Linux Skia 库、nFPM 或工位资产。
+
+持续集成先在 Ubuntu 和 Windows 上检查并测试整个 Rust 工作区。公共检查和 Web 检查通过后，Windows 上的 `print-client` 任务依次运行 `cargo xtask prepare print-client`、`cargo xtask build print-client` 和 `cargo xtask package print-client`。打包程序解压 ZIP 并逐文件核对摘要，工作流再上传产物。标签发布时，打印客户端与其他模块的安装包一同发布。
 
 Linux 可运行 `cargo test --frozen -p natsume-print-client` 验证不可变输入、尝试身份、整页布局、容量判断和共享界面控制器。交叉运行 `cargo clippy --frozen -p natsume-print-client --target x86_64-pc-windows-msvc --all-targets -- -D warnings` 除 Windows Rust 标准库外，还需要能编译 TLS 等原生依赖的 Windows C 工具链和 SDK。
 

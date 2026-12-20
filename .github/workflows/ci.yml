@@ -45,22 +45,13 @@ jobs:
           ubuntu-packages: dbus-daemon fonts-noto-cjk libfontconfig1-dev libgl1-mesa-dev libudev-dev openssl pkg-config
       - name: Rust format
         run: cargo fmt --all --check
-      - name: Build-script checks
-        if: runner.os == 'Linux'
-        run: deno task check scripts
       - name: Compile and lint the Rust workspace
-        run: deno task check rust
-      - name: Build orchestration tests
-        if: runner.os == 'Linux'
-        run: deno task test scripts
+        run: cargo xtask check rust
       - name: Install pinned Helper test runner
         if: runner.os == 'Linux'
         run: cargo install cargo-nextest --version 0.9.150 --locked
       - name: Rust workspace tests
-        run: deno task test rust
-      - name: Test portable staging on Windows
-        if: runner.os == 'Windows'
-        run: deno test --cached-only --frozen --allow-read --allow-write=target --allow-env --deny-net tools/windows_test.ts
+        run: cargo xtask test rust
       - name: Install pinned dependency policy tool
         if: runner.os == 'Linux'
         run: cargo install cargo-deny --version 0.20.2 --locked
@@ -101,23 +92,23 @@ jobs:
           ubuntu-packages: ${{ matrix.ubuntu_packages }}
       - name: Check Server-generated TypeScript bindings
         if: matrix.module == 'server'
-        run: deno task api --check
+        run: cargo xtask api --check
       - name: Install Server schema tool
         if: matrix.module == 'server'
         run: cargo install diesel_cli --locked --no-default-features --features sqlite-bundled
       - name: Check the Server Diesel schema
         if: matrix.module == 'server'
-        run: deno task schema:check
+        run: cargo xtask schema
       - name: Build module release binaries and required Web assets
-        run: deno task build ${{ matrix.module }}
+        run: cargo xtask build ${{ matrix.module }}
       - name: Package CI build
         if: (runner.os == 'Windows' && inputs.release_version == '') || (runner.os != 'Windows' && inputs.package_version == '')
-        run: deno task package ${{ matrix.module }} --ci --output dist/packages/ci
+        run: cargo xtask package ${{ matrix.module }} --ci --output dist/packages/ci
       - name: Package the requested release version
         if: (runner.os == 'Windows' && inputs.release_version != '') || (runner.os != 'Windows' && inputs.package_version != '')
         env:
           VERSION: ${{ runner.os == 'Windows' && inputs.release_version || inputs.package_version }}
-        run: deno task package ${{ matrix.module }} --output dist/packages/ci
+        run: cargo xtask package ${{ matrix.module }} --output dist/packages/ci
       - name: Upload the module's verified package
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -135,7 +126,7 @@ jobs:
       - uses: ./.github/actions/prepare-build
         with:
           module: web
-          rust: false
+          rust: "false"
       - name: Dependency audit
         run: pnpm --dir web audit --audit-level high --registry https://registry.npmjs.org
       - name: Format
@@ -143,7 +134,7 @@ jobs:
       - name: ESLint
         run: pnpm --dir web lint
       - name: Typecheck
-        run: deno task check web
+        run: cargo xtask check web
       - name: Unit tests
         run: pnpm --dir web test
       - name: GNOME system status tests
