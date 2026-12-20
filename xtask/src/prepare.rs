@@ -2,7 +2,7 @@
 
 use std::{env, ffi::OsStr, fs, io, path::PathBuf, process::Command};
 
-use snafu::{IntoError as _, ResultExt as _, Snafu, ensure};
+use snafu::{IntoError as _, OptionExt as _, ResultExt as _, Snafu, ensure};
 
 use crate::{
     Workspace,
@@ -104,11 +104,9 @@ fn remove_markers(workspace: &Workspace, targets: &[Target]) -> Result<(), Prepa
 /// # Errors
 /// Reports invalid selections, unsupported hosts, command failures and invalid inputs.
 pub fn prepare(workspace: &Workspace, args: &[&str]) -> Result<(), PrepareError> {
-    let platform = match env::consts::OS {
-        "linux" => Platform::Linux,
-        "windows" => Platform::Windows,
-        host => return UnsupportedHostSnafu { host }.fail(),
-    };
+    let platform = Platform::host().context(UnsupportedHostSnafu {
+        host: env::consts::OS,
+    })?;
     let plan = plan(
         args,
         platform,

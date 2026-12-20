@@ -3,6 +3,7 @@
 use std::{borrow::Cow, env, ffi::OsStr, path::PathBuf};
 
 pub mod assets;
+pub mod build;
 pub mod prepare;
 pub mod process;
 pub mod readiness;
