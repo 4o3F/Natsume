@@ -64,13 +64,15 @@ impl Fixture {
         self.component
             .database
             .write(move |tx| {
-                let now = crate::db::current_time_unix_ms_expr();
+                // A day before creation stays expired even if the database's
+                // wall clock steps backwards (virtualised hosts step it by seconds).
+                const DAY_MS: i64 = 86_400_000;
                 match kind {
                     LinkKind::Invitation => diesel::update(invites::table)
-                        .set(invites::expires_at_unix_ms.eq(now))
+                        .set(invites::expires_at_unix_ms.eq(invites::created_at_unix_ms - DAY_MS))
                         .execute(tx.connection()),
                     LinkKind::PasswordReset => diesel::update(resets::table)
-                        .set(resets::expires_at_unix_ms.eq(now))
+                        .set(resets::expires_at_unix_ms.eq(resets::created_at_unix_ms - DAY_MS))
                         .execute(tx.connection()),
                 }
                 .map_err(PersistenceError::from)
