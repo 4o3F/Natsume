@@ -33,7 +33,7 @@ The private keys directory must be owned by `natsume-server:natsume-server` with
 
 The first-install setup tool additionally requires Origin CA P-256, explicit CA keyUsage, validity coverage through `gateway_not_after`, and a directly trusted Server leaf chain covering every advertised IP SAN and suitable for serverAuth. These stricter policies are checked only by setup; `serve` does not perform them or a probe signature. Runtime hardening remains follow-up work.
 
-The server embeds and runs its Diesel migrations at runtime; deployed packages and production hosts do not require Diesel CLI. Developers and CI use exactly `diesel_cli 2.3.12` only for `deno task schema:check`, which rebuilds the committed private `diesel/{business,journal}/schema.rs` artifacts from separate temporary databases and checks their clean diffs. CI installs it with `cargo install diesel_cli --version 2.3.12 --locked --no-default-features --features sqlite-bundled`.
+The server embeds and runs Diesel migrations at runtime. Only the schema check requires Diesel CLI. Install it with the CI command `cargo install diesel_cli --locked --no-default-features --features sqlite-bundled` and run `cargo xtask schema`. The check creates separate temporary databases from the business and journal migrations and compares the generated schemas with the committed `diesel/{business,journal}/schema.rs` files.
 
 For the manual first-install workflow, install the package and complete the fixed non-secret configuration, then open an interactive TTY and run:
 
@@ -151,7 +151,7 @@ Administrators create and list dedicated sources at `/api/v2/print/sources` and 
 
 Only `PUT /api/v2/print/requests/{request_id}/document` has an 8 MiB body-limit override; other routes keep the default 2 MiB limit. There is no added Server body-read deadline. The wrapper separately limits UTF-8 source to 256 KiB, compilation to two seconds and total synchronous execution to five seconds. Documents are retained without automatic cleanup. The 8 MiB limit covers compressed upload bytes only; parsing has no independent memory isolation.
 
-After `deno task prepare print-domjudge`, run the native Cargo commands in the [opt-in Print tests](../../packaging/print-domjudge/README.md#opt-in-tests), including the explicit real HTTPS/Typst integration test. The integration test uses private fixtures, the actual Server TLS listener/router and wrapper library, not host configuration or a deployed DOMjudge/PHP process. It checks same-ID replay, intentional distinct-ID submission, a simulated lost success response after commit, a hidden registration conflict against an old ready request, independent database reopen, trust rejection and revocation.
+After `cargo xtask prepare print-domjudge`, run the native Cargo commands in the [opt-in Print tests](../../packaging/print-domjudge/README.md#opt-in-tests), including the explicit real HTTPS/Typst integration test. The integration test uses private fixtures, the actual Server TLS listener/router and wrapper library, not host configuration or a deployed DOMjudge/PHP process. It checks same-ID replay, intentional distinct-ID submission, a simulated lost success response after commit, a hidden registration conflict against an old ready request, independent database reopen, trust rejection and revocation.
 
 ## Complete roster import
 

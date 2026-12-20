@@ -126,7 +126,7 @@ Setup-owned secret buffers (PKCS#8 input/export material, planned key contents a
 ## Tests and acceptance
 
 ```sh
-deno task prepare server
+cargo xtask prepare server
 cargo test -p natsume-server-setup
 cargo test -p natsume-server
 ```

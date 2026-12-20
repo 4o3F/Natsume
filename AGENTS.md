@@ -113,7 +113,11 @@ Use the installed `rust-best-practices` skill when writing, changing, debugging,
 
 ### Pre-commit hooks
 
-This repository uses `prek` to run the `.pre-commit-config.yaml` hooks. After changes that affect the hook scope, run `prek run --all-files`; this is the only pre-commit check entry point. Do not assume the separate `pre-commit` CLI is installed.
+Run `cargo xtask` from the repository root for preparation, checks, tests, builds, packaging and releases. Use `cargo xtask help` to list commands and `cargo xtask prepare rust web` to prepare the workspace and Web dependencies. Deno is only required for the benchmark scripts in `bench/`.
+
+Install the hooks in `.pre-commit-config.yaml` with `prek install`. The default pre-commit stage selects checks by changed path. Benchmark files and Deno configuration trigger benchmark formatting, lint and tests. Cargo manifests, lockfiles and `deny.toml` trigger dependency policy checks. Rust source files trigger workspace formatting. `cargo xtask check --changed` runs Clippy for the affected crates, including `xtask`, or the entire workspace for shared Cargo and toolchain changes. Web changes trigger Prettier and ESLint.
+
+Run `prek run --all-files` to exercise all default hooks. Run `prek run --all-files --hook-stage manual` for workspace Clippy, Rust tests and Web tests.
 
 ### Issue tracker
 

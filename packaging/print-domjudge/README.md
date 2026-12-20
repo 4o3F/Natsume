@@ -4,12 +4,12 @@ This is the independent Linux amd64 Ubuntu/Debian delivery of `natsume-print-dom
 
 ## Build and package
 
-Use a Linux amd64 builder with Deno from the repository `.deno-version`, the repository Rust toolchain and Cargo lockfile, trusted HTTPS roots, curl, tar/xz and Debian `dpkg-dev` (`dpkg-shlibdeps`). Node, Web and Python are not required for this independent build path. [`../manifest.json`](../manifest.json) pins the Typst 0.14.2 musl archive, executable, Noto Sans Mono CJK SC Sans2.004 font and font license by SHA-256. The font includes Latin and Chinese glyphs. Prepare extracts Typst's Apache-2.0 license/third-party notices from its verified archive and downloads the pinned SIL OFL 1.1 font license. These are not duplicated in Git; they are included in the Deb with the wrapper's AGPL license to preserve redistribution notices.
+Use a Linux amd64 builder with the repository Rust toolchain and Cargo lockfile, trusted HTTPS roots, curl, tar/xz and Debian `dpkg-dev` (`dpkg-shlibdeps`). Node, Web and Python are not required for this independent build path. [`../manifest.json`](../manifest.json) pins the Typst 0.14.2 musl archive, executable, Noto Sans Mono CJK SC Sans2.004 font and font license by SHA-256. The font includes Latin and Chinese glyphs. Prepare extracts Typst's Apache-2.0 license/third-party notices from its verified archive and downloads the pinned SIL OFL 1.1 font license. These are not duplicated in Git; they are included in the Deb with the wrapper's AGPL license to preserve redistribution notices.
 
 ```sh
-deno task prepare print-domjudge
-deno task build print-domjudge
-deno task package print-domjudge
+cargo xtask prepare print-domjudge
+cargo xtask build print-domjudge
+cargo xtask package print-domjudge
 # Inspect the actual filename emitted by nFPM:
 dpkg-deb --info dist/packages/natsume-print-domjudge_*.deb
 dpkg-deb --contents dist/packages/natsume-print-domjudge_*.deb
@@ -26,7 +26,7 @@ Packaging runs `dpkg-shlibdeps` on both wrapper and bundled Typst to generate na
 Run these commands from the repository root. Poppler `pdftotext`/`pdfinfo` and Python are required for the real rendering tests and existing test-only compiler fixtures; they are not requirements of the build scripts or installed application.
 
 ```sh
-deno task prepare print-domjudge
+cargo xtask prepare print-domjudge
 cargo test --frozen -p natsume-print-domjudge
 cargo test --frozen -p natsume-print-domjudge --lib -- --ignored
 cargo test --frozen -p natsume-server --lib print

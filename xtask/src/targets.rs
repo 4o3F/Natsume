@@ -332,6 +332,10 @@ fn rust_arguments_for(platform: Platform, packages: &[PackageDefinition]) -> Vec
 pub fn changed_rust_arguments<'a>(files: &[&'a str], platform: Platform) -> Vec<&'a str> {
     let mut crates = BTreeSet::new();
     for file in files {
+        if file.starts_with("xtask/") || file.starts_with("xtask\\") {
+            crates.insert("xtask");
+            continue;
+        }
         let mut parts = file.splitn(3, ['/', '\\']);
         let (Some("crates"), Some(name), Some(path)) = (parts.next(), parts.next(), parts.next())
         else {

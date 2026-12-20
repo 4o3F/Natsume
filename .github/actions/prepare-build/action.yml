@@ -2,13 +2,13 @@ name: Prepare build inputs
 description: Install pinned tools, cache Rust compilation and prepare verified inputs
 inputs:
   module:
-    description: Preparation target owning the Rust compilation cache
-    required: true
+    description: Target to prepare, omitted for release commands that only need the toolchain
+    default: ""
   runner:
     description: Native runner label included in the Rust cache key
     default: ubuntu-24.04
   rust:
-    description: Install Rust and restore its dependency compilation cache
+    description: Cache compiled Rust dependencies for this module
     default: "true"
   ubuntu-packages:
     description: Native Ubuntu prerequisites for this module
@@ -16,27 +16,21 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Setup pinned Deno
-      uses: denoland/setup-deno@v2.0.5
-      with:
-        deno-version-file: .deno-version
-        cache: false
-
-    - name: Install native Ubuntu prerequisites
-      if: runner.os == 'Linux' && inputs.ubuntu-packages != ''
-      shell: bash
-      run: deno task native-deps ${{ inputs.ubuntu-packages }}
-
-    - name: Setup pinned Rust and the module-owned compilation cache
-      if: inputs.rust == 'true'
+    - name: Setup pinned Rust
       uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
       with:
         components: clippy,rustfmt
+        cache: ${{ inputs.rust }}
         cache-workspaces: . -> target/cargo
         cache-shared-key: ${{ runner.os }}-${{ inputs.module }}
         cache-key: ${{ inputs.runner }}-${{ hashFiles('packaging/manifest.json') }}
         cache-on-failure: false
         cache-save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/v2' }}
+
+    - name: Install native Ubuntu prerequisites
+      if: runner.os == 'Linux' && inputs.ubuntu-packages != ''
+      shell: bash
+      run: cargo xtask native-deps ${{ inputs.ubuntu-packages }}
 
     - name: Setup pinned Node
       if: inputs.module == 'server' || inputs.module == 'web'
@@ -55,5 +49,6 @@ runs:
         cache: false
 
     - name: Prepare selected inputs
+      if: inputs.module != ''
       shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
-      run: deno task prepare ${{ inputs.module }}
+      run: cargo xtask prepare ${{ inputs.module }}

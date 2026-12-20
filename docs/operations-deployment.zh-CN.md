@@ -4,7 +4,7 @@
 
 ## 0. 适用范围与执行顺序
 
-本文描述当前源码对应的部署流程，系统环境为 Ubuntu 24.04 LTS amd64。命令中的 `2.10.3` 为示例版本。正式部署须选定一个已发布版本，Server 包和 Client 源码必须来自同一标签；该标签还须包含 natsume-server-setup 和本文使用的 Deno 构建入口，否则应使用该版本自带的指南。未发布源码的联调须从同一 Git SHA 构建两端，不能将旧 Server Release 与当前分支 Client 拼接部署。
+本文描述当前源码对应的部署流程，系统环境为 Ubuntu 24.04 LTS amd64。命令中的 `2.10.3` 为示例版本。正式部署须选定一个已发布版本，Server 包和 Client 源码必须来自同一标签；该标签还须包含 natsume-server-setup 和本文使用的 `cargo xtask` 构建入口，否则应使用该版本自带的指南。未发布源码的联调须从同一 Git SHA 构建两端，不能将旧 Server Release 与当前分支 Client 拼接部署。
 
 Client 运行验收需要完成配套 GNOME/GDM、原生 Wayland 和 Home 集成的样机；镜像项目负责桌面适配和目标机器验收，要求见第 7 节。
 
@@ -437,7 +437,7 @@ curl --fail-with-body --silent --show-error --http1.1 \
 
 ### 6.1 安装编译依赖和固定 Rust 工具链
 
-**执行位置：同一台 Ubuntu 24.04 amd64 Server，使用管理员账号。**在本机安装 Rust 和仓库 `.deno-version` 指定的 Deno，只构建 Client 的三个 Rust 程序和 Deb，无需 Node/pnpm/Web 编译环境。源码放在管理员 Home 的独立目录，不放入 PKI 或部署材料目录：
+在同一台 Ubuntu 24.04 amd64 Server 上使用管理员账号安装 Rust，构建 Client 的三个 Rust 程序和 Deb。此流程无需 Node.js、pnpm 或 Web 编译环境。将源码放在管理员主目录的独立目录中，与 PKI 和部署材料分开。
 
 ~~~bash
 sudo apt-get update
@@ -450,27 +450,28 @@ cd Natsume
 git rev-parse HEAD
 ~~~
 
-按 [Rust 官方安装说明](https://rust-lang.org/tools/install/)安装 rustup。以下先下载并审阅安装器，再安装仓库声明的 Rust 1.97.1：
+按 [Rust 官方安装说明](https://rust-lang.org/tools/install/)安装 rustup。在仓库根目录下载并审阅安装器。安装 rustup 后，运行 `rustup toolchain install` 安装 `rust-toolchain.toml` 指定的版本。
 
 ~~~bash
 curl --fail --location https://sh.rustup.rs --output /tmp/natsume-rustup-init.sh
 less /tmp/natsume-rustup-init.sh
-sh /tmp/natsume-rustup-init.sh --profile minimal --default-toolchain 1.97.1
+sh /tmp/natsume-rustup-init.sh --profile minimal --default-toolchain none
 . "$HOME/.cargo/env"
+rustup toolchain install
 rustup show active-toolchain
 cargo --version
 ~~~
 
-如果已经安装 rustup，改为运行 rustup toolchain install 1.97.1 --profile minimal；进入仓库后 rust-toolchain.toml 会选择对应版本。不要通过修改 lockfile 适应其他工具链。
+如果已安装 rustup，直接从 `rustup toolchain install` 开始执行。保留仓库的锁文件。
 
-按 [Deno 安装说明](https://docs.deno.com/runtime/getting_started/installation/)安装稳定版 Deno 2.9.8 或更新的 2.x 版本。`.deno-version` 固定 CI 验证版本并定义本地最低版本，同一主版本的更新稳定版无需降级；新主版本须另行验证。后续命令在仓库根目录同一终端运行，保留本次 Git SHA。Rust/Slint release 编译需要足够磁盘和内存；需要限制并发时可设置 `CARGO_BUILD_JOBS=2`。
+后续命令在仓库根目录的同一终端执行，保留本次 Git SHA。Rust 和 Slint 的发布构建需要足够的磁盘空间和内存，可设置 `CARGO_BUILD_JOBS=2` 限制并发。
 
 ### 6.2 准备构建依赖、工具与资产
 
-prepare 负责下载锁定的 Deno 模块、Cargo 依赖、Skia 预编译库、Caddy、nFPM 和公开作者头像。Caddy／nFPM 使用仓库现有固定版本和 SHA；固定缓存损坏或头像下载失败会中止，不静默替换为其他版本。
+`cargo xtask prepare client` 下载锁定的 Cargo 依赖、Skia 预编译库、Caddy、nFPM 和公开作者头像。准备程序按仓库清单核对 Caddy 和 nFPM 的版本及 SHA-256。固定缓存损坏或头像下载失败时，准备程序会中止。
 
 ~~~bash
-deno task prepare client
+cargo xtask prepare client
 ~~~
 
 工具和下载缓存在 `target/build/`。只有 prepare 下载输入；后续 build／package 使用缓存，不隐式安装依赖。依赖或工具清单改变后重新 prepare。Client 专用准备不运行 pnpm，也不下载打印资产。
@@ -481,7 +482,7 @@ deno task prepare client
 
 ~~~bash
 export CARGO_TARGET_DIR="$PWD/target/client-deb"
-deno task build client
+cargo xtask build client
 
 ls -lh "$CARGO_TARGET_DIR/release/natsume-device-daemon" \
   "$CARGO_TARGET_DIR/release/natsume-privileged-helper" \
@@ -492,13 +493,13 @@ ls -lh "$CARGO_TARGET_DIR/release/natsume-device-daemon" \
 
 ### 6.4 使用现有 manifest 打包
 
-下面使用仓库 TypeScript 打包入口与原有 nFPM manifest，不要求全局安装 nFPM。源码构建使用可区分的本地包版本：
+使用 `cargo xtask package client` 和仓库的 nFPM 清单打包。准备阶段已经安装 nFPM。为本次源码构建设置可区分的本地包版本。
 
 ~~~bash
 export NATSUME_CLIENT_VERSION="${NATSUME_VERSION}~local1"
 export VERSION="$NATSUME_CLIENT_VERSION"
 export RUST_RELEASE_DIR="$CARGO_TARGET_DIR/release"
-deno task package client
+cargo xtask package client
 
 (
   cd dist/packages

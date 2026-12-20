@@ -7,7 +7,7 @@
 在仓库根目录运行：
 
 ```sh
-deno task prepare scripts
+deno install --frozen
 cargo build --release -p natsume-loadgen
 LOADGEN_HOST=$(deno eval --frozen --cached-only 'import { configuration } from "./bench/run/config.ts"; console.log(configuration(await Deno.readTextFile(Deno.args[0])).hosts.loadgen)' bench/run/experiments/B0-short.toml)
 scp -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no target/release/natsume-loadgen "$LOADGEN_HOST:/home/icpc/natsume-bench/B0/natsume-loadgen"
@@ -81,7 +81,9 @@ deno run --frozen --cached-only --no-prompt --allow-read --allow-write=context/b
 deno test --frozen --cached-only --allow-read --allow-write=target --allow-run --deny-net bench/run
 cargo test -p natsume-loadgen
 cargo clippy -p natsume-loadgen --all-targets -- -D warnings
-deno task check scripts
+deno fmt --check
+deno lint
+deno check --frozen --cached-only bench/run/*.ts
 prek run --all-files
 ```
 

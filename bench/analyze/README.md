@@ -4,10 +4,10 @@
 
 ## 重现步骤
 
-在仓库根目录执行，使用仓库指定版本的 Deno。脚本使用 Web Streams 和现有的 `@std/path`，不新增依赖。离线运行前执行 `deno task prepare scripts` 准备锁定的脚本依赖。
+在仓库根目录执行，使用仓库指定版本的 Deno。脚本使用 Web Streams 和现有的 `@std/path`，不新增依赖。离线运行前执行 `deno install --frozen` 准备锁定的脚本依赖。
 
 ```sh
-deno task prepare scripts
+deno install --frozen
 deno test --frozen --cached-only --no-prompt --allow-read=target/bench-analyze-tests --allow-write=target/bench-analyze-tests --allow-run=deno bench/analyze
 /usr/bin/time -v deno run --frozen --cached-only --no-prompt --allow-read=context/natsume-xian.log --allow-write=context/bench/data/xian-2026-http bench/analyze/journald.ts extract context/natsume-xian.log --out context/bench/data/xian-2026-http
 deno run --frozen --cached-only --no-prompt --allow-read=context/bench/data/xian-2026-http --allow-write=context/bench/data/xian-2026-http bench/analyze/journald.ts summarize context/bench/data/xian-2026-http --out context/bench/data/xian-2026-http/summary.json \
@@ -17,7 +17,9 @@ deno run --frozen --cached-only --no-prompt --allow-read=context/bench/data/xian
 deno run --frozen --cached-only --no-prompt --allow-read=context/bench/data/xian-2026-http --allow-write=context/bench/data/xian-2026-http/series bench/analyze/journald.ts series context/bench/data/xian-2026-http --out context/bench/data/xian-2026-http/series \
   --series-range 2026-10-16T00:00:00+08:00/2026-10-19T00:00:00+08:00
 deno run --frozen --cached-only --no-prompt --allow-read=context/natsume-xian.log,context/bench/data/xian-2026-http bench/analyze/check_anonymized.ts context/natsume-xian.log context/bench/data/xian-2026-http
-deno task check scripts
+deno fmt --check
+deno lint
+deno check --frozen --cached-only bench/analyze/*.ts
 ```
 
 `extract` 只顺序读取原始文件一次，逐行写入请求和其他事件，内存只保存进程及标识符别名表。输入必须按 `__REALTIME_TIMESTAMP` 非递减排列，否则立即失败。`summarize` 和 `series` 只读取匿名数据，时延样本使用 `Float64Array` 保存整数微秒；排序和汇总时的内存随样本及分组数量增长。各命令覆盖其负责的输出文件；失败退出后，应重跑该命令再使用结果。独立检查器保存原始敏感值集合，其内存随 journal 游标等唯一值数量增长。
@@ -129,6 +131,6 @@ HTTP 输出使用固定列，只保留统计所需字段。路由接受公开 AP
 
 TypeScript 对真实输入完成提取、汇总和时序导出。解压后的 requests CSV、lifecycle CSV、notes CSV 和全部 series CSV 与已验证的 Python 输出逐字节一致；summary JSON 的结构和数值相同，浮点比较使用 1e-12 相对容差。使用上述显式时间参数重跑 `summarize` 和 `series` 后，与配置改动前的西安输出比较，summary JSON 严格深度相等且逐字节一致，三个 series CSV 逐字节一致。独立匿名检查器全量扫描通过。真实日志的日期范围、10 个进程、两次重启时间、每次 418 次升级、校徽路由及 304 份额和赛后进程标记均通过断言核对。
 
-提取墙钟时间为 18.71 秒，峰值 RSS 为 152,468 KiB，退出状态为 0；运行环境为 Linux、Deno 2.9.8，输入已在文件缓存中。`deno task check scripts` 检查脚本类型、格式和 lint。数据和文章保留在由 Git 忽略的 `context/` 中。
+提取墙钟时间为 18.71 秒，峰值 RSS 为 152,468 KiB，退出状态为 0；运行环境为 Linux、Deno 2.9.8，输入已在文件缓存中。使用 `deno check`、`deno fmt --check` 和 `deno lint` 检查脚本类型、格式和代码规范。数据和文章保留在由 Git 忽略的 `context/` 中。
 
-执行 `prek run --all-files` 时，脚本、依赖策略、Web 格式、Web lint 和 Web 测试通过；Rust Clippy 和 Rust 测试因缺少有效的 `deno task prepare rust` 准备记录而未运行。
+当时的脚本、依赖策略、Web 格式、Web lint 和 Web 测试通过。因未完成 Rust 依赖准备，Rust Clippy 和 Rust 测试未运行。

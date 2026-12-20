@@ -102,8 +102,6 @@ fn help_and_invalid_targets_never_start_preparation() -> Result<(), TestError> {
 fn failed_fetch_reports_the_command_and_clears_selected_markers() -> Result<(), TestError> {
     let (_directory, workspace) = fixture()?;
     workspace.record_prepared(&[Target::Shared, Target::Rust, Target::Web])?;
-    let deno = workspace.work().join("prepared-rust");
-    fs::write(&deno, "Deno marker")?;
     script(
         &workspace.root,
         "cargo",
@@ -127,7 +125,6 @@ exit 23",
         assert!(!workspace.ready_path(target).try_exists()?);
     }
     workspace.require_prepared(&[Target::Web])?;
-    assert_eq!(fs::read_to_string(deno)?, "Deno marker");
     Ok(())
 }
 
@@ -141,12 +138,7 @@ fn shared_fetches_rust_without_delivery_assets() -> Result<(), TestError> {
         fs::read_to_string(workspace.root.join("cargo.log"))?,
         "fetch --locked\n"
     );
-    for path in [
-        "downloads",
-        "tools",
-        "author-avatar.png",
-        "xtask-prepared-scripts",
-    ] {
+    for path in ["downloads", "tools", "author-avatar.png"] {
         assert!(!workspace.work().join(path).try_exists()?, "{path}");
     }
     Ok(())

@@ -210,12 +210,32 @@ fn changed_crates_are_sorted_deduplicated_and_filtered_by_host() {
 }
 
 #[test]
+fn xtask_paths_select_the_build_crate_on_both_hosts() {
+    for platform in [Platform::Linux, Platform::Windows] {
+        assert_eq!(
+            changed_rust_arguments(&["xtask/Cargo.toml", r"xtask\tests\build.rs"], platform),
+            ["-p", "xtask"]
+        );
+        assert_eq!(
+            changed_rust_arguments(
+                &[
+                    "xtask/src/targets.rs",
+                    "crates/natsume-print-protocol/src/lib.rs"
+                ],
+                platform
+            ),
+            ["-p", "natsume-print-protocol", "-p", "xtask"]
+        );
+    }
+}
+
+#[test]
 fn non_crate_changes_require_workspace_arguments() {
     for file in [
         "Cargo.lock",
         "Cargo.toml",
         "rust-toolchain.toml",
-        "xtask/Cargo.toml",
+        ".cargo/config.toml",
         "README.md",
     ] {
         for platform in [Platform::Linux, Platform::Windows] {
@@ -245,9 +265,6 @@ const INPUTS: &[(&str, &[Target])] = &[
         "packaging/print-domjudge/template.typ",
         &[Target::PrintDomjudge],
     ),
-    ("deno.json", &[]),
-    ("deno.lock", &[]),
-    (".deno-version", &[]),
 ];
 
 const MANIFEST: &[u8] = include_bytes!("../../packaging/manifest.json");
@@ -332,8 +349,7 @@ fn changed_assets_invalidate_only_their_consumers() -> Result<(), TestError> {
 #[test]
 fn missing_markers_and_inputs_report_the_required_prepare_command() -> Result<(), TestError> {
     let (_directory, workspace) = fixture()?;
-    let marker = workspace.root.join("target/build/xtask-prepared-web");
-    fs::copy(&marker, workspace.work().join("prepared-web"))?;
+    let marker = workspace.ready_path(Target::Web);
     for missing in [marker, workspace.root.join("web/package.json")] {
         let original = fs::read(&missing)?;
         fs::remove_file(&missing)?;

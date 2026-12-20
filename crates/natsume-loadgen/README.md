@@ -122,12 +122,13 @@ Server 的 [TLS 监听器](../natsume-server/src/tls.rs) 最多允许 2,048 条�
 验证命令：
 
 ```sh
+cargo xtask prepare rust web
 cargo clippy -p natsume-loadgen --all-targets -- -D warnings
 cargo test -p natsume-loadgen
 cargo deny check
-deno task check scripts
-deno task prepare rust
+cargo test -p xtask --locked
 prek run --all-files
+prek run --all-files --hook-stage manual
 ```
 
 2026-11-03 本机验收使用独立临时数据库、测试 CA 和合成管理员。v2.10.3 在仓库树外的 detached worktree 构建，验收后已移除该 worktree。每版通过 Rust setup 导入 100 个队伍／座位和 34 所学校，WebP 均为 256×256、120832 字节，再执行内置 S3：100 台设备、2 个轮询面板，默认 20 ms 资源延迟。绑定与 contest、terminate、home reset 均为 100/100 收敛；每版 CSV 各包含 300 条 convergence_target 和 300 条 convergence_actual，dropped_events 为零。
@@ -147,7 +148,7 @@ prek run --all-files
 
 两版另执行 100 台设备、2 个面板的 30 秒补充场景：导入预览返回 201、提交返回 204、DOMjudge 导出返回 200；waiting 和 contest 均记录 100/100 Target 与 Actual，丢弃数为零。
 
-crate Clippy、15 项单元测试、cargo-deny、Deno 脚本检查和完整 prek 已通过。
+当时的 Clippy、15 项单元测试、cargo-deny、脚本检查和预提交检查均已通过。
 
 ## 按路由校准面板与实验编排
 

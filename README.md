@@ -128,7 +128,9 @@ Most operational and product documents are currently written in Chinese.
 
 ### 1. Prepare the toolchain
 
-Use Linux; Ubuntu 24.04 is the deployment baseline. Install Git, rustup, Node.js **24.1.0**, pnpm **12.x**, stable Deno **2.9.8 or newer within 2.x**, and `prek` **0.5.0**. The repository pins Rust **1.97.1** in [`rust-toolchain.toml`](rust-toolchain.toml) and Web's Node version in [`web/.node-version`](web/.node-version). [`.deno-version`](.deno-version) fixes the tested Deno version for CI and the minimum local version; newer stable releases in the same major are accepted without downgrading. A new major version requires separate validation. On Ubuntu, the workspace's native build and test prerequisites include:
+Use Linux with Ubuntu 24.04 as the deployment baseline. Install Git, rustup, the Node.js version in [`web/.node-version`](web/.node-version), pnpm 12.x and `prek` 0.5.0 or newer. Rustup selects the toolchain in [`rust-toolchain.toml`](rust-toolchain.toml). Only the benchmark scripts and their hook require Deno. Use the version in [`.deno-version`](.deno-version) when checking `bench/` or running all default hooks.
+
+Install the native build and test prerequisites on Ubuntu.
 
 ```bash
 sudo apt-get install --yes build-essential pkg-config dbus-daemon fonts-noto-cjk \
@@ -141,11 +143,11 @@ From the repository root:
 rustup show                         # Install/select the repository toolchain
 cargo install cargo-deny --version 0.20.2 --locked
 cargo install cargo-nextest --version 0.9.150 --locked
-deno task prepare rust web          # Download script, Cargo and pnpm dependencies
+cargo xtask prepare rust web        # Fetch Cargo dependencies, Skia and Web dependencies
 prek install                        # Enable this checkout's pre-commit hook
 ```
 
-Linux `deno task test rust` and `deno task test client` require cargo-nextest **0.9.150**: Helper tests use process isolation to avoid intermittent failures caused by fork inheriting flock descriptors; other crates retain `cargo test`.
+On Linux, `cargo xtask test rust` and `cargo xtask test client` use cargo-nextest 0.9.150 to isolate Helper tests in separate processes so they do not inherit file locks across tests. Other crates use `cargo test`.
 
 ### 2. Run the Web panel
 
@@ -165,16 +167,21 @@ pnpm --dir web e2e
 ### 3. Build, check, and update contracts
 
 ```bash
-deno task check                     # Script, Rust and Web compile checks
-deno task build                     # Rust release and Web production builds
-prek run --all-files
+cargo xtask check                         # Run Rust Clippy and Web type checks
+cargo xtask build                         # Build Rust release binaries and Web assets
+prek run --all-files                      # Run all default hooks
+prek run --all-files --hook-stage manual  # Run workspace Clippy, Rust tests and Web tests
 ```
 
-`prepare` is the download phase; run it again after dependency or tool inputs change. Preparation failures return a nonzero exit status, identify the failed stage, preserve command output and report the command, working directory and exit code; a version mismatch also reports the running Deno version and executable path. Do not continue with offline checks or builds after preparation fails. Resolve the reported tool, registry/mirror or network problem and rerun the same prepare command; do not change locked dependency versions merely to bypass a download failure. `check`, `test`, `build`, `api` and `package` consume prepared inputs, use cached Deno modules and offline Cargo, and never install dependencies themselves. Select `rust`, `shared`, `web`, `server`, `client` or `print-domjudge` for the Linux targets; `shared` checks cross-platform crates without preparing delivery assets. Build `print-client` natively on Windows using the same prepare/check/test/build/package entries; see [Packaging](packaging/README.md#windows-portable-packages) for platform selection, tools, Debs and portable ZIPs. Windows package builds do not need Node/pnpm or Linux workstation assets.
+Run `cargo xtask help` to list the build commands. Use `cargo xtask prepare` to download inputs and repeat it when dependencies or tool inputs change. If preparation fails, check the command output, working directory and exit code. Resolve the tool, registry or network problem and retry the same command before continuing. Keep locked versions unchanged. The check, test, build, API export and packaging commands use prepared inputs and run their Cargo subprocesses offline.
 
-`prek` is the single pre-commit check entry point. It runs build-script checks, dependency policy, Web Prettier and ESLint, Rust Clippy, and Rust/Web tests without automatically editing or staging files. CI runs Rust workspace checks and tests in an Ubuntu/Windows matrix. Linux runs the build-script tests and dependency audit; Windows also tests portable staging. Web/browser checks run separately. After all checks pass, a native delivery matrix builds and packages Server, workstation Client and DOMjudge wrapper on Ubuntu, and Print Client on Windows, without repeating the Rust checks and tests. The Server delivery job also checks generated TypeScript bindings and the database schema. A failed matrix job cancels the remaining unfinished jobs in that matrix. One preparation action manages job-specific Rust compilation caching; Deno, pnpm and fixed downloads are prepared afresh in each CI job without persisted CI caches. Preparation still runs on every Rust cache hit. Workflow YAML declares scheduling and conditional steps directly, calls existing build tasks, and delegates only prerequisite installation and release procedures to focused Deno scripts. Tag releases collect the matrix's Debs and ZIPs and generate combined checksums.
+On Linux, select `rust`, `web`, `server`, `client` or `print-domjudge`. Use `shared` to check or test cross-platform crates without preparing delivery assets. Build `photo-client` and `print-client` natively on Windows with the same commands. See [Packaging](packaging/README.md#windows-portable-packages) for platform selection, tools, Debs and portable ZIPs.
 
-When changing the HTTP API, run `deno task api` after preparation and include the regenerated TypeScript bindings. Do not edit generated contracts by hand. Exact dependencies belong to lockfiles; package inputs and release procedures belong to [`packaging/`](packaging/README.md). Running the full Client requires the provisioned GNOME dual-session image, not just a development build.
+At commit time, `prek` selects hooks by changed path. It checks benchmark scripts, dependency policy, Rust formatting, Clippy for affected crates, and Web formatting and lint. Shared Cargo or toolchain changes trigger workspace Clippy. The manual stage runs workspace Clippy and the Rust and Web test suites.
+
+CI runs Rust checks and tests on Ubuntu and Windows, including the xtask and portable staging tests. Linux also runs benchmark checks and the dependency audit. Web and browser checks run separately. Once these checks pass, the native matrix builds and packages Server, workstation Client and the DOMjudge wrapper on Ubuntu, and Photo Client and Print Client on Windows. Server also checks generated TypeScript bindings and database schemas. Only Rust dependency compilation is cached. Every selected target is prepared even on a cache hit. Tag releases collect the Debs and ZIPs and generate combined checksums.
+
+When changing the HTTP API, run `cargo xtask api` after preparation and include the regenerated TypeScript bindings. Do not edit generated contracts by hand. Exact dependencies belong to lockfiles; package inputs and release procedures belong to [`packaging/`](packaging/README.md). Running the full Client requires the provisioned GNOME dual-session image, not just a development build.
 
 ## License
 

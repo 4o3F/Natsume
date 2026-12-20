@@ -1,6 +1,8 @@
 # Web Panel
 
-`@natsume/web` is a self-contained Node project under `web/`; the repository root uses Deno for orchestration. It owns React, shadcn/ui, browser tests, and named HTTP calls in `src/api/client.ts`. Server HTTP DTOs derive `specta::Type`; Specta automatically collects them without a separate type registry. Run `deno task prepare rust web` once, then `deno task api` to export and format `src/api/generated/types.ts`, which is committed and checked for regeneration differences in CI. Web builds consume this file and never invoke Cargo. For Web-only work, run `deno task prepare web`, followed by `deno task check web` or `deno task build web`; pnpm remains the Web package manager and Deno does not install another set of Web dependencies.
+`@natsume/web` is a self-contained pnpm project under `web/`. It owns React, shadcn/ui, browser tests and named HTTP calls in `src/api/client.ts`. From the repository root, run `cargo xtask prepare web` followed by `cargo xtask check web` or `cargo xtask build web`. Cargo runs xtask, which invokes pnpm in `web/`.
+
+Server HTTP DTOs derive `specta::Type`. Specta collects the types automatically. To update the committed bindings, run `cargo xtask prepare rust web` and then `cargo xtask api`. CI runs `cargo xtask api --check` to compare the generated output with `src/api/generated/types.ts`. Web builds read the committed file.
 
 ## Visual design
 
@@ -14,7 +16,7 @@ Web 界面的视觉规范统一见根目录 [DESIGN.md](../DESIGN.md)。修改�
 
 ## Browser verification
 
-Run `deno task prepare web`, then `pnpm --dir web e2e` from the repository root. Playwright builds the production Web output and tests it in Chromium with mocked `/api/v2` responses. These fixture-based tests verify browser interactions, permission-dependent controls, session isolation, one-time credential display, polling failures and recovery.
+Run `cargo xtask prepare web`, then `pnpm --dir web e2e` from the repository root. Playwright builds the production Web output and tests it in Chromium with mocked `/api/v2` responses. These fixture-based tests verify browser interactions, permission-dependent controls, session isolation, one-time credential display, polling failures and recovery.
 
 Shared interaction helpers live in `e2e/fixtures/ui.ts`. Open the mobile navigation or detail sheet before interacting with its controls, and locate the seat column by its header rather than assuming it is the first column. Use the virtual clock for polling and delayed responses. Keep assertions about unknown or stale states, explicit confirmations, original-operation retries and session cleanup when adapting tests to layout changes.
 
