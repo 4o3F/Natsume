@@ -87,17 +87,18 @@ pub(super) fn lines(
 
 pub(super) enum Csv {
     Plain(BufWriter<File>),
-    Gzip(BufWriter<GzEncoder<File>>),
+    // Boxed: the zlib-rs encoder state dwarfs a plain buffered file.
+    Gzip(Box<BufWriter<GzEncoder<File>>>),
 }
 
 impl Csv {
     pub(super) fn open(path: &Path, header: &[&str]) -> Result<Self, DataError> {
         let file = File::create(path)?;
         let mut csv = if gzip(path) {
-            Self::Gzip(BufWriter::with_capacity(
+            Self::Gzip(Box::new(BufWriter::with_capacity(
                 65_536,
                 GzEncoder::new(file, Compression::default()),
-            ))
+            )))
         } else {
             Self::Plain(BufWriter::new(file))
         };
@@ -108,7 +109,7 @@ impl Csv {
     pub(super) fn row(&mut self, cells: &[&str]) -> Result<(), DataError> {
         let writer: &mut dyn Write = match self {
             Self::Plain(writer) => writer,
-            Self::Gzip(writer) => writer,
+            Self::Gzip(writer) => &mut **writer,
         };
         for (index, cell) in cells.iter().enumerate() {
             if index != 0 {
@@ -128,7 +129,7 @@ impl Csv {
         match self {
             Self::Plain(mut writer) => writer.flush()?,
             Self::Gzip(writer) => {
-                writer
+                (*writer)
                     .into_inner()
                     .map_err(std::io::IntoInnerError::into_error)?
                     .finish()?;
