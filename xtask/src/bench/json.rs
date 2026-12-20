@@ -7,7 +7,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{
     Serializer,
-    ser::{Formatter, PrettyFormatter},
+    ser::{CompactFormatter, Formatter, PrettyFormatter},
 };
 
 use super::DataError;
@@ -25,9 +25,18 @@ pub(super) fn write(path: &Path, summary: &impl Serialize) -> Result<(), DataErr
 }
 
 // Only numbers use canonical JSON. Object keys must stay in the declared order.
-struct Json(PrettyFormatter<'static>);
+pub(super) fn compact(value: &impl Serialize) -> Result<String, DataError> {
+    let mut bytes = Vec::new();
+    value.serialize(&mut Serializer::with_formatter(
+        &mut bytes,
+        Json(CompactFormatter),
+    ))?;
+    Ok(String::from_utf8(bytes).map_err(io::Error::other)?)
+}
 
-impl Formatter for Json {
+struct Json<F>(F);
+
+impl<F: Formatter> Formatter for Json<F> {
     fn write_f64<W: ?Sized + Write>(&mut self, mut writer: &mut W, value: f64) -> io::Result<()> {
         serde_json_canonicalizer::to_writer(&value, &mut writer).map_err(io::Error::other)
     }

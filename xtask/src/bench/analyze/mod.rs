@@ -12,8 +12,8 @@ mod series;
 mod summarize;
 mod time;
 
-const LOGO: &str = "/api/v2/organizations/{organization_id}/logo";
-const CONTROL: &str = "/api/v2/device/control";
+pub(super) const LOGO: &str = "/api/v2/organizations/{organization_id}/logo";
+pub(super) const CONTROL: &str = "/api/v2/device/control";
 const HORIZON: usize = 600;
 const LIFECYCLE: [&str; 10] = [
     "process",
@@ -177,6 +177,19 @@ pub(super) fn run(args: &[String]) -> Result<(), Error> {
     .context(AnalysisSnafu)
 }
 
+pub(super) fn experiment(base: &Path, start: f64, end: f64) -> Result<(), DataError> {
+    let analysis = base.join("analysis");
+    let bounds = Bounds { start, end };
+    extract::extract(&base.join("raw/natsume-bench.jsonl"), &analysis)?;
+    summarize::summarize(
+        &analysis,
+        &analysis.join("summary.json"),
+        &[("steady".to_owned(), bounds)],
+        None,
+    )?;
+    series::series(&analysis, &analysis.join("series"), bounds)
+}
+
 struct Request<'a> {
     timestamp: f64,
     duration: f64,
@@ -219,12 +232,12 @@ fn requests(
     })
 }
 
-fn percentile<T: Copy>(ordered: &[T], point: usize) -> Option<T> {
+pub(super) fn percentile<T: Copy>(ordered: &[T], point: usize) -> Option<T> {
     let rank = (ordered.len() * point).div_ceil(100);
     ordered.get(rank.saturating_sub(1)).copied()
 }
 
-fn number(value: f64) -> Result<String, DataError> {
+pub(super) fn number(value: f64) -> Result<String, DataError> {
     if value.is_finite() {
         Ok(serde_json_canonicalizer::to_string(&value)?)
     } else {

@@ -9101,6 +9101,7 @@ dependencies = [
  "sha2",
  "snafu 0.9.2",
  "tempfile",
+ "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",

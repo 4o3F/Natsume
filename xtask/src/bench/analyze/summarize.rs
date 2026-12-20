@@ -11,7 +11,7 @@ use super::{
 };
 use window::{Report, Window};
 
-mod json;
+use super::super::json;
 mod window;
 
 #[derive(Serialize)]

@@ -26,7 +26,7 @@ mod bench;
 enum Task {
     /// Show the available workspace tasks.
     Help,
-    /// Analyze benchmark journals and check anonymized datasets.
+    /// Run benchmarks, analyze journals and check anonymized datasets.
     #[command(subcommand)]
     Bench(bench::Command),
     /// Fetch locked dependencies and prepare package assets.
