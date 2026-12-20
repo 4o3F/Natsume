@@ -104,6 +104,8 @@ Deno.test("every workspace crate has a module owner so splitting CI cannot drop 
     await Deno.readTextFile(resolve(root, "Cargo.toml")),
   ) as { workspace: { members: string[] } };
   for (const member of workspace.workspace.members) {
+    // Build tooling ships in no package; the shared `--workspace` checks test it.
+    if (member === "xtask") continue;
     const manifest = parseToml(
       await Deno.readTextFile(resolve(root, member, "Cargo.toml")),
     ) as { package: { name: string } };
