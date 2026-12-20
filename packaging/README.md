@@ -46,7 +46,7 @@ Checks, tests and builds use the prepared inputs and offline Cargo subprocesses.
 
 The Client avatar is resolved from the public `4o3f` Gravatar profile during prepare and downloaded as a 512 × 512 PNG. It is baked into the Deb at `/usr/share/natsume/author-avatar.png` (0644), not committed or compiled into Rust. Download/format failures stop preparation without replacing the previous image; its SHA-256 is logged. A later prepare may fetch a changed avatar. Builds, installation scripts and the running Agent never fetch it.
 
-[CI](../.github/workflows/ci.yml) runs Rust formatting, Clippy and workspace tests on both Ubuntu and Windows. Linux also checks the benchmark scripts and dependency policy. Web checks cover formatting, lint, types, unit tests and browser tests. Once all shared and Web checks pass, the delivery matrix builds and packages Server, workstation Client and the DOMjudge wrapper on Ubuntu, and Photo Client and Print Client on Windows. Each job uploads `package-<module>-<runner.os>-amd64` from `dist/packages/ci/`. A failed matrix job cancels unfinished jobs in the same matrix.
+[CI](../.github/workflows/ci.yml) runs Rust formatting, Clippy and workspace tests on both Ubuntu and Windows. The workspace tests include the xtask benchmark tests. Linux also checks the dependency policy. Web checks cover formatting, lint, types, unit tests and browser tests. Once all shared and Web checks pass, the delivery matrix builds and packages Server, workstation Client and the DOMjudge wrapper on Ubuntu, and Photo Client and Print Client on Windows. Each job uploads `package-<module>-<runner.os>-amd64` from `dist/packages/ci/`. A failed matrix job cancels unfinished jobs in the same matrix.
 
 The Server job compares temporary TypeScript output with the committed bindings using `cargo xtask api --check`. It uses Diesel CLI and rustfmt to check both schemas with `cargo xtask schema`. Server builds the production Web assets. The [native Print commands](print-domjudge/README.md#opt-in-tests) remain opt-in.
 
@@ -85,7 +85,7 @@ The shared action installs the pinned Rust toolchain before calling `cargo xtask
 
 Rust cache keys distinguish OS, module and declared native runner and incorporate the native-input manifest, compiler/toolchain, Cargo manifests/lockfiles and compilation environment. Compiled dependencies live under `target/cargo`, separate from preparation state. Workspace applications and incremental output are not persisted by the cache action. Only successful `v2` push jobs save this cache; pull requests and tag releases may restore it. Cache eviction or a miss affects performance, not correctness, and hits never skip preparation or validation.
 
-CI installs Deno only for the Linux benchmark checks. Deno modules, pnpm dependencies and fixed assets have no persistent CI cache. Preparation markers, extracted runtime directories, avatars, final packages, credentials and business data stay out of the Rust cache. Frozen dependency installation and fixed-asset checksum checks still run on cache hits.
+pnpm dependencies and fixed assets have no persistent CI cache. Preparation markers, extracted runtime directories, avatars, final packages, credentials and business data stay out of the Rust cache. Frozen dependency installation and fixed-asset checksum checks still run on cache hits.
 
 ## Version releases
 

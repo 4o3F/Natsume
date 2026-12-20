@@ -430,7 +430,7 @@ fn markdown(window: &Window, m: &Metrics) -> Result<String> {
     }
     text.push_str("\nServer handler timings are in analysis/summary.json; loadgen timings include transport and complete response reads. CPU values use process tick deltas for intervals with the same PID. Active counts track successful application handshakes and disconnect events. Request concurrency reconstructs client start/end intervals; image_work waiting is inferred from handler latency and concurrency.\n\nTransport errors: `");
     text.push_str(&json::compact(&m.errors)?);
-    text.push_str("`.\n\nRaw data: raw/natsume-bench.jsonl, resources.csv, loadgen-events.csv.gz, loadgen-run.json, loadgen.log. Analysis commands: bench/analyze/journald.ts extract, summarize (--window steady), series (--series-range); parameters are in experiment.toml and window.json.\n");
+    text.push_str("`.\n\nRaw data: raw/natsume-bench.jsonl, resources.csv, loadgen-events.csv.gz, loadgen-run.json, loadgen.log. Analysis commands: cargo xtask bench analyze extract, summarize (--window steady), series (--series-range); parameters are in experiment.toml and window.json.\n");
     Ok(text)
 }
 

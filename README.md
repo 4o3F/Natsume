@@ -128,7 +128,7 @@ Most operational and product documents are currently written in Chinese.
 
 ### 1. Prepare the toolchain
 
-Use Linux with Ubuntu 24.04 as the deployment baseline. Install Git, rustup, the Node.js version in [`web/.node-version`](web/.node-version), pnpm 12.x and `prek` 0.5.0 or newer. Rustup selects the toolchain in [`rust-toolchain.toml`](rust-toolchain.toml). Only the benchmark scripts and their hook require Deno. Use the version in [`.deno-version`](.deno-version) when checking `bench/` or running all default hooks.
+Use Linux with Ubuntu 24.04 as the deployment baseline. Install Git, rustup, the Node.js version in [`web/.node-version`](web/.node-version), pnpm 12.x and `prek` 0.5.0 or newer. Rustup selects the toolchain in [`rust-toolchain.toml`](rust-toolchain.toml).
 
 Install the native build and test prerequisites on Ubuntu.
 
@@ -177,9 +177,9 @@ Run `cargo xtask help` to list the build commands. Use `cargo xtask prepare` to 
 
 On Linux, select `rust`, `web`, `server`, `client` or `print-domjudge`. Use `shared` to check or test cross-platform crates without preparing delivery assets. Build `photo-client` and `print-client` natively on Windows with the same commands. See [Packaging](packaging/README.md#windows-portable-packages) for platform selection, tools, Debs and portable ZIPs.
 
-At commit time, `prek` selects hooks by changed path. It checks benchmark scripts, dependency policy, Rust formatting, Clippy for affected crates, and Web formatting and lint. Shared Cargo or toolchain changes trigger workspace Clippy. The manual stage runs workspace Clippy and the Rust and Web test suites.
+At commit time, `prek` selects hooks by changed path. It checks dependency policy, Rust formatting, Clippy for affected crates, and Web formatting and lint. Shared Cargo or toolchain changes trigger workspace Clippy. The manual stage runs workspace Clippy and the Rust and Web test suites.
 
-CI runs Rust checks and tests on Ubuntu and Windows, including the xtask and portable staging tests. Linux also runs benchmark checks and the dependency audit. Web and browser checks run separately. Once these checks pass, the native matrix builds and packages Server, workstation Client and the DOMjudge wrapper on Ubuntu, and Photo Client and Print Client on Windows. Server also checks generated TypeScript bindings and database schemas. Only Rust dependency compilation is cached. Every selected target is prepared even on a cache hit. Tag releases collect the Debs and ZIPs and generate combined checksums.
+CI runs Rust checks and tests on Ubuntu and Windows, including the xtask benchmark and portable staging tests. Linux also runs the dependency audit. Web and browser checks run separately. Once these checks pass, the native matrix builds and packages Server, workstation Client and the DOMjudge wrapper on Ubuntu, and Photo Client and Print Client on Windows. Server also checks generated TypeScript bindings and database schemas. Only Rust dependency compilation is cached. Every selected target is prepared even on a cache hit. Tag releases collect the Debs and ZIPs and generate combined checksums.
 
 When changing the HTTP API, run `cargo xtask api` after preparation and include the regenerated TypeScript bindings. Do not edit generated contracts by hand. Exact dependencies belong to lockfiles; package inputs and release procedures belong to [`packaging/`](packaging/README.md). Running the full Client requires the provisioned GNOME dual-session image, not just a development build.
 

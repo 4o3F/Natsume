@@ -196,7 +196,7 @@ pub(super) fn gzip(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-// Digests from the TypeScript entry points cover the complete files, including whitespace.
+// Reference digests cover the complete files, including whitespace.
 pub(super) fn assert_digest(bytes: &[u8], expected: &str) {
     use sha2::{Digest as _, Sha256};
     assert_eq!(hex::encode(Sha256::digest(bytes)), expected);
@@ -283,7 +283,7 @@ fn summary_matches_reference_files() -> Result<()> {
     );
     assert_digest(
         &fs::read(root.join("summary.md"))?,
-        "155e166396504a6aed394b0174590cdb4a9bf50d94fb32b9077520301b615d5a",
+        "53d7bbdc2b2c6aa58c815d7a72805f8cd700fba0e54088b72b102491115043ba",
     );
     Ok(())
 }
@@ -335,7 +335,7 @@ fn compare_matches_reference_and_replaces_previous_section() -> Result<()> {
         );
         assert_digest(
             &fs::read(root.join("summary.md"))?,
-            "7ac779ce31bdcbeec5cddba4c3f82e78952db6f6158c5a7c52bad896693312af",
+            "fc5cb6a63074a15ddd86d7c9894b4325c24e53021ddbc66991e4202b26d3c7e3",
         );
     }
     Ok(())

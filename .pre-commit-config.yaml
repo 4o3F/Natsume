@@ -3,15 +3,6 @@ default_stages: [pre-commit]
 repos:
   - repo: local
     hooks:
-      - id: bench-scripts
-        name: Natsume benchmark scripts
-        entry: >-
-          bash -c 'deno fmt --check && deno lint &&
-          deno test --frozen --allow-read=bench/run/experiments,target/bench-analyze-tests,target/bench-run-tests
-          --allow-write=target/bench-analyze-tests,target/bench-run-tests --allow-run=bash,deno --deny-net bench/'
-        language: system
-        files: ^(bench/|deno\.(json|lock)$|\.deno-version$)
-        pass_filenames: false
       - id: dependency-policy
         name: Natsume dependency policy
         entry: cargo deny check

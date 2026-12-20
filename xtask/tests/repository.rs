@@ -12,7 +12,6 @@ const RELEASE: &str = include_str!("../../.github/workflows/release.yml");
 const ACTION: &str = include_str!("../../.github/actions/prepare-build/action.yml");
 const PREPARE: &str = "./.github/actions/prepare-build";
 const RUST: &str = "actions-rust-lang/setup-rust-toolchain";
-const DENO: &str = "denoland/setup-deno";
 const LINUX: &str = "runner.os == 'Linux'";
 
 #[derive(Debug, Snafu)]
@@ -79,7 +78,7 @@ impl Job {
 }
 
 #[test]
-fn shared_checks_cover_both_platforms_and_only_linux_runs_benchmarks() -> Result<(), TestError> {
+fn shared_rust_checks_run_on_both_platforms() -> Result<(), TestError> {
     const NEXTEST: &str = "cargo install cargo-nextest --version 0.9.150 --locked";
     const DENY: &str = "cargo install cargo-deny --version 0.20.2 --locked";
 
@@ -108,7 +107,7 @@ fn shared_checks_cover_both_platforms_and_only_linux_runs_benchmarks() -> Result
             "{command}"
         );
     }
-    for command in [DENO, NEXTEST, DENY, "cargo deny check"] {
+    for command in [NEXTEST, DENY, "cargo deny check"] {
         assert_eq!(
             checks.step(command)?.condition.as_deref(),
             Some(LINUX),
@@ -117,27 +116,6 @@ fn shared_checks_cover_both_platforms_and_only_linux_runs_benchmarks() -> Result
     }
     assert!(checks.index(NEXTEST)? < checks.index("cargo xtask test rust")?);
     assert!(checks.index(DENY)? < checks.index("cargo deny check")?);
-    let deno = checks.index(DENO)?;
-    assert_eq!(checks.steps[deno].with["cache"], false);
-    assert_eq!(
-        checks.steps[deno].with["deno-version-file"],
-        ".deno-version"
-    );
-    let bench: Vec<_> = checks
-        .steps
-        .iter()
-        .enumerate()
-        .filter(|(_, step)| step.run.starts_with("deno "))
-        .collect();
-    assert_eq!(bench.len(), 1);
-    let (index, step) = bench[0];
-    assert!(deno < index);
-    assert_eq!(step.condition.as_deref(), Some(LINUX));
-    assert!(
-        step.run
-            .starts_with("deno fmt --check && deno lint && deno test --frozen ")
-    );
-    assert!(step.run.ends_with(" bench/"));
     Ok(())
 }
 
@@ -289,15 +267,21 @@ fn web_and_release_use_the_shared_toolchain_without_a_compilation_cache() -> Res
         for step in &job.steps {
             assert!(!step.uses.starts_with("actions/cache"));
             assert!(!step.uses.starts_with("Swatinem/rust-cache"));
-            assert!(name == "prepare-build" || !step.uses.starts_with(RUST));
-            let bench = name == "checks" && step.condition.as_deref() == Some(LINUX);
-            assert!(bench || !step.uses.starts_with(DENO));
+            if step.uses.contains("/setup-") {
+                assert_eq!(name, "prepare-build", "{}", step.uses);
+                assert!(
+                    matches!(
+                        step.uses.split('@').next(),
+                        Some(RUST | "actions/setup-node")
+                    ),
+                    "unexpected toolchain setup: {}",
+                    step.uses
+                );
+            }
             if !step.run.is_empty() {
                 assert!(!step.run.contains('\n'));
                 assert!(
-                    step.run.starts_with("cargo ")
-                        || step.run.starts_with("pnpm ")
-                        || (bench && step.run.starts_with("deno ")),
+                    step.run.starts_with("cargo ") || step.run.starts_with("pnpm "),
                     "{}",
                     step.run
                 );

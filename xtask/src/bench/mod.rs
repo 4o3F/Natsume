@@ -120,7 +120,7 @@ pub(super) fn run(command: Command) -> Result<(), Error> {
         Command::Run { args } => match args.as_slice() {
             [config] => experiment::run(config),
             _ => InvalidSnafu {
-                reason: "Usage: run.ts experiment.toml",
+                reason: "Usage: cargo xtask bench run experiment.toml",
             }
             .fail(),
         }
@@ -128,7 +128,7 @@ pub(super) fn run(command: Command) -> Result<(), Error> {
         Command::Prepare { args } => match args.as_slice() {
             [devices, config] => experiment::prepare(devices, config),
             _ => InvalidSnafu {
-                reason: "Usage: prepare.ts devices experiment.toml",
+                reason: "Usage: cargo xtask bench prepare devices experiment.toml",
             }
             .fail(),
         }
@@ -136,7 +136,7 @@ pub(super) fn run(command: Command) -> Result<(), Error> {
         Command::Bootstrap { args } => match args.as_slice() {
             [config] => experiment::bootstrap(config),
             _ => InvalidSnafu {
-                reason: "Usage: bootstrap.ts experiment.toml",
+                reason: "Usage: cargo xtask bench bootstrap experiment.toml",
             }
             .fail(),
         }
@@ -146,7 +146,7 @@ pub(super) fn run(command: Command) -> Result<(), Error> {
                 experiment::symbols(mode, config)
             }
             _ => InvalidSnafu {
-                reason: "Usage: symbols.ts on|off|on-fp experiment.toml",
+                reason: "Usage: cargo xtask bench symbols on|off|on-fp experiment.toml",
             }
             .fail(),
         }

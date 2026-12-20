@@ -2045,7 +2045,7 @@ cargo xtask api --check
 
 默认预提交钩子按变更路径选择检查。Rust 文件触发格式检查，`cargo xtask check --changed` 根据文件路径选择受影响的 crate。修改 `xtask/` 时检查 `xtask`，修改根目录的 Cargo 清单、锁文件、工具链或 `.cargo/` 配置时检查整个工作区。运行 `prek run --all-files --hook-stage manual` 可执行工作区 Clippy、Rust 测试和 Web 测试。
 
-CI 在 Ubuntu 和 Windows 上分别运行 Rust 工作区格式检查、Clippy 和测试。xtask 测试覆盖构建编排、交付矩阵和 Windows 便携包目录。Linux 另行运行依赖策略审计，并使用 `.deno-version` 指定的 Deno 检查和测试 `bench/`。独立的 Web 任务负责静态检查、单元测试和浏览器测试。
+CI 在 Ubuntu 和 Windows 上分别运行 Rust 工作区格式检查、Clippy 和测试。xtask 测试覆盖构建编排、交付矩阵、Windows 便携包目录、基准实验和日志分析。Linux 另行运行依赖策略审计。独立的 Web 任务负责静态检查、单元测试和浏览器测试。
 
 公共检查和 Web 任务全部成功后，CI 才启动 `strategy.matrix.include` 声明的原生交付矩阵。Server、工位 Client 和 DOMjudge 接入包在 Ubuntu 构建和打包，摄影客户端与打印客户端在 Windows 构建和打包。Server 任务还要核对生成的 TypeScript 类型和数据库结构，并构建 Web 生产资源。矩阵项失败时，CI 取消同一矩阵内尚未完成的任务。
 
@@ -2053,7 +2053,7 @@ ZIP 只包含声明的程序、公开说明、项目许可、版本元数据和�
 
 组合 Action 先安装 Rust 工具链，再按需运行 `cargo xtask native-deps` 安装 Ubuntu 系统依赖。Server 和 Web 任务还会安装 Node.js 与 pnpm。每个选定的目标都执行 `cargo xtask prepare`。标签校验和发布任务直接运行 `cargo xtask release version` 和 `cargo xtask release publish packages`。
 
-只有公共 Rust 检查和模块构建启用 Rust 依赖编译缓存。缓存按系统、模块、运行环境、工具链和原生输入区分，编译目录为 `target/cargo`，就绪标记保存在 `target/build/`。仅成功的 `v2` 分支推送任务写入缓存。缓存命中时仍执行准备和输入校验。CI 不持久化 Deno、pnpm 或固定资产缓存，也不缓存配置、凭据、业务记录、运行目录或最终交付包。
+只有公共 Rust 检查和模块构建启用 Rust 依赖编译缓存。缓存按系统、模块、运行环境、工具链和原生输入区分，编译目录为 `target/cargo`，就绪标记保存在 `target/build/`。仅成功的 `v2` 分支推送任务写入缓存。缓存命中时仍执行准备和输入校验。CI 不持久化 pnpm 或固定资产缓存，也不缓存配置、凭据、业务记录、运行目录或最终交付包。
 
 上述命令按平台支持矩阵选择验收范围。实现批次还必须运行 secret scan 和对应目标环境的 package／desktop／Caddy 等适用检查。
 

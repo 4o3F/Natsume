@@ -278,8 +278,8 @@ impl Report<'_> {
         let _ = writeln!(
             text,
             "\n首次出现接入损失的测量档为 {knee} 台。v2.10.3 server/src/tls.rs 的 MAX_CONNECTIONS=1024，许可覆盖 TLS、HTTP keep-alive 与升级后的 WebSocket；logo ON 的连接预算约为 2N+2，511 台对应 1024 条，512 台开始超过预算。600/800 台的 ON/OFF 对照中，连接数、可用设备数和新面板准入的变化共同定位连接许可限制；具体观察值见上表。\n\n\
-            每轮执行 bench/analyze 的 extract、summarize、series，并核对原始 journal 与提取结果的 HTTP 计数。资源样本和负载事件保留原始时钟，汇总使用记录的时差校正。CPU 采样的符号展开、分号规范化和 SVG 浏览器渲染已检查。较早的 DWARF 排查、采样器中断轮及注入时序先导轮保留在结果目录中；本表使用 final 复测窗口。\n\n\
-            工具验证：cargo test -p natsume-loadgen；cargo clippy -p natsume-loadgen --all-targets -- -D warnings；deno task check scripts；deno task test scripts；prek run --all-files。全量 hook 的依赖策略检查报告已有 calamine 0.37.0 的 RUSTSEC-2026-0436，具体检查结果见 {date}-tooling-validation.md。\n\n实验结束后的单元状态记录在 {date}-final-service-state.txt。"
+            每轮执行日志提取、汇总和时间序列分析，并核对原始 journal 与提取结果的 HTTP 计数。资源样本和负载事件保留原始时钟，汇总使用记录的时差校正。CPU 采样的符号展开、分号规范化和 SVG 浏览器渲染已检查。较早的 DWARF 排查、采样器中断轮及注入时序先导轮保留在结果目录中；本表使用 final 复测窗口。\n\n\
+            当时用 cargo test -p natsume-loadgen 和 cargo clippy -p natsume-loadgen --all-targets -- -D warnings 检查了负载工具，还检查并测试了实验脚本，最后运行了 prek run --all-files。全量 hook 的依赖策略检查报告已有 calamine 0.37.0 的 RUSTSEC-2026-0436，具体检查结果见 {date}-tooling-validation.md。\n\n实验结束后的单元状态记录在 {date}-final-service-state.txt。"
         );
         Ok(text)
     }
@@ -398,7 +398,7 @@ mod tests {
         assert!(markdown.contains("首次出现接入损失的测量档为 600 台"));
         assert_digest(
             markdown.as_bytes(),
-            "01c9c58771a75e573eeb37f50ad73ebe3fb21fda4878e6a9e5ec4be749262274",
+            "3ffdc0df0c21f0983fcae1acfb650a248327dd99ff9aa2ba8455e90a12df255b",
         );
         put("B2-N300-on", "window.json", &json!({"status":"failed"}))?;
         assert!(report.render().is_err());

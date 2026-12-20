@@ -45,18 +45,6 @@ jobs:
           ubuntu-packages: dbus-daemon fonts-noto-cjk libfontconfig1-dev libgl1-mesa-dev libudev-dev openssl pkg-config
       - name: Rust format
         run: cargo fmt --all --check
-      - name: Setup pinned Deno for benchmarks
-        if: runner.os == 'Linux'
-        uses: denoland/setup-deno@v2.0.5
-        with:
-          deno-version-file: .deno-version
-          cache: false
-      - name: Check benchmark scripts
-        if: runner.os == 'Linux'
-        run: >-
-          deno fmt --check && deno lint &&
-          deno test --frozen --allow-read=bench/run/experiments,target/bench-analyze-tests,target/bench-run-tests
-          --allow-write=target/bench-analyze-tests,target/bench-run-tests --allow-run=bash,deno --deny-net bench/
       - name: Compile and lint the Rust workspace
         run: cargo xtask check rust
       - name: Install pinned Helper test runner
