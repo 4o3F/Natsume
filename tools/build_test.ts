@@ -1,6 +1,7 @@
 import { resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
+  changedRustArguments,
   exists,
   packageTargets,
   root,
@@ -403,6 +404,61 @@ Deno.test("module checks invoke Clippy once and leave Web validation to its own 
     assert(
       await Deno.readTextFile(webLog) === "pnpm typecheck\n",
       "Web target lost its compile check",
+    );
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
+});
+
+Deno.test("changed paths select their owning crates or the whole workspace", () => {
+  const definitions = {
+    linux: { crates: ["natsume-a", "natsume-b"], rustPlatforms: ["linux"] },
+    windows: { crates: ["natsume-c"], rustPlatforms: ["windows"] },
+  };
+  const changed = (files: string[]) =>
+    changedRustArguments(files, "linux", definitions).join(" ");
+  assert(
+    changed([
+      "crates/natsume-b/src/lib.rs",
+      "crates/natsume-a/Cargo.toml",
+      "crates/natsume-b/tests/x.rs",
+    ]) === "-p natsume-a -p natsume-b",
+    "Changed crates were not selected once each",
+  );
+  assert(
+    changed(["crates/natsume-c/src/lib.rs"]) === "",
+    "A crate unsupported on the host was checked",
+  );
+  for (const file of ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"]) {
+    assert(
+      changed(["crates/natsume-a/src/lib.rs", file]) ===
+        "--workspace --exclude natsume-c",
+      `${file} did not select the whole workspace`,
+    );
+  }
+});
+
+Deno.test("changed-path checks run Clippy only for the changed crates", async () => {
+  const { directory, command } = await fixture();
+  try {
+    const path = resolve(directory, "bin", "cargo");
+    await Deno.writeTextFile(
+      path,
+      `#!/bin/sh\nprintf '%s\\n' 'cargo '"$*" >> calls.log\n`,
+    );
+    await Deno.chmod(path, 0o755);
+    const result = await command(
+      "tools/build.ts",
+      "check",
+      "--changed",
+      "crates/natsume-server/src/main.rs",
+      "crates/natsume-print-domjudge/src/lib.rs",
+    );
+    assert(result.success, new TextDecoder().decode(result.stderr));
+    assert(
+      await Deno.readTextFile(resolve(directory, "calls.log")) ===
+        "cargo clippy -p natsume-print-domjudge -p natsume-server --all-targets --all-features --frozen -- -D warnings\n",
+      "Changed-path Clippy did not cover exactly the changed crates",
     );
   } finally {
     await Deno.remove(directory, { recursive: true });

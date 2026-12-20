@@ -113,7 +113,7 @@ Use the installed `rust-best-practices` skill when writing, changing, debugging,
 
 ### Pre-commit hooks
 
-This repository uses `prek` to run the `.pre-commit-config.yaml` hooks. After changes that affect the hook scope, run `prek run --all-files`; this is the only pre-commit check entry point. Do not assume the separate `pre-commit` CLI is installed.
+This repository uses `prek` to run the `.pre-commit-config.yaml` hooks; it is the only pre-commit check entry point. Do not assume the separate `pre-commit` CLI is installed. Commit-time hooks run only for the changed files: formatting and lint for their file types, `cargo deny` for dependency manifests, and Clippy for the crates owning changed paths. The full workspace Clippy, Rust and Web test suites run in CI; run them locally with `prek run --all-files --hook-stage manual` when a change needs them before pushing.
 
 ### Issue tracker
 

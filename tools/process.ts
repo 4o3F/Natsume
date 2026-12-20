@@ -165,6 +165,32 @@ export function rustArguments(
   return ["--workspace"];
 }
 
+/**
+ * Maps changed paths to the Cargo package arguments a commit-time check
+ * covers. Paths outside a crate directory (workspace manifests, the lock
+ * file, toolchain or lint configuration) affect every crate, so they select
+ * the whole platform workspace.
+ */
+export function changedRustArguments(
+  files: readonly string[],
+  platform: string = Deno.build.os,
+  definitions: Record<string, {
+    crates: readonly string[];
+    rustPlatforms: readonly string[];
+  }> = packageTargets,
+): string[] {
+  const supported = Object.values(definitions)
+    .filter((target) => target.rustPlatforms.includes(platform))
+    .flatMap((target) => target.crates);
+  const crates = new Set<string>();
+  for (const file of files) {
+    const crate = /^crates\/([^/]+)\//.exec(file)?.[1];
+    if (crate === undefined) return rustArguments(platform, definitions);
+    if (supported.includes(crate)) crates.add(crate);
+  }
+  return [...crates].toSorted().flatMap((name) => ["-p", name]);
+}
+
 export function run(
   command: string,
   args: string[],

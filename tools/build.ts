@@ -1,6 +1,7 @@
 import { skiaEnvironment } from "./assets.ts";
 import { resolve } from "@std/path";
 import {
+  changedRustArguments,
   isPackageTarget,
   main,
   offline,
@@ -102,6 +103,22 @@ async function exportApi(check: boolean): Promise<void> {
   }
 }
 
+async function clippy(
+  packages: string[],
+  environment: Record<string, string>,
+): Promise<void> {
+  await run("cargo", [
+    "clippy",
+    ...packages,
+    "--all-targets",
+    "--all-features",
+    "--frozen",
+    "--",
+    "-D",
+    "warnings",
+  ], { env: environment });
+}
+
 async function build(): Promise<void> {
   const [command, ...args] = Deno.args;
   if (!["check", "test", "build", "api", "schema"].includes(command)) {
@@ -118,6 +135,21 @@ async function build(): Promise<void> {
       throw new Error("api only accepts --check");
     }
     await exportApi(args[0] === "--check");
+    return;
+  }
+  if (command === "check" && args[0] === "--changed") {
+    // Commit-time Clippy covers only the crates owning the changed paths;
+    // dependents and the full workspace remain the job of CI.
+    const packages = changedRustArguments(args.slice(1));
+    if (!packages.length) return;
+    await requirePrepared("rust");
+    const native = Deno.build.os === "linux" &&
+      (packages.includes("--workspace") ||
+        packageTargets.client.crates.some((name) => packages.includes(name)));
+    await clippy(
+      packages,
+      native ? { ...offline, ...await skiaEnvironment() } : offline,
+    );
     return;
   }
   const selected = selection(args);
@@ -243,18 +275,7 @@ async function build(): Promise<void> {
       await run(Deno.execPath(), ["fmt", "--check"]);
       await run(Deno.execPath(), ["lint"]);
     }
-    if (rust) {
-      await run("cargo", [
-        "clippy",
-        ...packages,
-        "--all-targets",
-        "--all-features",
-        "--frozen",
-        "--",
-        "-D",
-        "warnings",
-      ], { env: environment });
-    }
+    if (rust) await clippy(packages, environment);
     if (web) {
       await run("pnpm", ["typecheck"], {
         cwd: resolve(root, "web"),
