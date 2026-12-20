@@ -26,8 +26,13 @@ pub(in crate::component::operator) async fn test_sessions_have_expected_ttl(
     before: &i64,
     after: &i64,
 ) -> Result<bool, OperatorError> {
-    let lower = before.saturating_add(57_600_000);
-    let upper = after.saturating_add(57_600_000);
+    // Database time is the wall clock, which virtualised hosts may step by
+    // seconds (WSL2 under load steps it ~16 s back and forth). The tolerance
+    // absorbs such steps while still rejecting any TTL other than 16 hours.
+    const TTL_MS: i64 = 57_600_000;
+    const CLOCK_STEP_TOLERANCE_MS: i64 = 300_000;
+    let lower = before.saturating_add(TTL_MS - CLOCK_STEP_TOLERANCE_MS);
+    let upper = after.saturating_add(TTL_MS + CLOCK_STEP_TOLERANCE_MS);
     database
         .read(move |transaction| -> Result<_, PersistenceError> {
             use diesel::RunQueryDsl as _;
