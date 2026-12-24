@@ -27,7 +27,7 @@ sha2.workspace = true
 slint = { workspace = true, features = ["backend-winit", "renderer-software"] }
 tokio.workspace = true
 toml = { workspace = true, features = ["display"] }
-tray-icon = { version = "0.28.0", default-features = false }
+tray-icon = { version = "0.29.0", default-features = false }
 url.workspace = true
 windows = { workspace = true, features = [
   "Data_Pdf",
