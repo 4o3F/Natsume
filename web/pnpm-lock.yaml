@@ -26,7 +26,7 @@ importers:
         version: 5.3.2
       '@hookform/resolvers':
         specifier: ^7.0.0
-        version: 7.0.25(react-hook-form@7.94.0(@types/react@19.3.4)(react@19.3.1))(zod@4.6.7)
+        version: 7.0.26(react-hook-form@7.94.0(@types/react@19.3.4)(react@19.3.1))(zod@4.6.7)
       '@radix-ui/react-alert-dialog':
         specifier: ^1.2.1
         version: 1.2.6(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -290,8 +290,8 @@ packages:
   '@fontsource-variable/noto-sans-sc@5.3.2':
     resolution: {integrity: sha512-mb8U97YKhpQdxfVJMRQr0jVWtP5yXObNSHzKTQ4NzwOd/A20pi0cOl1UFX1ZffqQ+HkBu/WplAZtMN/yjh4P8A==}
 
-  '@hookform/resolvers@7.0.25':
-    resolution: {integrity: sha512-sC3RennrJRsos764wuWyEV59mgXaiGJHuBJmjqtjT8wEFsdBucNA9LGDzzjM5v61hSD5MfOGrPhuucZ5U53lnA==}
+  '@hookform/resolvers@7.0.26':
+    resolution: {integrity: sha512-vPU1hFNXVy3/5BVYpfSy2qyk0bbH+riBT5aDUcFBkaHpvcwjoLYkX+CGBgPEni4v1j1ARVBvquXRxHZd1twlFw==}
     peerDependencies:
       '@standard-schema/spec': ^1.0.0
       '@vinejs/vine': ^2.0.0 || ^3.0.0 || ^4.0.0
@@ -2252,7 +2252,7 @@ snapshots:
 
   '@fontsource-variable/noto-sans-sc@5.3.2': {}
 
-  '@hookform/resolvers@7.0.25(react-hook-form@7.94.0(@types/react@19.3.4)(react@19.3.1))(zod@4.6.7)':
+  '@hookform/resolvers@7.0.26(react-hook-form@7.94.0(@types/react@19.3.4)(react@19.3.1))(zod@4.6.7)':
     dependencies:
       '@standard-schema/utils': 0.3.0
       react-hook-form: 7.94.0(@types/react@19.3.4)(react@19.3.1)
