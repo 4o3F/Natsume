@@ -17,8 +17,8 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "@fontsource-variable/noto-sans-mono": "^5.3.0",
-    "@fontsource-variable/noto-sans-sc": "^5.3.1",
+    "@fontsource-variable/noto-sans-mono": "^6.0.0",
+    "@fontsource-variable/noto-sans-sc": "^6.0.0",
     "@hookform/resolvers": "^7.0.0",
     "@radix-ui/react-alert-dialog": "^1.2.1",
     "@radix-ui/react-checkbox": "^1.4.1",
