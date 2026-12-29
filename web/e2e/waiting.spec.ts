@@ -120,6 +120,7 @@ test("admin edits and saves with the revision that was read", async ({
   await expect(dialog).toContainText("Offline workstations show it after");
   expect(state.puts).toHaveLength(0);
   await dialog.getByRole("button", { name: "Save and publish" }).click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
 
   await expect(page.getByText("Revision 4")).toBeVisible();
   await expect(
@@ -155,6 +156,7 @@ test("withdraw clears both announcements and keeps the contest name", async ({
   const dialog = page.getByRole("alertdialog");
   await expect(dialog).toContainText("keeps the contest name");
   await dialog.getByRole("button", { name: "Withdraw announcement" }).click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
   await expect(page.getByText("Revision 4")).toBeVisible();
   expect(state.puts).toEqual([
     {
@@ -337,6 +339,7 @@ test("a 409 keeps the draft and offers the latest values", async ({ page }) => {
     .getByRole("alertdialog")
     .getByRole("button", { name: "Save and publish" })
     .click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
 
   const alert = page.getByText("Changed by another administrator");
   await expect(alert).toBeVisible();
@@ -474,6 +477,7 @@ async function confirmSave(page: Page) {
     .getByRole("alertdialog")
     .getByRole("button", { name: "Save and publish" })
     .click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
 }
 
 test("admin turns rotation on: the PUT carries the five fields and no counts", async ({
