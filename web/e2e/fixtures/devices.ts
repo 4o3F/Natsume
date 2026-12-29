@@ -373,6 +373,7 @@ export async function confirmTarget(page: Page, name: string) {
     .getByRole("alertdialog")
     .getByRole("button", { name, exact: true })
     .click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
 }
 export async function confirmAll(page: Page, name: string) {
   await closeDetails(page);
